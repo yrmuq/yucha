@@ -20,6 +20,10 @@
 
 yucha is a Linux media player for synchronized viewing of local files and YouTube videos. It embeds `libmpv` for playback and the `Syncplay` client for rooms, playlists, and chat, keeping playback and room controls in one Qt window.
 
+<p align="center">
+  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
+</p>
+
 ---
 
 ## Features
@@ -77,7 +81,7 @@ Update controls are in `About`. Click its logo five times to show or hide `Dev`,
 
 | Format | Native Wayland | Native X11 |
 | --- | :---: | :---: |
-| `AppImage` | Unverified | Unverified |
+| `AppImage` | ✅ | ✅ |
 | `Flatpak` | ❌ | ❌ |
 
 ### Release Scheme

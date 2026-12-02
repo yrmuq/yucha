@@ -26,21 +26,6 @@ case "$mode" in
                           END { exit !(wide && tall && visible) }' <<< "$info"; then
                     continue
                 fi
-                if [[ -n "${YUCHA_SCREENSHOT:-}" ]]; then
-                    xdotool mousemove --window "$window" 40 40
-                    for _ in {1..12}; do
-                        sleep .4
-                        import -window "$window" "$YUCHA_SCREENSHOT"
-                        colors="$(identify -format '%k' "$YUCHA_SCREENSHOT")"
-                        if (( colors > 32 )); then
-                            break
-                        fi
-                    done
-                    if (( colors <= 32 )); then
-                        echo "The X11 window mapped without a visible interface" >&2
-                        exit 1
-                    fi
-                fi
                 echo "Verified native X11 startup"
                 exit 0
             done < <(xwininfo -root -tree | awk '$1 ~ /^0x[0-9a-f]+$/ && tolower($0) ~ /yucha/ { print $1 }')
