@@ -15,6 +15,7 @@ from notes import deps_notes
 WEEK = timedelta(days=7)
 VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 RESERVATION = "deps-week-"
+PUBLICATION = "deps-published-"
 LEDGER = ".github/allocated-versions.txt"
 SOURCE = "yucha/__init__.py"
 
@@ -62,7 +63,12 @@ def main():
         ["gh", "api", f"repos/{repo}/actions/runs/{run}", "--jq", ".created_at"], text=True).strip()
     date = cutoff(datetime.fromisoformat(created))
     reservation = RESERVATION + date.date().isoformat()
+    publication = PUBLICATION + date.date().isoformat()
     git("fetch", "origin", "--tags", "main:refs/remotes/origin/main", "deps:refs/remotes/origin/deps")
+    if git("tag", "--list", publication):
+        print(f"Publication has already been recorded for {date.date()}")
+        write_outputs(published="true")
+        return
     if git("tag", "--list", reservation):
         state = json.loads(git("for-each-ref", "--format=%(contents)", f"refs/tags/{reservation}"))
         tag = "v" + state["version"]
@@ -106,13 +112,16 @@ def main():
         release = json.loads(published.stdout)
         if release["isDraft"] or not release["isPrerelease"]:
             raise SystemExit("The reserved tag already has an unexpected release")
+        git("tag", publication, build)
+        git("push", "origin", f"refs/tags/{publication}")
         print(f"{tag} was already published")
         published = "true"
     elif "release not found" in published.stderr.lower():
         published = "false"
     else:
         raise SystemExit(published.stderr)
-    write_outputs(source=git("rev-parse", f"{build}^"), build=build, tag=tag, published=published)
+    write_outputs(source=git("rev-parse", f"{build}^"), build=build, tag=tag,
+                  publication=publication, published=published)
 
 
 if __name__ == "__main__":

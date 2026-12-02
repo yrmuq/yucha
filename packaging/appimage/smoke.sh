@@ -19,15 +19,21 @@ case "$mode" in
         app=$!
         for _ in {1..120}; do
             kill -0 "$app" 2>/dev/null || break
-            window="$(xwininfo -root -tree | awk 'tolower($0) ~ /"yucha/ { print $1; exit }')"
-            if [[ -n "$window" ]] && xwininfo -id "$window" | grep -q 'Map State: IsViewable'; then
+            while IFS= read -r window; do
+                info="$(xwininfo -id "$window" 2>/dev/null)" || continue
+                if ! awk '/Width:/ { wide = $2 >= 320 } /Height:/ { tall = $2 >= 200 }
+                          /Map State: IsViewable/ { visible = 1 }
+                          END { exit !(wide && tall && visible) }' <<< "$info"; then
+                    continue
+                fi
                 if [[ -n "${YUCHA_SCREENSHOT:-}" ]]; then
                     import -window "$window" "$YUCHA_SCREENSHOT"
                 fi
                 exit 0
-            fi
+            done < <(xwininfo -root -tree | awk '$1 ~ /^0x[0-9a-f]+$/ && tolower($0) ~ /yucha/ { print $1 }')
             sleep .25
         done
+        xwininfo -root -tree
         ;;
     wayland)
         unset DISPLAY
@@ -42,8 +48,8 @@ case "$mode" in
         app=$!
         for _ in {1..120}; do
             kill -0 "$app" 2>/dev/null || break
-            if grep -q 'xdg_toplevel@.*set_app_id("yucha")' "$scratch/yucha.log" &&
-                    grep -q 'wl_surface@.*attach(wl_buffer@' "$scratch/yucha.log"; then
+            if grep -Eq 'xdg_toplevel[@#].*set_app_id\("yucha"\)' "$scratch/yucha.log" &&
+                    grep -Eq 'wl_surface[@#].*attach\(wl_buffer[@#]' "$scratch/yucha.log"; then
                 exit 0
             fi
             sleep .25

@@ -71,7 +71,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from yucha import UPDATE_CHANNEL, __version__, fetch_newer_stable
+from yucha import __version__, fetch_newer_stable
 from yucha.configstore import DEFAULTS, YOUTUBE_QUALITIES, dev_settings, font_name, hex_color, move_entry, wheel_rgb, youtube_quality
 from yucha.engine import Picture
 from yucha.i18n import languages, tr, tr_error, trf
@@ -101,6 +101,7 @@ CHAT_BOX = 300
 VOLUME_MAX = 130
 CHAT_CAP = 300
 SLIDE = 0.2
+UPDATE_CHANNEL = os.environ.get("YUCHA_CHANNEL", "stable")
 
 
 def _volume_limit(value):

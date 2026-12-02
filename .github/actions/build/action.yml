@@ -16,6 +16,6 @@ runs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends weston xvfb xauth x11-utils imagemagick
-        YUCHA_SCREENSHOT="$RUNNER_TEMP/yucha-screenshot.webp" xvfb-run -a \
+        YUCHA_SCREENSHOT="$RUNNER_TEMP/yucha-screenshot.webp" xvfb-run -a dbus-run-session -- \
           bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage x11
-        bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage wayland
+        dbus-run-session -- bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage wayland

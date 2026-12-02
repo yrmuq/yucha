@@ -21,6 +21,7 @@ jobs:
       source: ${{ steps.reserve.outputs.source }}
       build: ${{ steps.reserve.outputs.build }}
       tag: ${{ steps.reserve.outputs.tag }}
+      publication: ${{ steps.reserve.outputs.publication }}
       published: ${{ steps.reserve.outputs.published }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -44,7 +45,7 @@ jobs:
 
   build:
     needs: [reserve, scan]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       YUCHA_CHANNEL: prerelease
       YUCHA_PRERELEASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.reserve.outputs.tag }}/yucha-x86_64.AppImage
@@ -77,8 +78,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dependency-packages
@@ -87,7 +86,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.reserve.outputs.tag }}
-        run: bash packaging/release/publish.sh "$TAG"
+          PUBLICATION: ${{ needs.reserve.outputs.publication }}
+        run: |
+          bash packaging/release/publish.sh "$TAG"
+          git tag "$PUBLICATION" "$TAG^{commit}"
+          git push origin "refs/tags/$PUBLICATION"
 
   appimage-channel:
     needs: [reserve, publish]

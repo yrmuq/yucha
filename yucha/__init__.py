@@ -2,10 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """yucha — mpv window plus the Syncplay client, without Syncplay's window."""
 
-import os
-
 __version__ = "0.11.0"
-UPDATE_CHANNEL = os.environ.get("YUCHA_CHANNEL", "stable")
 
 
 def version_tuple(text):
@@ -50,6 +47,7 @@ def newer_stable(current, releases, include_prereleases=False):
 def fetch_newer_stable(current):
     """Check the update channel of the installed package."""
     import json
+    import os
     import urllib.request
     request = urllib.request.Request(
         "https://api.github.com/repos/yrmuq/yucha/releases?per_page=30",
@@ -59,4 +57,4 @@ def fetch_newer_stable(current):
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, list):
         raise ValueError("Invalid response from GitHub Releases")
-    return newer_stable(current, payload, include_prereleases=UPDATE_CHANNEL == "prerelease")
+    return newer_stable(current, payload, include_prereleases=os.environ.get("YUCHA_CHANNEL") == "prerelease")

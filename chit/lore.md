@@ -1,7 +1,7 @@
 # lore
 
 ## Protected Areas
-- Retain the historical `.github/allocated-versions.txt` ledger and the `deps-week-*` reservation tags so deleting a release or its version tag cannot make that version reusable.
+- Retain the historical `.github/allocated-versions.txt` ledger, the `deps-week-*` reservations and the `deps-published-*` tags to keep removed prereleases from being allocated or published again.
 - Treat `third_party/mpv` and `third_party/syncplay` as upstream snapshots; do not edit them without an explicit request to update those trees.
 - Keep Qt limited to `PySide6_Essentials`; do not introduce add-ons, WebEngine, or PDF modules.
 
