@@ -21,23 +21,27 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 
 ## Packaging
 - `packaging/appimage/build.sh` — builds the image and `.zsync`, bundles `libmpv` and PipeWire client modules/config, stages a separate libva fallback, writes the `mpv --version` stub.
-- `packaging/appimage/build-ci.sh` — all CI builds use Debian 13 with glibc 2.41; tests run with the bundled Python and libraries.
+- `packaging/appimage/build-ci.sh` — all CI builds use Ubuntu 24.04 LTS with glibc 2.39; tests run with the bundled Python and libraries.
 - `packaging/appimage/verify.py` — checks final update metadata, zsync contents and release checksums.
 - `packaging/flatpak/build-test.sh` — standalone x86_64 test builder, disconnected from publication workflows.
 - `.github/actions/build/` — shared desktop build and dependency cache.
-- `packaging/appimage/check-abi.py` — rejects ELF dependencies newer than glibc 2.41 before publication, including dependency prereleases.
+- `packaging/appimage/check-abi.py` — rejects ELF dependencies newer than glibc 2.39 before publication, including dependency prereleases.
 - `packaging/appimage/AppRun` — selects matching Fontconfig defaults and host libva when the loader accepts it, otherwise the staged fallback; sets driver and bundled PipeWire paths, `YUCHA_MPV`, and `YUCHA_LIBMPV`.
 - `requirements.txt` — `PySide6_Essentials`, Twisted, `python-mpv`, and `yt-dlp` with its default dependencies.
 - `.github/workflows/appimage.yml` — manual package checks; an explicit `refresh_stable` request can refresh stable assets after automation-only changes.
 - `packaging/release/rebuild.py` — optional manual stable asset refresh from `main`, allowed only when application and packaging sources still match the existing stable tag; does not move the tag or change the version.
 - `.github/workflows/release.yml` — a merge from `dev` into `main` raises Y, publishes, then merges the published commit back into `dev`. Pending dependency changes block publication; successful publication refreshes the dev draft.
 - `.github/workflows/dev.yml` — tests every dev push and updates the existing draft without a tag; Flatpak publication is on hold, including drafts.
-- `.github/workflows/deps.yml` — Dependabot prerelease on `deps`. It does not change `main`.
-- `.github/workflows/pins.yml` — Python, Node.js and appimagetool pins, weekly on Friday. Preserves accumulated changes on `deps`.
+- `.github/workflows/weekly-deps.yml` — freezes the Friday deps source and version, scans and builds it, then publishes the dependency prerelease.
+- `.github/workflows/dependency-pins.yml` — refreshes runtime, build image and scanner pins through verified PRs to deps.
+- `.github/workflows/trivy.yml` — scans the exact repository and resolved Python packages with a fresh vulnerability database. `packaging/security/` formats findings and checks Python fixes.
+- `.github/workflows/dependency-checks.yml`, `merge-deps.yml`, `route-dependabot.yml` — route and validate dependency PRs against deps.
+- `.github/workflows/appimage-channel.yml` — updates the Pages zsync channel after stable or prerelease publication.
+- `packaging/appimage/smoke.sh` — opens the final AppImage under native X11 and Wayland in CI.
 - `packaging/release/` — version allocation, notes, verified asset publication and safe synchronization of `main`, `dev` and `deps`. Not the player.
 
 ## Libraries
-- `libmpv` — decodes and draws. Debian 13 package copied at build time.
+- `libmpv` — decodes and draws. Ubuntu 24.04 package copied at build time.
 - `python-mpv` — the binding `engine.py` uses to call `libmpv`.
 - `yt-dlp` with `yt-dlp-ejs` and `Node.js` — resolve YouTube streams for `libmpv` and import browser cookies; `secretstorage` reads Chromium keys through Linux Secret Service. AppImage bundles the runtime and Python wheels.
 - `PySide6_Essentials` — the window. Used modules: QtCore, QtGui, QtWidgets, QtDBus, QtOpenGLWidgets.

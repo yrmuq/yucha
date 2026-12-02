@@ -1,7 +1,7 @@
 # lore
 
 ## Protected Areas
-- Retain `.github/allocated-versions.txt` permanently so deleting a prerelease or tag cannot make its version number reusable.
+- Retain the historical `.github/allocated-versions.txt` ledger and the `deps-week-*` reservation tags so deleting a release or its version tag cannot make that version reusable.
 - Treat `third_party/mpv` and `third_party/syncplay` as upstream snapshots; do not edit them without an explicit request to update those trees.
 - Keep Qt limited to `PySide6_Essentials`; do not introduce add-ons, WebEngine, or PDF modules.
 
@@ -17,7 +17,7 @@
 
 ## Compatibility Workarounds
 - Pair AppImage Fontconfig defaults with the bundled library until compatibility with newer host syntax is verified; Fedora configs use unsupported generic-family syntax, while system and user font directories must remain accessible.
-- Keep AppImage native dependencies compatible with glibc 2.41; the earlier newer baseline prevented startup on the test environment, and raising this floor requires an explicit compatibility decision.
+- Keep the Ubuntu 24.04 AppImage ABI at glibc 2.39. The test desktop has glibc 2.41 and could not start a build with a newer ABI.
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.

@@ -3,11 +3,19 @@ description: Test and package the supported x86_64 desktop targets
 runs:
   using: composite
   steps:
-    - uses: actions/cache@v4
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: packaging/appimage/build/cache
-        key: desktop-${{ runner.os }}-${{ runner.arch }}-debian13-${{ hashFiles('requirements.txt', 'packaging/appimage/build.sh', 'packaging/appimage/build-ci.sh') }}
+        key: desktop-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ hashFiles('requirements.txt', 'packaging/appimage/build.sh', 'packaging/appimage/build-ci.sh') }}
     - shell: bash
       run: bash packaging/appimage/build-ci.sh
     - shell: bash
-      run: python3 packaging/appimage/verify.py dist
+      run: python3 packaging/appimage/verify.py dist --channel "${YUCHA_CHANNEL:-stable}"
+    - name: Test native Wayland and X11 startup
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends weston xvfb xauth x11-utils imagemagick
+        YUCHA_SCREENSHOT="$RUNNER_TEMP/yucha-screenshot.webp" xvfb-run -a \
+          bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage x11
+        bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage wayland

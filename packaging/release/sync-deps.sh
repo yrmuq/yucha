@@ -6,11 +6,6 @@ cd "$(dirname "$0")/../.."
 git fetch origin refs/heads/main:refs/remotes/origin/main
 if git ls-remote --exit-code origin refs/heads/deps >/dev/null; then
     git fetch origin refs/heads/deps:refs/remotes/origin/deps
-    if git merge-base --is-ancestor origin/deps origin/main; then
-        git checkout --detach origin/main
-        git push origin HEAD:refs/heads/deps
-        exit 0
-    fi
     git checkout --detach origin/deps
     if ! git merge --no-commit --no-ff origin/main; then
         python3 - <<'MERGE'

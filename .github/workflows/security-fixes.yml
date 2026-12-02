@@ -1,0 +1,82 @@
+name: Triage Trivy findings
+on:
+  workflow_run:
+    workflows: [Trivy]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: propose-security-fixes
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.path == '.github/workflows/trivy.yml' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      changed: ${{ steps.patch.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Fetch the report and verify released PyPI fixes
+        id: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN" --name trivy-report --dir "$RUNNER_TEMP/scan-report"
+          git fetch origin deps
+          sha="$(git rev-parse FETCH_HEAD)"
+          [[ "$(cat "$RUNNER_TEMP/scan-report/source")" == "$sha" ]] || exit 0
+          git show "$sha:requirements.txt" > requirements.txt
+          git add requirements.txt
+          python3.12 packaging/security/fixes.py propose "$RUNNER_TEMP/scan-report" "$sha" "$RUNNER_TEMP/advisories.json"
+          git diff --binary -- requirements.txt > "$RUNNER_TEMP/security.patch"
+          if [[ -s "$RUNNER_TEMP/security.patch" ]]; then
+            echo "$sha" > "$RUNNER_TEMP/security-base"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.patch.outputs.changed == 'true'
+        with:
+          name: security-update
+          path: |
+            ${{ runner.temp }}/security.patch
+            ${{ runner.temp }}/security-base
+            ${{ runner.temp }}/advisories.json
+
+  propose:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: security-update
+          path: ${{ runner.temp }}
+      - name: Open or reuse the security PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 packaging/release/propose-deps.py security "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security.patch"

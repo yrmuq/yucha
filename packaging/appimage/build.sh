@@ -1,8 +1,6 @@
 #!/bin/sh
 # Copyright (C) 2026 yrmuq
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build a test AppImage. Not a 1.0 release. x86_64 only.
-# Flatpak waits until 1.0. See packaging/appimage/BUNDLED.txt.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
@@ -12,7 +10,8 @@ CACHE="$WORK/cache"
 APPDIR="$WORK/AppDir"
 DIST="$ROOT/dist"
 mkdir -p "$CACHE" "$DIST"
-rm -f "$DIST/yucha-x86_64-test.flatpak" "$DIST/SHA256SUMS"
+rm -f "$DIST/yucha-x86_64-test.flatpak" "$DIST/SHA256SUMS" "$DIST/yucha-x86_64.AppImage.zsync"
+channel=${YUCHA_CHANNEL:-stable}
 
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261013/cpython-3.12.15%2B20261013-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 PY_SHA="178d3d83b6e8e99285a65d3fce9c16b87952cc5efdb4d1a0e3ff3be18ff0fc9c"
@@ -83,6 +82,7 @@ chmod +x "$APPDIR/usr/bin/yt-dlp"
 
 cp -a "$ROOT/yucha" "$ROOT/languages" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" \
     "$APPDIR/payload/"
+printf '%s\n' "$channel" > "$APPDIR/payload/.build-channel"
 cp -a "$ROOT/third_party/syncplay" "$ROOT/third_party/README.md" \
     "$APPDIR/payload/third_party/"
 cp -a "$PACK/BUNDLED.txt" "$APPDIR/payload/BUNDLED.txt"
@@ -92,7 +92,7 @@ find "$APPDIR/payload" -name '*.pyc' -delete
 
 # The picture is drawn by libmpv inside the window, not by a second mpv
 # window. Copy the library and the libraries it needs, except the ones the
-# desktop already provides (libc, OpenGL, Wayland).
+# desktop already provides (libc, the graphics driver and display clients).
 APPDIR="$APPDIR" python3 - << 'PY'
 import os, re, shutil, subprocess
 from pathlib import Path
@@ -180,6 +180,16 @@ if pipewire:
         for plugin in plugins:
             take(str(plugin), "spa-0.2/" + directory)
 
+# Qt's platform plugins load XCB helpers that are not libmpv dependencies.
+for name in ("libxcb-cursor.so.0", "libxcb-icccm.so.4", "libxcb-image.so.0",
+             "libxcb-keysyms.so.1", "libxcb-render-util.so.0", "libxcb-util.so.1",
+             "libxcb-xkb.so.1", "libxkbcommon-x11.so.0"):
+    path = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
+                 if line.split() and line.split()[0] == name), None)
+    if not path:
+        raise SystemExit("Missing Qt platform library: " + name)
+    shutil.copy2(path, dest / name)
+
 missing = []
 out = subprocess.check_output(["readelf", "-d", str(entry)], text=True, errors="replace")
 for name in re.findall(r"Shared library: \[([^\]]+)\]", out):
@@ -238,15 +248,23 @@ cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/yucha.png"
 
 OUT="$DIST/yucha-x86_64.AppImage"
 rm -f "$OUT"
+case "$channel" in
+    stable) set -- -u 'gh-releases-zsync|yrmuq|yucha|latest|yucha-x86_64.AppImage.zsync' ;;
+    prerelease) set -- -u "zsync|https://yrmuq.github.io/yucha/yucha-x86_64.AppImage.zsync" ;;
+    draft) set -- ;;
+    *) echo "Unknown AppImage channel: $channel" >&2; exit 1 ;;
+esac
 (
     cd "$DIST"
-    ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" \
-        -u 'gh-releases-zsync|yrmuq|yucha|latest|yucha-x86_64.AppImage.zsync' "$APPDIR" "$OUT"
+    ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$@" "$APPDIR" "$OUT"
 )
-test -s "$OUT.zsync"
 python3 "$PACK/check-abi.py" "$OUT"
 chmod +x "$OUT"
+if [ "$channel" = prerelease ]; then
+    test -n "${YUCHA_PRERELEASE_URL:-}"
+    zsyncmake -u "$YUCHA_PRERELEASE_URL" -o "$OUT.zsync" "$OUT"
+fi
 echo "wrote $OUT"
 ls -lh "$OUT"
 
-python3 "$PACK/verify.py" "$DIST" --write
+python3 "$PACK/verify.py" "$DIST" --channel "$channel" --write

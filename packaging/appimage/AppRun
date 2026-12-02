@@ -1,9 +1,12 @@
 #!/bin/sh
 # Copyright (C) 2026 yrmuq
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Entry point for the test AppImage. The image is not a release.
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
+if [ -f "$HERE/payload/.build-channel" ]; then
+    YUCHA_CHANNEL="$(cat "$HERE/payload/.build-channel")"
+    export YUCHA_CHANNEL
+fi
 export YUCHA_MPV="${YUCHA_MPV:-$HERE/mpv-launch}"
 export YUCHA_LIBMPV="${YUCHA_LIBMPV:-$HERE/usr/lib/yucha/libmpv.so.2}"
 export LD_LIBRARY_PATH="$HERE/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

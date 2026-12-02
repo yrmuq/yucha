@@ -45,7 +45,7 @@ class AppImageTests(unittest.TestCase):
         output = """Version definition section '.gnu.version_d' contains 1 entry:
   Name: GLIBC_2.43
 Version needs section '.gnu.version_r' contains 1 entry:
-  Name: GLIBC_2.41
+  Name: GLIBC_2.39
 """
         with tempfile.TemporaryDirectory() as directory:
             library = Path(directory) / "library.so"

@@ -7,7 +7,7 @@ if [ -f dist/yucha-x86_64-test.flatpak ]; then
     echo "Flatpak publication is on hold until explicitly requested." >&2
     exit 1
 fi
-python3 packaging/appimage/verify.py dist
+python3 packaging/appimage/verify.py dist --channel draft
 current="$(git ls-remote origin refs/heads/dev | cut -f1)"
 if [ "$current" != "$GITHUB_SHA" ]; then
     echo "Skipping superseded draft build $GITHUB_SHA"
@@ -15,7 +15,8 @@ if [ "$current" != "$GITHUB_SHA" ]; then
 fi
 draft="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,name,isDraft \
     --jq '.[] | select(.isDraft and .name == "yucha dev") | .tagName' | head -n 1)"
-printf 'Development build from dev. Not a release.\nCommit: %s\n' "$GITHUB_SHA" > notes.md
+version="$(python3 -c 'from yucha import __version__; print(__version__)')"
+printf 'Development build from dev.\nVersion: %s\nCommit: %s\n' "$version" "$GITHUB_SHA" > notes.md
 if [ -z "$draft" ]; then
     # GitHub leaves the tag uncreated while this release remains a draft.
     draft=dev
@@ -23,12 +24,12 @@ if [ -z "$draft" ]; then
         --notes-file notes.md --repo "$GITHUB_REPOSITORY"
 fi
 gh release upload "$draft" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-if [ ! -f dist/yucha-x86_64-test.flatpak ]; then
-    if gh release view "$draft" --repo "$GITHUB_REPOSITORY" --json assets \
-        --jq '.assets[].name' | grep -Fxq yucha-x86_64-test.flatpak; then
-        gh release delete-asset "$draft" yucha-x86_64-test.flatpak --yes --repo "$GITHUB_REPOSITORY"
+assets="$(gh release view "$draft" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+printf '%s\n' "$assets" | while IFS= read -r asset; do
+    if [ -n "$asset" ] && [ ! -f "dist/$asset" ]; then
+        gh release delete-asset "$draft" "$asset" --yes --repo "$GITHUB_REPOSITORY"
     fi
-fi
+done
 gh release edit "$draft" --draft --target "$GITHUB_SHA" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
 
 python3 packaging/release/verify-upload.py "$draft" true

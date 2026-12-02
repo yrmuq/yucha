@@ -1,0 +1,41 @@
+name: Merge verified dependency updates
+on:
+  workflow_run:
+    workflows: [Dependency checks]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-dependency-prs
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/dependency-checks.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Merge the verified PR revision into deps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          count="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" --jq '[.artifacts[] | select(.name == "dependency-candidate" and (.expired | not))] | length')"
+          if [[ "$count" == 1 ]]; then
+            gh run download "$RUN" --name dependency-candidate
+            python3 packaging/release/dependency.py merge
+          fi
+
