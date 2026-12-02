@@ -88,6 +88,8 @@ def main():
         version = next_version(read_version(stable), records)
         tag = "v" + version
         notes = deps_notes(git("diff", stable, source, "--", "requirements.txt", ".github", "packaging/appimage/build.sh"))
+        if not notes:
+            notes = "Weekly dependency snapshot."
         git("checkout", "--detach", source)
         write_version(version)
         git("add", SOURCE)

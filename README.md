@@ -88,7 +88,7 @@ Choose the [latest stable release](https://github.com/yrmuq/yucha/releases/lates
 
 ### AppImage
 
-Requires `x86_64` Linux with `glibc 2.39` or newer and working desktop graphics drivers. The package includes the Python runtime and playback libraries; no separate `mpv` program is required.
+AppImages built on Ubuntu 24.04 require `x86_64` Linux with `glibc 2.39` or newer and working desktop graphics drivers. For older packages, check the README for the corresponding tag. The package includes the Python runtime and playback libraries.
 
 Download the `.AppImage` from the [latest stable release](https://github.com/yrmuq/yucha/releases/latest), or select another build from [all releases](https://github.com/yrmuq/yucha/releases). Use [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) for installation, desktop integration, and updates.
 
@@ -114,7 +114,7 @@ The file chooser uses `xdg-desktop-portal` through Qt, with Qt's own chooser as 
 
 ### Flatpak
 
-Flatpak distribution is planned. Flatpak packages are not published in stable releases or development drafts.
+Stable Flatpak distribution is planned. A maintainer can request an x86_64 Flatpak test bundle in a manual development build.
 
 ---
 

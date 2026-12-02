@@ -21,6 +21,9 @@ def verify(tag, draft):
     if draft and (("Commit: " + os.environ["GITHUB_SHA"]) not in release.get("body", "")
                   or release.get("target_commitish") != os.environ["GITHUB_SHA"]):
         raise SystemExit("Draft does not identify this source commit")
+    version = os.environ.get("YUCHA_EXPECTED_VERSION")
+    if draft and version and f"Version: {version}" not in release.get("body", "").splitlines():
+        raise SystemExit("Draft does not identify the source version")
     assets = {asset["name"]: asset for asset in release["assets"]}
     files = {path.name: path for path in Path("dist").iterdir() if path.is_file()}
     if set(assets) != set(files):

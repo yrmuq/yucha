@@ -36,14 +36,16 @@ jobs:
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then
             exit 0
           fi
-          python3 packaging/release/check-release-scan.py "$(git rev-parse "$GITHUB_SHA^2")"
+          python3 packaging/release/check-release-scan.py "$(git rev-parse "$GITHUB_SHA^2")" "$RUNNER_TEMP/release-constraints.txt"
           git bundle create "$RUNNER_TEMP/stable.bundle" "refs/tags/v$version" "^$GITHUB_SHA"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.tag.outputs.version != ''
         with:
           name: release-version
-          path: ${{ runner.temp }}/stable.bundle
+          path: |
+            ${{ runner.temp }}/stable.bundle
+            ${{ runner.temp }}/release-constraints.txt
           if-no-files-found: error
 
   build:
@@ -66,6 +68,7 @@ jobs:
           git fetch "$RUNNER_TEMP/stable.bundle" "refs/tags/v$VERSION:refs/tags/v$VERSION"
           git checkout --detach "v$VERSION"
           test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
+          cp "$RUNNER_TEMP/release-constraints.txt" .ci-constraints.txt
       - uses: ./.github/actions/build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

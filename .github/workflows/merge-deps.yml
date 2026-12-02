@@ -38,4 +38,3 @@ jobs:
             gh run download "$RUN" --name dependency-candidate
             python3 packaging/release/dependency.py merge
           fi
-

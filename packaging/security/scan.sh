@@ -37,4 +37,5 @@ Path(sys.argv[2]).write_text("".join(
 PY
 "$trivy" fs "${flags[@]}" --skip-db-update --scanners vuln --format json \
     --output "$output/python.json" "$scratch/python"
+cp "$scratch/python/requirements.txt" "$output/constraints.txt"
 printf '%s\n' "$target" > "$output/source"

@@ -4,6 +4,10 @@ on:
     branches: [dev]
   workflow_dispatch:
     inputs:
+      include_flatpak:
+        description: Include the optional x86_64 Flatpak test package in the dev draft.
+        type: boolean
+        default: false
       scan_release:
         description: Run the exact-SHA Trivy release check instead of a draft build.
         type: boolean
@@ -28,6 +32,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/build
+      - name: Build the explicitly requested Flatpak test package
+        if: github.event_name == 'workflow_dispatch' && inputs.include_flatpak == true
+        run: bash packaging/flatpak/build-test.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-${{ github.sha }}-${{ github.run_id }}
@@ -58,6 +65,7 @@ jobs:
       - name: Update existing draft
         env:
           GH_TOKEN: ${{ github.token }}
+          YUCHA_INCLUDE_FLATPAK: ${{ github.event_name == 'workflow_dispatch' && inputs.include_flatpak == true }}
         run: bash packaging/release/draft.sh
   release-scan:
     if: github.ref == 'refs/heads/dev' && (inputs.scan_release == true || inputs.scan_only == true)

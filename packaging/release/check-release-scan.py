@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def main():
-    source = sys.argv[1]
+    source, constraints = sys.argv[1:]
     repo = os.environ["GITHUB_REPOSITORY"]
     recent = datetime.now(timezone.utc) - timedelta(hours=4)
     for workflow in ("trivy.yml", "dev.yml"):
@@ -32,6 +32,7 @@ def main():
                 folder = Path(working)
                 if ((folder / "source").read_text().strip() == source
                         and (folder / "purpose").read_text().strip() == "release"):
+                    Path(constraints).write_bytes((folder / "constraints.txt").read_bytes())
                     print(f"Verified the fresh dev scan: {run['html_url']}")
                     return
     raise SystemExit(f"No fresh, successful release Trivy scan for dev commit {source}")

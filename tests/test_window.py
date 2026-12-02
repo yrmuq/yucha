@@ -219,7 +219,7 @@ class WindowTests(unittest.TestCase):
             self.assertNotIn("cookies", self.window.ctl.properties["ytdl-raw-options"])
             extract.side_effect = FileNotFoundError("test profile missing")
             finish_import(dialog)
-            self.assertEqual(dialog.status.text(), i18n.tr(139))
+            self.assertEqual(dialog.status.text(), i18n.tr_error(139))
             self.assertFalse(cookie_file().exists())
             dialog.reject()
             dialog._import_done(cookies, 0)

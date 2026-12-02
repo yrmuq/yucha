@@ -62,10 +62,14 @@ test -x "$APPDIR/python/bin/python3"
 tar -xJf "$NODE_TAR" -C "$APPDIR/usr/bin" --strip-components=2 "$NODE_DIST/bin/node"
 tar -xJOf "$NODE_TAR" "$NODE_DIST/LICENSE" > "$APPDIR/payload/LICENSE.node"
 
+set --
+if [ -f "$ROOT/.ci-constraints.txt" ]; then
+    set -- --constraint "$ROOT/.ci-constraints.txt"
+fi
 PIP_CACHE_DIR="$CACHE/pip" "$APPDIR/python/bin/python3" -m pip install \
     --disable-pip-version-check \
     --no-warn-script-location \
-    -r "$ROOT/requirements.txt"
+    "$@" -r "$ROOT/requirements.txt"
 # pip itself is not used when the image runs.
 site=$("$APPDIR/python/bin/python3" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 rm -rf "$site/pip" "$site"/pip-*.dist-info

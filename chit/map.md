@@ -23,7 +23,7 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `packaging/appimage/build.sh` — builds the image and `.zsync`, bundles `libmpv` and PipeWire client modules/config, stages a separate libva fallback, writes the `mpv --version` stub.
 - `packaging/appimage/build-ci.sh` — all CI builds use Ubuntu 24.04 LTS with glibc 2.39; tests run with the bundled Python and libraries.
 - `packaging/appimage/verify.py` — checks final update metadata, zsync contents and release checksums.
-- `packaging/flatpak/build-test.sh` — standalone x86_64 test builder, disconnected from publication workflows.
+- `packaging/flatpak/build-test.sh` — standalone x86_64 test builder, selected with `include_flatpak` in a manual dev run.
 - `.github/actions/build/` — shared desktop build and dependency cache.
 - `packaging/appimage/check-abi.py` — rejects ELF dependencies newer than glibc 2.39 before publication, including dependency prereleases.
 - `packaging/appimage/AppRun` — selects matching Fontconfig defaults and host libva when the loader accepts it, otherwise the staged fallback; sets driver and bundled PipeWire paths, `YUCHA_MPV`, and `YUCHA_LIBMPV`.
@@ -31,7 +31,7 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `.github/workflows/appimage.yml` — manual package checks; an explicit `refresh_stable` request can refresh stable assets after automation-only changes.
 - `packaging/release/rebuild.py` — optional manual stable asset refresh from `main`, allowed only when application and packaging sources still match the existing stable tag; does not move the tag or change the version.
 - `.github/workflows/release.yml` — a merge from `dev` into `main` raises Y, publishes, then merges the published commit back into `dev`. Pending dependency changes block publication; successful publication refreshes the dev draft.
-- `.github/workflows/dev.yml` — tests every dev push and updates the existing draft without a tag; Flatpak publication is on hold, including drafts.
+- `.github/workflows/dev.yml` — tests every dev push and updates the existing draft without a tag; Flatpak test packages require a manual request.
 - `.github/workflows/weekly-deps.yml` — freezes the Friday deps source and version, scans and builds it, then publishes the dependency prerelease.
 - `.github/workflows/dependency-pins.yml` — refreshes runtime, build image and scanner pins through verified PRs to deps.
 - `.github/workflows/trivy.yml` — scans the exact repository and resolved Python packages with a fresh vulnerability database. `packaging/security/` formats findings and checks Python fixes.
