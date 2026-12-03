@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """yucha — mpv window plus the Syncplay client, without Syncplay's window."""
 
-__version__ = "0.11.4"
+__version__ = "0.12.0"
 
 
 def version_tuple(text):
@@ -22,15 +22,16 @@ def version_tuple(text):
     return tuple(parts) or None
 
 
-def newer_stable(current, releases):
-    """Newest stable release newer than current. Drafts and prereleases do not count."""
+def newer_stable(current, releases, include_prereleases=False):
+    """Newest published release newer than current on the selected channel."""
     current_v = version_tuple(current)
     if current_v is None:
         return None
     best = None
     best_v = None
     for item in releases:
-        if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+        if (not isinstance(item, dict) or item.get("draft")
+                or (item.get("prerelease") and not include_prereleases)):
             continue
         found = version_tuple(item.get("tag_name") or "")
         if found is None or found <= current_v:
@@ -44,8 +45,9 @@ def newer_stable(current, releases):
 
 
 def fetch_newer_stable(current):
-    """Newest stable release newer than current, or None. Drafts and prereleases are ignored."""
+    """Check the update channel of the installed package."""
     import json
+    import os
     import urllib.request
     request = urllib.request.Request(
         "https://api.github.com/repos/yrmuq/yucha/releases?per_page=30",
@@ -53,4 +55,6 @@ def fetch_newer_stable(current):
     )
     with urllib.request.urlopen(request, timeout=8) as response:
         payload = json.loads(response.read().decode("utf-8"))
-    return newer_stable(current, payload)
+    if not isinstance(payload, list):
+        raise ValueError("Invalid response from GitHub Releases")
+    return newer_stable(current, payload, include_prereleases=os.environ.get("YUCHA_CHANNEL") == "prerelease")

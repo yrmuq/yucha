@@ -1,7 +1,7 @@
 # lore
 
 ## Protected Areas
-- Retain `.github/allocated-versions.txt` permanently so deleting a prerelease or tag cannot make its version number reusable.
+- Retain the historical `.github/allocated-versions.txt` ledger, the `deps-week-*` reservations and the `deps-published-*` tags to keep removed prereleases from being allocated or published again.
 - Treat `third_party/mpv` and `third_party/syncplay` as upstream snapshots; do not edit them without an explicit request to update those trees.
 - Keep Qt limited to `PySide6_Essentials`; do not introduce add-ons, WebEngine, or PDF modules.
 
@@ -17,7 +17,7 @@
 
 ## Compatibility Workarounds
 - Pair AppImage Fontconfig defaults with the bundled library until compatibility with newer host syntax is verified; Fedora configs use unsupported generic-family syntax, while system and user font directories must remain accessible.
-- Keep AppImage native dependencies compatible with glibc 2.41; the earlier newer baseline prevented startup on the test environment, and raising this floor requires an explicit compatibility decision.
+- Build the AppImage on AlmaLinux 10.3 and keep the glibc 2.39 ABI. Use libmpv 0.40 or newer with FFmpeg 7.1, because the Ubuntu 24.04 stack dropped frames on the native Wayland test desktop.
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.

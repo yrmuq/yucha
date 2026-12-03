@@ -13,7 +13,7 @@ from twisted.internet import reactor
 
 from yucha.bridge import Bridge
 from yucha.configstore import ConfigStore, bounded_int, dev_settings, font_name, hex_color, port_number, runtime_dir, youtube_quality
-from yucha.i18n import languages, tr, use
+from yucha.i18n import languages, tr_error, use
 from yucha.player_ui import PlayerUI
 from yucha.session import launch_player, make_client, submit_login
 
@@ -54,7 +54,7 @@ class App(object):
             self.bridge.emit({
                 "e": "conn",
                 "state": "failed",
-                "text": tr(46),
+                "text": tr_error(46),
                 "openPanel": True,
             })
             return
@@ -76,7 +76,7 @@ class App(object):
                 self.bridge.emit({
                     "e": "conn",
                     "state": "failed",
-                    "text": tr(46),
+                    "text": tr_error(46),
                     "openPanel": True,
                 })
                 return
@@ -203,7 +203,7 @@ def main():
         except Exception as exc:
             if not getattr(tick, "reported", False):
                 tick.reported = True
-                print("yucha: {}".format(exc), file=sys.stderr)
+                print(tr_error(166, exc), file=sys.stderr)
 
     timer = QTimer()
     timer.timeout.connect(tick)

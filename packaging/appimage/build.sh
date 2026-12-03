@@ -1,8 +1,6 @@
 #!/bin/sh
 # Copyright (C) 2026 yrmuq
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build a test AppImage. Not a 1.0 release. x86_64 only.
-# Flatpak waits until 1.0. See packaging/appimage/BUNDLED.txt.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
@@ -12,7 +10,8 @@ CACHE="$WORK/cache"
 APPDIR="$WORK/AppDir"
 DIST="$ROOT/dist"
 mkdir -p "$CACHE" "$DIST"
-rm -f "$DIST/yucha-x86_64-test.flatpak" "$DIST/SHA256SUMS"
+rm -f "$DIST/yucha-x86_64-test.flatpak" "$DIST/SHA256SUMS" "$DIST/yucha-x86_64.AppImage.zsync"
+channel=${YUCHA_CHANNEL:-stable}
 
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 PY_SHA="7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff"
@@ -63,10 +62,14 @@ test -x "$APPDIR/python/bin/python3"
 tar -xJf "$NODE_TAR" -C "$APPDIR/usr/bin" --strip-components=2 "$NODE_DIST/bin/node"
 tar -xJOf "$NODE_TAR" "$NODE_DIST/LICENSE" > "$APPDIR/payload/LICENSE.node"
 
+set --
+if [ -f "$ROOT/.ci-constraints.txt" ]; then
+    set -- --constraint "$ROOT/.ci-constraints.txt"
+fi
 PIP_CACHE_DIR="$CACHE/pip" "$APPDIR/python/bin/python3" -m pip install \
     --disable-pip-version-check \
     --no-warn-script-location \
-    -r "$ROOT/requirements.txt"
+    "$@" -r "$ROOT/requirements.txt"
 # pip itself is not used when the image runs.
 site=$("$APPDIR/python/bin/python3" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 rm -rf "$site/pip" "$site"/pip-*.dist-info
@@ -83,6 +86,7 @@ chmod +x "$APPDIR/usr/bin/yt-dlp"
 
 cp -a "$ROOT/yucha" "$ROOT/languages" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" \
     "$APPDIR/payload/"
+printf '%s\n' "$channel" > "$APPDIR/payload/.build-channel"
 cp -a "$ROOT/third_party/syncplay" "$ROOT/third_party/README.md" \
     "$APPDIR/payload/third_party/"
 cp -a "$PACK/BUNDLED.txt" "$APPDIR/payload/BUNDLED.txt"
@@ -92,7 +96,7 @@ find "$APPDIR/payload" -name '*.pyc' -delete
 
 # The picture is drawn by libmpv inside the window, not by a second mpv
 # window. Copy the library and the libraries it needs, except the ones the
-# desktop already provides (libc, OpenGL, Wayland).
+# desktop already provides (libc, the graphics driver and display clients).
 APPDIR="$APPDIR" python3 - << 'PY'
 import os, re, shutil, subprocess
 from pathlib import Path
@@ -106,7 +110,7 @@ for line in listed.splitlines():
         src = line.split("=>", 1)[1].strip()
         break
 if not src or not os.path.isfile(src):
-    raise SystemExit("libmpv was not found. Install the libmpv2 package and rerun.")
+    raise SystemExit("libmpv was not found. Install the libmpv shared library and rerun.")
 
 skip = (
     "libc.so", "libm.so", "libdl.so", "librt.so", "libpthread.so",
@@ -120,8 +124,8 @@ def skipped(name):
     return any(name.startswith(prefix) for prefix in skip)
 
 def take(path, subdir=""):
-    # Keep the name the loader asks for. ldd prints libavcodec.so.60, which
-    # is a link to libavcodec.so.60.31.102. Copying only the real file leaves
+    # Keep the name the loader asks for. ldd prints the SONAME, which can
+    # be a link to a versioned file. Copying only the real file leaves
     # the short name missing, and the player dies on startup.
     if not os.path.exists(path):
         return
@@ -154,6 +158,13 @@ entry = dest / "libmpv.so.2"
 if not entry.exists():
     shutil.copy2(os.path.realpath(src), entry)
 
+# AlmaLinux's sdl2-compat loads SDL3 with dlopen, so ldd does not list it.
+sdl3 = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
+             if "libSDL3.so.0 " in line and "=>" in line), None)
+if not sdl3:
+    raise SystemExit("Missing SDL3 runtime for sdl2-compat")
+take(sdl3)
+
 # PipeWire loads its client modules and SPA factories with dlopen, outside ldd.
 pipewire = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
                  if "libpipewire-0.3.so.0 " in line and "=>" in line), None)
@@ -180,6 +191,16 @@ if pipewire:
         for plugin in plugins:
             take(str(plugin), "spa-0.2/" + directory)
 
+# Qt's platform plugins load XCB helpers that are not libmpv dependencies.
+for name in ("libxcb-cursor.so.0", "libxcb-icccm.so.4", "libxcb-image.so.0",
+             "libxcb-keysyms.so.1", "libxcb-render-util.so.0", "libxcb-util.so.1",
+             "libxcb-xkb.so.1", "libxkbcommon-x11.so.0"):
+    path = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
+                 if line.split() and line.split()[0] == name), None)
+    if not path:
+        raise SystemExit("Missing Qt platform library: " + name)
+    shutil.copy2(path, dest / name)
+
 missing = []
 out = subprocess.check_output(["readelf", "-d", str(entry)], text=True, errors="replace")
 for name in re.findall(r"Shared library: \[([^\]]+)\]", out):
@@ -189,6 +210,15 @@ for name in re.findall(r"Shared library: \[([^\]]+)\]", out):
         missing.append(name)
 if missing:
     raise SystemExit("libmpv is missing libraries:\n" + "\n".join(missing))
+# Absolute RPM search paths can select host libraries ahead of the AppImage.
+for library in sorted(dest.rglob("*.so*")):
+    if not library.is_file() or library.is_symlink():
+        continue
+    rpath = subprocess.check_output(["patchelf", "--print-rpath", library], text=True).strip().split(":")
+    if any(path.startswith("/") for path in rpath):
+        relative = ":".join(path for path in rpath if path and not path.startswith("/"))
+        command = ["--set-rpath", relative] if relative else ["--remove-rpath"]
+        subprocess.run(["patchelf", *command, library], check=True)
 fallback = dest / "libva-fallback"
 fallback.mkdir(exist_ok=True)
 for pattern in ("libva.so*", "libva-drm.so*", "libva-x11.so*", "libva-wayland.so*"):
@@ -200,7 +230,11 @@ PY
 mkdir -p "$APPDIR/usr/etc/fonts"
 # Host configurations may use syntax newer than the bundled Fontconfig library.
 cp -aL /etc/fonts/fonts.conf /etc/fonts/conf.d "$APPDIR/usr/etc/fonts/"
-cp /usr/share/doc/fontconfig-config/copyright "$APPDIR/payload/LICENSE.fontconfig"
+if [ -f /usr/share/licenses/fontconfig/COPYING ]; then
+    cp /usr/share/licenses/fontconfig/COPYING "$APPDIR/payload/LICENSE.fontconfig"
+else
+    cp /usr/share/doc/fontconfig-config/copyright "$APPDIR/payload/LICENSE.fontconfig"
+fi
 
 QT_QPA_PLATFORM=offscreen PYTHONNOUSERSITE=1 PYTHONPATH="$APPDIR/payload" \
     FONTCONFIG_PATH="$APPDIR/usr/etc/fonts" FONTCONFIG_FILE="$APPDIR/usr/etc/fonts/fonts.conf" \
@@ -212,21 +246,51 @@ python3 "$PACK/check-abi.py" "$APPDIR"
 cp "$PACK/AppRun" "$APPDIR/AppRun"
 # Syncplay runs `mpv --version` and then attaches to libmpv. The stub
 # prints the version of the libmpv package copied above.
-raw=""
-if dpkg-query -W -f='${Status}' libmpv2 2>/dev/null | grep -q 'install ok installed'; then
-    raw=$(dpkg-query -W -f='${Version}' libmpv2)
-elif dpkg-query -W -f='${Status}' libmpv-dev 2>/dev/null | grep -q 'install ok installed'; then
-    raw=$(dpkg-query -W -f='${Version}' libmpv-dev)
-else
-    echo "libmpv2 is not installed" >&2
-    exit 1
-fi
-raw=${raw#*:}
-raw=${raw%%[-+]*}
-if ! printf '%s\n' "$raw" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-    echo "libmpv version is not numeric: $raw" >&2
-    exit 1
-fi
+raw=$(
+    PYTHONNOUSERSITE=1 PYTHONPATH="$APPDIR/payload" \
+        YUCHA_LIBMPV="$APPDIR/usr/lib/yucha/libmpv.so.2" \
+        LD_LIBRARY_PATH="$APPDIR/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$APPDIR/python/bin/python3" - <<'PYMPV'
+import ctypes
+import os
+import re
+from pathlib import Path
+
+from yucha.engine import _import_mpv
+
+mpv = _import_mpv()
+bundle = Path(os.environ["YUCHA_LIBMPV"]).parent
+image = bundle.parents[2]
+external = set()
+for line in Path("/proc/self/maps").read_text().splitlines():
+    fields = line.split(maxsplit=5)
+    if len(fields) == 6 and fields[5].startswith("/"):
+        path = Path(fields[5])
+        if (bundle / path.name).exists() and not path.is_relative_to(image):
+            external.add(str(path))
+if external:
+    raise SystemExit("Host libraries shadow AppImage dependencies:\n" + "\n".join(sorted(external)))
+
+player = mpv.MPV(vo="null", ao="null", config="no")
+try:
+    version = re.search(r"\bv?(\d+\.\d+\.\d+)\b", player.mpv_version)
+    if not version:
+        raise SystemExit("Unable to read the bundled libmpv version")
+    if tuple(map(int, version[1].split("."))) < (0, 40, 0):
+        raise SystemExit("The AppImage requires libmpv 0.40 or newer")
+    avcodec = ctypes.CDLL(os.path.join(os.path.dirname(os.environ["YUCHA_LIBMPV"]), "libavcodec.so.61"))
+    avcodec.avcodec_find_decoder_by_name.argtypes = [ctypes.c_char_p]
+    avcodec.avcodec_find_decoder_by_name.restype = ctypes.c_void_p
+    for codec in (b"h264", b"hevc", b"av1"):
+        if not avcodec.avcodec_find_decoder_by_name(codec):
+            raise SystemExit("Bundled FFmpeg is missing the decoder for " + codec.decode())
+    print(version[1])
+finally:
+    player.terminate()
+PYMPV
+)
+mkdir -p "$APPDIR/usr/lib/yucha/fontconfig-fallback"
+mv "$APPDIR"/usr/lib/yucha/libfontconfig.so.* "$APPDIR/usr/lib/yucha/fontconfig-fallback/"
 printf '%s\n' '#!/bin/sh' "echo \"mpv ${raw}\"" > "$APPDIR/mpv-launch"
 chmod +x "$APPDIR/AppRun" "$APPDIR/mpv-launch"
 ln -s ../../AppRun "$APPDIR/usr/bin/yucha"
@@ -238,15 +302,17 @@ cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/yucha.png"
 
 OUT="$DIST/yucha-x86_64.AppImage"
 rm -f "$OUT"
+case "$channel" in
+    stable) set -- -u 'gh-releases-zsync|yrmuq|yucha|latest|yucha-x86_64.AppImage.zsync' ;;
+    prerelease) set -- -u "zsync|https://yrmuq.github.io/yucha/yucha-x86_64.AppImage.zsync" ;;
+    draft) set -- ;;
+    *) echo "Unknown AppImage channel: $channel" >&2; exit 1 ;;
+esac
 (
     cd "$DIST"
-    ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" \
-        -u 'gh-releases-zsync|yrmuq|yucha|latest|yucha-x86_64.AppImage.zsync' "$APPDIR" "$OUT"
+    ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$@" "$APPDIR" "$OUT"
 )
-test -s "$OUT.zsync"
 python3 "$PACK/check-abi.py" "$OUT"
 chmod +x "$OUT"
 echo "wrote $OUT"
 ls -lh "$OUT"
-
-python3 "$PACK/verify.py" "$DIST" --write

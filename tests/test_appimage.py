@@ -4,6 +4,7 @@
 import json
 import hashlib
 import importlib.util
+import itertools
 import os
 import shutil
 import subprocess
@@ -45,7 +46,7 @@ class AppImageTests(unittest.TestCase):
         output = """Version definition section '.gnu.version_d' contains 1 entry:
   Name: GLIBC_2.43
 Version needs section '.gnu.version_r' contains 1 entry:
-  Name: GLIBC_2.41
+  Name: GLIBC_2.39
 """
         with tempfile.TemporaryDirectory() as directory:
             library = Path(directory) / "library.so"
@@ -58,7 +59,7 @@ Version needs section '.gnu.version_r' contains 1 entry:
                 with self.assertRaisesRegex(SystemExit, r"requires GLIBC_2\.43"):
                     abi.check([library.parent])
 
-    def test_launcher_selects_host_vaapi_or_fallback_and_relocates_pipewire(self):
+    def test_launcher_selects_host_libraries_or_fallbacks_and_relocates_pipewire(self):
         with tempfile.TemporaryDirectory(prefix="yucha appimage ") as directory:
             root = Path(directory)
             (root / "python/bin").mkdir(parents=True)
@@ -68,9 +69,11 @@ Version needs section '.gnu.version_r' contains 1 entry:
 import json, os, sys
 from pathlib import Path
 if '-c' in sys.argv:
-    sys.exit(int(os.environ['TEST_PROBE_EXIT']))
+    probe = 'FONTCONFIG' if 'libfontconfig.so.1' in sys.argv[-1] else 'LIBVA'
+    sys.exit(int(os.environ[f'TEST_{probe}_EXIT']))
 keys = ('LD_LIBRARY_PATH', 'LIBVA_DRIVERS_PATH', 'SPA_PLUGIN_DIR',
-        'PIPEWIRE_MODULE_DIR', 'PIPEWIRE_CONFIG_DIR', 'YUCHA_LIBMPV')
+        'PIPEWIRE_MODULE_DIR', 'PIPEWIRE_CONFIG_DIR', 'YUCHA_LIBMPV',
+        'FONTCONFIG_PATH', 'FONTCONFIG_FILE')
 Path(os.environ['TEST_RESULT']).write_text(json.dumps({
     'args': sys.argv[1:], 'env': {key: os.environ.get(key) for key in keys}}))
 ''')
@@ -79,15 +82,19 @@ Path(os.environ['TEST_RESULT']).write_text(json.dumps({
             env = {**os.environ, "TEST_RESULT": str(result), "YUCHA_LIBMPV": "",
                    "LD_LIBRARY_PATH": "/existing libraries", "LIBVA_DRIVERS_PATH": "/custom/drivers",
                    "SPA_PLUGIN_DIR": "", "PIPEWIRE_MODULE_DIR": "", "PIPEWIRE_CONFIG_DIR": ""}
+            for key in ("FONTCONFIG_PATH", "FONTCONFIG_FILE"):
+                env.pop(key, None)
             library_dir = str(root / "usr/lib/yucha")
-            for probe_exit in (0, 1):
-                with self.subTest(probe_exit=probe_exit):
-                    env["TEST_PROBE_EXIT"] = str(probe_exit)
+            for libva_exit, fontconfig_exit in itertools.product((0, 1), repeat=2):
+                with self.subTest(libva_exit=libva_exit, fontconfig_exit=fontconfig_exit):
+                    env.update(TEST_LIBVA_EXIT=str(libva_exit), TEST_FONTCONFIG_EXIT=str(fontconfig_exit))
                     subprocess.run(["sh", str(root / "AppRun"), "/video with spaces.mkv"], env=env, check=True)
                     data = json.loads(result.read_text())
                     self.assertEqual(data["args"], ["-m", "yucha", "/video with spaces.mkv"])
                     paths = [library_dir, "/existing libraries"]
-                    if probe_exit:
+                    if fontconfig_exit:
+                        paths.insert(0, library_dir + "/fontconfig-fallback")
+                    if libva_exit:
                         paths.insert(0, library_dir + "/libva-fallback")
                     self.assertEqual(data["env"]["LD_LIBRARY_PATH"], ":".join(paths))
                     self.assertEqual(data["env"]["YUCHA_LIBMPV"], library_dir + "/libmpv.so.2")
@@ -95,7 +102,10 @@ Path(os.environ['TEST_RESULT']).write_text(json.dumps({
                     self.assertEqual(data["env"]["SPA_PLUGIN_DIR"], library_dir + "/spa-0.2")
                     self.assertEqual(data["env"]["PIPEWIRE_MODULE_DIR"], library_dir + "/pipewire-0.3")
                     self.assertEqual(data["env"]["PIPEWIRE_CONFIG_DIR"], str(root / "usr/share/pipewire"))
+                    fonts = root / "usr/etc/fonts"
+                    self.assertEqual(data["env"]["FONTCONFIG_PATH"], str(fonts) if fontconfig_exit else None)
+                    self.assertEqual(data["env"]["FONTCONFIG_FILE"], str(fonts / "fonts.conf") if fontconfig_exit else None)
             overrides = {key: "/custom/" + key for key in
-                         ("SPA_PLUGIN_DIR", "PIPEWIRE_MODULE_DIR", "PIPEWIRE_CONFIG_DIR")}
+                         ("SPA_PLUGIN_DIR", "PIPEWIRE_MODULE_DIR", "PIPEWIRE_CONFIG_DIR", "FONTCONFIG_PATH", "FONTCONFIG_FILE")}
             subprocess.run(["sh", str(root / "AppRun")], env={**env, **overrides}, check=True)
             self.assertTrue(overrides.items() <= json.loads(result.read_text())["env"].items())

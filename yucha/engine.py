@@ -15,7 +15,7 @@ from PySide6.QtGui import QOpenGLFunctions, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QSizePolicy
 
-from yucha.i18n import trf
+from yucha.i18n import tr_error
 from yucha.youtube import playback_options, youtube_format
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -192,7 +192,7 @@ class Picture(QOpenGLWidget):
                 opengl_init_params={"get_proc_address": self._proc_cb},
             )
         except Exception as exc:
-            self.error = trf(47, exc)
+            self.error = tr_error(47, exc)
             self.ctx = None
             return
         self.ctx.update_cb = self.update
@@ -245,7 +245,7 @@ class Picture(QOpenGLWidget):
             if present:
                 self.ctx.report_swap()
         except Exception as exc:
-            self.error = trf(48, exc)
+            self.error = tr_error(48, exc)
             self.ctx = None
 
     def mousePressEvent(self, event):

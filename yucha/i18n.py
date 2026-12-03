@@ -104,6 +104,11 @@ def trf(number, *args, **kwargs):
             return original or str(number)
 
 
+def tr_error(number, *args):
+    message = trf(number, *args) if args else tr(number)
+    return f"YUCHA-{number}: {message}"
+
+
 def _number(value):
     try:
         return int(value)

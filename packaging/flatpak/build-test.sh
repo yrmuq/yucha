@@ -33,4 +33,4 @@ flatpak run --command=sh org.yqhome.yucha//test -ec '
     /app/lib/yucha/python/bin/python3 -c "import yucha; from yucha.engine import _import_mpv; print(yucha.__version__); _import_mpv()"
 '
 flatpak uninstall --user --noninteractive org.yqhome.yucha//test
-python3 packaging/appimage/verify.py dist --write
+python3 packaging/appimage/verify.py dist --channel draft --write

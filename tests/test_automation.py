@@ -21,6 +21,29 @@ def load(name):
 
 
 class AutomationTests(unittest.TestCase):
+    def test_trivy_waiver_reporting_keeps_the_unfiltered_findings(self):
+        path = ROOT / "packaging/security/report.py"
+        spec = importlib.util.spec_from_file_location("security_report", path)
+        report = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(report)
+        issue = {"VulnerabilityID": "CVE-fixture", "PkgName": "example", "InstalledVersion": "1.0",
+                 "Severity": "HIGH", "FixedVersion": "2.0"}
+        with tempfile.TemporaryDirectory() as working:
+            folder = Path(working)
+            gate = folder / "gate"
+            gate.mkdir()
+            empty = {"SchemaVersion": 2, "Results": []}
+            for root in (folder, gate):
+                (root / "repository.json").write_text(json.dumps(empty))
+            (folder / "python.json").write_text(json.dumps({"SchemaVersion": 2, "Results": [
+                {"Type": "pip", "Target": "requirements.txt", "Vulnerabilities": [issue]}]}))
+            (gate / "python.json").write_text(json.dumps({"SchemaVersion": 2, "Results": [
+                {"Type": "pip", "Target": "requirements.txt", "ExperimentalModifiedFindings": [
+                    {"Finding": issue, "Statement": "fixture scope", "Source": "target/.trivyignore.yaml"}]}]}))
+            self.assertEqual(len(list(report.findings(folder))), 1)
+            self.assertEqual(list(report.findings(gate)), [])
+            self.assertEqual(list(report.ignored_findings(folder)), [(issue, "fixture scope")])
+
     def test_stable_refresh_rejects_runtime_changes_and_nonstable_channels(self):
         rebuild = load("rebuild")
         release = {"tag_name": "v0.11.0", "draft": False, "prerelease": False}
