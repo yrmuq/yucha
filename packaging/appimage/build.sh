@@ -158,6 +158,13 @@ entry = dest / "libmpv.so.2"
 if not entry.exists():
     shutil.copy2(os.path.realpath(src), entry)
 
+# AlmaLinux's sdl2-compat loads SDL3 with dlopen, so ldd does not list it.
+sdl3 = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
+             if "libSDL3.so.0 " in line and "=>" in line), None)
+if not sdl3:
+    raise SystemExit("Missing SDL3 runtime for sdl2-compat")
+take(sdl3)
+
 # PipeWire loads its client modules and SPA factories with dlopen, outside ldd.
 pipewire = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
                  if "libpipewire-0.3.so.0 " in line and "=>" in line), None)
