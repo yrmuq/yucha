@@ -20,13 +20,13 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `tests/test_window.py` — Qt control, settings, and overlay regressions. Runs offscreen without mpv or a room server.
 
 ## Packaging
-- `packaging/appimage/build.sh` — builds the image and `.zsync`, bundles `libmpv` and PipeWire client modules/config, stages a separate libva fallback, writes the `mpv --version` stub.
+- `packaging/appimage/build.sh` — bundles `libmpv` and PipeWire client modules, removes absolute RPM library search paths, stages libva and Fontconfig fallbacks, and builds the image.
 - `packaging/appimage/build-ci.sh` — builds in the AlmaLinux 10.3 image specified by the adjacent Dockerfile and writes zsync metadata on the runner.
 - `packaging/appimage/verify.py` — checks final update metadata, zsync contents and release checksums.
 - `packaging/flatpak/build-test.sh` — standalone x86_64 test builder, selected with `include_flatpak` in a manual dev run.
 - `.github/actions/build/` — shared desktop build and dependency cache.
 - `packaging/appimage/check-abi.py` — rejects ELF dependencies newer than glibc 2.39 before publication, including dependency prereleases.
-- `packaging/appimage/AppRun` — selects matching Fontconfig defaults and host libva when the loader accepts it, otherwise the staged fallback; sets driver and bundled PipeWire paths, `YUCHA_MPV`, and `YUCHA_LIBMPV`.
+- `packaging/appimage/AppRun` — prefers host libva and Fontconfig, selects the matching fallback when needed, and sets driver, PipeWire, and player paths.
 - `requirements.txt` — `PySide6_Essentials`, Twisted, `python-mpv`, and `yt-dlp` with its default dependencies.
 - `.github/workflows/appimage.yml` — manual package checks; an explicit `refresh_stable` request can refresh stable assets after automation-only changes.
 - `packaging/release/rebuild.py` — optional manual stable asset refresh from `main`, allowed only when application and packaging sources still match the existing stable tag; does not move the tag or change the version.

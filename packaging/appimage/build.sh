@@ -210,6 +210,15 @@ for name in re.findall(r"Shared library: \[([^\]]+)\]", out):
         missing.append(name)
 if missing:
     raise SystemExit("libmpv is missing libraries:\n" + "\n".join(missing))
+# Absolute RPM search paths can select host libraries ahead of the AppImage.
+for library in sorted(dest.rglob("*.so*")):
+    if not library.is_file() or library.is_symlink():
+        continue
+    rpath = subprocess.check_output(["patchelf", "--print-rpath", library], text=True).strip().split(":")
+    if any(path.startswith("/") for path in rpath):
+        relative = ":".join(path for path in rpath if path and not path.startswith("/"))
+        command = ["--set-rpath", relative] if relative else ["--remove-rpath"]
+        subprocess.run(["patchelf", *command, library], check=True)
 fallback = dest / "libva-fallback"
 fallback.mkdir(exist_ok=True)
 for pattern in ("libva.so*", "libva-drm.so*", "libva-x11.so*", "libva-wayland.so*"):
@@ -245,10 +254,23 @@ raw=$(
 import ctypes
 import os
 import re
+from pathlib import Path
 
 from yucha.engine import _import_mpv
 
-player = _import_mpv().MPV(vo="null", ao="null", config="no")
+mpv = _import_mpv()
+bundle = Path(os.environ["YUCHA_LIBMPV"]).parent
+external = set()
+for line in Path("/proc/self/maps").read_text().splitlines():
+    fields = line.split(maxsplit=5)
+    if len(fields) == 6 and fields[5].startswith("/"):
+        path = Path(fields[5])
+        if (bundle / path.name).exists() and not path.is_relative_to(bundle):
+            external.add(str(path))
+if external:
+    raise SystemExit("Host libraries shadow AppImage dependencies:\n" + "\n".join(sorted(external)))
+
+player = mpv.MPV(vo="null", ao="null", config="no")
 try:
     version = re.search(r"\bv?(\d+\.\d+\.\d+)\b", player.mpv_version)
     if not version:
@@ -266,6 +288,8 @@ finally:
     player.terminate()
 PYMPV
 )
+mkdir -p "$APPDIR/usr/lib/yucha/fontconfig-fallback"
+mv "$APPDIR"/usr/lib/yucha/libfontconfig.so.* "$APPDIR/usr/lib/yucha/fontconfig-fallback/"
 printf '%s\n' '#!/bin/sh' "echo \"mpv ${raw}\"" > "$APPDIR/mpv-launch"
 chmod +x "$APPDIR/AppRun" "$APPDIR/mpv-launch"
 ln -s ../../AppRun "$APPDIR/usr/bin/yucha"
