@@ -92,7 +92,7 @@ Choose the [latest stable release](https://github.com/yrmuq/yucha/releases/lates
 
 ### AppImage
 
-The AppImage requires `x86_64` Linux with `glibc 2.39` or newer and working desktop graphics drivers. For older packages, check the README for the corresponding tag. The package includes the Python runtime and playback libraries.
+The AppImage requires `x86_64` Linux with `glibc 2.39` or newer and working desktop graphics drivers with OpenGL (`libOpenGL.so.0`). For older packages, check the README for the corresponding tag. The package includes the Python runtime and playback libraries.
 
 Download the `.AppImage` from the [latest stable release](https://github.com/yrmuq/yucha/releases/latest), or select another build from [all releases](https://github.com/yrmuq/yucha/releases). Use [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) for installation, desktop integration, and updates.
 
