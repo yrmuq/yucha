@@ -260,12 +260,13 @@ from yucha.engine import _import_mpv
 
 mpv = _import_mpv()
 bundle = Path(os.environ["YUCHA_LIBMPV"]).parent
+image = bundle.parents[2]
 external = set()
 for line in Path("/proc/self/maps").read_text().splitlines():
     fields = line.split(maxsplit=5)
     if len(fields) == 6 and fields[5].startswith("/"):
         path = Path(fields[5])
-        if (bundle / path.name).exists() and not path.is_relative_to(bundle):
+        if (bundle / path.name).exists() and not path.is_relative_to(image):
             external.add(str(path))
 if external:
     raise SystemExit("Host libraries shadow AppImage dependencies:\n" + "\n".join(sorted(external)))
