@@ -491,6 +491,9 @@ class WindowTests(unittest.TestCase):
 
     def test_playlist_height_adapts_without_covering_chat(self):
         window = self.window
+        # Fixed-height cases need the same font metrics on every build distribution.
+        self.addCleanup(self.qt.setFont, self.qt.font())
+        window.apply_dev({key: {"family": "DejaVu Sans"} for key in ("ui", "alfa", "titles")})
         window.set_panel(True)
         for count in (0, 1, 30):
             window._playlist = [{"path": f"/tmp/{i}.mkv", "name": f"Episode {i + 1}.mkv"} for i in range(count)]
@@ -525,6 +528,8 @@ class WindowTests(unittest.TestCase):
 
     def test_playlist_centers_playing_episode_and_preserves_manual_scroll(self):
         window = self.window
+        self.addCleanup(self.qt.setFont, self.qt.font())
+        window.apply_dev({key: {"family": "DejaVu Sans"} for key in ("ui", "alfa", "titles")})
         window.resize(1280, 520)
         window.set_panel(True)
         window._playlist = [{"path": f"/tmp/{i}.mkv", "name": f"Episode {i + 1}.mkv"} for i in range(6)]
