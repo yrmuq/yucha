@@ -79,27 +79,37 @@ directories = fc.FcConfigGetFontDirs(config)
 paths = []
 while path := fc.FcStrListNext(directories):
     paths.append(path.decode())
-print(json.dumps({'file': os.environ['FONTCONFIG_FILE'], 'path': os.environ['FONTCONFIG_PATH'],
+print(json.dumps({'file': os.environ.get('FONTCONFIG_FILE'), 'path': os.environ.get('FONTCONFIG_PATH'),
                   'fonts': fc.FcConfigGetFonts(config, 0).contents.nfont, 'directories': paths}))
 """)
             python = root / "python/bin/python3"
             python.parent.mkdir(parents=True)
-            python.write_text('#!/bin/sh\nif [ "$1" = "-I" ]; then exit 0; fi\nexec ' +
+            python.write_text('''#!/bin/sh
+if [ "$1" = "-I" ]; then
+    case "$3" in
+        *libfontconfig.so.1*) exit "$TEST_FONTCONFIG_EXIT";;
+    esac
+    exit 0
+fi
+exec ''' +
                               shlex.quote(sys.executable) + ' ' + shlex.quote(str(probe)) + '\n')
             python.chmod(0o755)
             environment = {key: value for key, value in os.environ.items()
                            if key not in ("FONTCONFIG_FILE", "FONTCONFIG_PATH", "FC_DEBUG")}
             environment.update(XDG_CACHE_HOME=str(root / "cache"), XDG_CONFIG_HOME=str(root / "config"),
                                XDG_DATA_HOME=str(root / "data"))
-            result = subprocess.run([str(launcher)], env=environment, text=True, capture_output=True, check=True)
-            found = json.loads(result.stdout)
-            self.assertEqual(found["file"], str(config / "fonts.conf"))
-            self.assertEqual(found["path"], str(config))
-            self.assertGreater(found["fonts"], 0)
-            self.assertIn("/usr/share/fonts", found["directories"])
-            self.assertIn(str(root / "data/fonts"), found["directories"])
-            self.assertNotIn("Fontconfig warning", result.stderr)
-            self.assertNotIn("Fontconfig error", result.stderr)
+            for fallback in (False, True):
+                with self.subTest(fallback=fallback):
+                    environment["TEST_FONTCONFIG_EXIT"] = "1" if fallback else "0"
+                    result = subprocess.run([str(launcher)], env=environment, text=True, capture_output=True, check=True)
+                    found = json.loads(result.stdout)
+                    self.assertEqual(found["file"], str(config / "fonts.conf") if fallback else None)
+                    self.assertEqual(found["path"], str(config) if fallback else None)
+                    self.assertGreater(found["fonts"], 0)
+                    self.assertIn("/usr/share/fonts", found["directories"])
+                    self.assertIn(str(root / "data/fonts"), found["directories"])
+                    self.assertNotIn("Fontconfig warning", result.stderr)
+                    self.assertNotIn("Fontconfig error", result.stderr)
 
     def test_media_paths(self):
         self.assertEqual(media_paths(["--help", "film.mkv"]), ["film.mkv"])

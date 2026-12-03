@@ -1,0 +1,64 @@
+name: Refresh dependency pins
+on:
+  schedule:
+    - cron: "0 9 * * 5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-dependency-pins
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Resolve runtime and AppImage tool pins
+        id: pins
+        run: |
+          git fetch origin deps
+          git show FETCH_HEAD:packaging/appimage/build.sh > packaging/appimage/build.sh
+          git add packaging
+          sh packaging/release/pin-tool.sh || [[ $? == 2 ]]
+          git diff --binary -- packaging > "$RUNNER_TEMP/pins.patch"
+          if [[ -s "$RUNNER_TEMP/pins.patch" ]]; then
+            git rev-parse FETCH_HEAD > "$RUNNER_TEMP/pins-base"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.pins.outputs.changed == 'true'
+        with:
+          name: pin-update
+          path: |
+            ${{ runner.temp }}/pins.patch
+            ${{ runner.temp }}/pins-base
+    outputs:
+      changed: ${{ steps.pins.outputs.changed }}
+
+  propose:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pin-update
+          path: ${{ runner.temp }}
+      - name: Open or reuse the pin update PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 packaging/release/propose-deps.py pins "$RUNNER_TEMP/pins-base" "$RUNNER_TEMP/pins.patch"

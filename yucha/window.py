@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QMessageBox,
     QFontComboBox,
     QFormLayout,
     QFrame,
@@ -73,7 +74,7 @@ from PySide6.QtWidgets import (
 from yucha import __version__, fetch_newer_stable
 from yucha.configstore import DEFAULTS, YOUTUBE_QUALITIES, dev_settings, font_name, hex_color, move_entry, wheel_rgb, youtube_quality
 from yucha.engine import Picture
-from yucha.i18n import languages, tr, trf
+from yucha.i18n import languages, tr, tr_error, trf
 from yucha.player_ui import replace_seek_toast, room_file_notes
 from yucha.system import Notifier, SleepInhibit, join_line, people_joined, show_window_menu
 from yucha.youtube import (
@@ -100,6 +101,7 @@ CHAT_BOX = 300
 VOLUME_MAX = 130
 CHAT_CAP = 300
 SLIDE = 0.2
+UPDATE_CHANNEL = os.environ.get("YUCHA_CHANNEL", "stable")
 
 
 def _volume_limit(value):
@@ -2454,7 +2456,8 @@ class YouTubeConnect(QDialog):
                 self.changed.emit()
             except OSError:
                 error = 138
-        self.status.setText(tr(error or (131 if account else 142)))
+        result = tr(131) if account else tr_error(142)
+        self.status.setText(tr_error(error) if error else result)
         for field in (self.browser, self.profile, self.browse, self.start):
             field.setEnabled(True)
         self.remove.setEnabled(cookie_file().is_file())
@@ -2463,7 +2466,7 @@ class YouTubeConnect(QDialog):
         try:
             cookie_file().unlink(missing_ok=True)
         except OSError:
-            self.status.setText(tr(138))
+            self.status.setText(tr_error(165))
             return
         self.changed.emit()
         self.remove.setEnabled(False)
@@ -2714,6 +2717,8 @@ class SettingsDialog(QDialog):
             box.set_colors(look["field"], look["border"], look["on_fg"], look["accent"])
         self._check_row(other_form, tr(31), self.autoplay, row_h)
         self._check_row(other_form, tr(67), self.check_updates, row_h)
+        if UPDATE_CHANNEL == "draft":
+            self.check_updates.setEnabled(False)
         self.check_updates.toggled.connect(lambda _checked: self._sync_update_row())
         self.reset_other = QPushButton(tr(70))
         self.reset_other.clicked.connect(self._reset_standard)
@@ -3490,9 +3495,15 @@ class SettingsDialog(QDialog):
         path, _chosen = QFileDialog.getSaveFileName(self, tr(69), "yucha-dev.txt", "{} (*.txt)".format(tr(107)))
         if not path:
             return
-        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            QMessageBox.warning(self, tr(69), tr_error(168))
 
     def _sync_update_row(self):
+        if UPDATE_CHANNEL == "draft":
+            self.update_group.hide()
+            return
         auto = self.check_updates.isChecked()
         self.update_button.setVisible(not auto)
         self.download_button.hide()
@@ -3525,7 +3536,7 @@ class SettingsDialog(QDialog):
         QDesktopServices.openUrl(QUrl("https://github.com/yrmuq/yucha/releases/tag/v" + version))
 
     def _check_release(self):
-        if self._checking:
+        if UPDATE_CHANNEL == "draft" or self._checking:
             return
         self._checking = True
         self.update_button.setEnabled(False)
@@ -3548,7 +3559,7 @@ class SettingsDialog(QDialog):
         self.update_button.setEnabled(True)
         if token == "fail":
             self.update_note.setTextFormat(Qt.TextFormat.PlainText)
-            self.update_note.setText(tr(65))
+            self.update_note.setText(tr_error(167))
             self.download_button.hide()
             return
         if token:
@@ -3571,7 +3582,7 @@ class SettingsDialog(QDialog):
         from yucha.configstore import port_number
         raw_port = self.port.text().strip()
         if raw_port and port_number(raw_port) is None:
-            self.port_error.setText(tr(45))
+            self.port_error.setText(tr_error(45))
             self.port_error.show()
             return
         self.port_error.hide()
@@ -4173,7 +4184,7 @@ class MainWindow(QMainWindow):
         self._begin_release_check()
 
     def _begin_release_check(self):
-        if not self.app.store.data["appearance"].get("checkUpdates", True):
+        if UPDATE_CHANNEL == "draft" or not self.app.store.data["appearance"].get("checkUpdates", True):
             return
         if self._release_running or self._release.get("done"):
             return
@@ -6237,7 +6248,7 @@ class MainWindow(QMainWindow):
         self.chat.append(_spans_html(spans, me, mine, other, bad))
 
     def _youtube_auth_required(self):
-        self._add_chat("", trf(161, tr(15), tr(16), tr(124)))
+        self._add_chat("", tr_error(161, tr(15), tr(16), tr(124)))
 
     def _add_chat(self, user, text):
         if not text or _hidden_line(text):

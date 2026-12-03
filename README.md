@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.png" alt="yucha" width="96">
+  <img src="assets/logo.webp" alt="yucha" width="96">
   <h1>yucha</h1>
 
   [![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
@@ -20,7 +20,9 @@
 
 yucha is a Linux media player for synchronized viewing of local files and YouTube videos. It embeds `libmpv` for playback and the `Syncplay` client for rooms, playlists, and chat, keeping playback and room controls in one Qt window.
 
-![yucha application and General settings](assets/screenshot.webp)
+<p align="center">
+  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
+</p>
 
 ---
 
@@ -77,19 +79,24 @@ Update controls are in `About`. Click its logo five times to show or hide `Dev`,
 | `AppImage` | ✅ | ❌ |
 | `Flatpak` | ❌ | ❌ |
 
+| Format | Native Wayland | Native X11 |
+| --- | :---: | :---: |
+| `AppImage` | ✅ | ✅ |
+| `Flatpak` | ❌ | ❌ |
+
 ### Release Scheme
 
-Stable releases use `X.Y.0`. Versions `X.Y.Z` with `Z > 0` are automatic dependency-update prereleases. Development builds update the private dev draft without changing the version.
+Stable releases use `X.Y.0`. Versions `X.Y.Z` with `Z > 0` are automatic dependency-update prereleases, published on Fridays at 20:00 Moscow time when `deps` has received new commits. Development builds update the private dev draft without changing the version.
 
 Choose the [latest stable release](https://github.com/yrmuq/yucha/releases/latest) or browse [all releases](https://github.com/yrmuq/yucha/releases).
 
 ### AppImage
 
-Requires `x86_64` Linux with `glibc 2.41` or newer and working desktop graphics drivers. The package includes the Python runtime and playback libraries; no separate `mpv` program is required.
+The AppImage requires `x86_64` Linux with `glibc 2.39` or newer and working desktop graphics drivers with OpenGL (`libOpenGL.so.0`). For older packages, check the README for the corresponding tag. The package includes the Python runtime and playback libraries.
 
 Download the `.AppImage` from the [latest stable release](https://github.com/yrmuq/yucha/releases/latest), or select another build from [all releases](https://github.com/yrmuq/yucha/releases). Use [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) for installation, desktop integration, and updates.
 
-The `.AppImage` embeds the GitHub update source for the latest stable release. Its accompanying `.zsync` enables efficient delta updates. Download or import only the `.AppImage`; do not open `.zsync` manually. `SHA256SUMS` contains the package checksums. Private drafts are outside the public stable update channel.
+Stable `.AppImage` builds update to newer stable releases. Dependency prereleases follow the newest published version, including a newer stable release, which switches the installation to the stable channel. Download or import only the `.AppImage`. Gear Lever reads the embedded `.zsync` address for delta updates. `SHA256SUMS` contains the package checksums.
 
 <details>
 <summary>Terminal launch and systems without FUSE</summary>
@@ -111,7 +118,7 @@ The file chooser uses `xdg-desktop-portal` through Qt, with Qt's own chooser as 
 
 ### Flatpak
 
-Flatpak distribution is planned. Flatpak packages are not published in stable releases or development drafts.
+Stable Flatpak distribution is planned. A maintainer can request an x86_64 Flatpak test bundle in a manual development build.
 
 ---
 

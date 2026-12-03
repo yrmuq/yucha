@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-MAX_GLIBC = (2, 41, 0)
+MAX_GLIBC = (2, 39, 0)
 
 
 def required_glibc(output):
@@ -44,10 +44,10 @@ def check(paths):
                 if (parts + (0,) * (3 - len(parts))) > MAX_GLIBC:
                     failures.append("{} requires GLIBC_{}".format(path, version))
     if failures:
-        raise SystemExit("glibc 2.41 compatibility check failed:\n" + "\n".join(sorted(failures)))
+        raise SystemExit("glibc 2.39 compatibility check failed:\n" + "\n".join(sorted(failures)))
     if not count:
         raise SystemExit("No ELF files found for the ABI check")
-    print("glibc 2.41 compatibility check passed for {} ELF files".format(count))
+    print("glibc 2.39 compatibility check passed for {} ELF files".format(count))
 
 
 if __name__ == "__main__":

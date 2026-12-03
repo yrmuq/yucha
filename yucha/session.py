@@ -21,7 +21,7 @@ from syncplay.client import SSL_CERT_FILE, SyncClientFactory, SyncplayClient
 from syncplay.messages import getMessage, setLanguage
 from syncplay.players.mpv import MpvPlayer
 from yucha.configstore import port_number
-from yucha.i18n import tr
+from yucha.i18n import tr_error
 from yucha.youtube import video_url
 
 
@@ -276,7 +276,7 @@ def connect_network(client, host, port):
         client.protocolFactory.options = None
         client._clientSupportsTLS = False
         client.ui.showMessage(
-            tr(49)
+            tr_error(49)
         )
     else:
         client.protocolFactory.options = options

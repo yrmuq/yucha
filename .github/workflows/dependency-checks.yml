@@ -1,0 +1,107 @@
+name: Dependency checks
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [deps]
+  workflow_dispatch:
+    inputs:
+      pr:
+        type: string
+        required: true
+      head:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependency-check-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    outputs:
+      source: ${{ steps.candidate.outputs.source }}
+      head: ${{ steps.candidate.outputs.head }}
+      base: ${{ steps.candidate.outputs.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Identify the exact PR merge result
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          PR_HEAD: ${{ inputs.head }}
+        run: python3 packaging/release/dependency.py prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.candidate.outputs.source != ''
+        with:
+          name: dependency-candidate
+          path: dependency-candidate.json
+          if-no-files-found: error
+
+  build:
+    needs: [candidate, scan]
+    if: needs.candidate.outputs.source != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      YUCHA_CHANNEL: draft
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.candidate.outputs.source }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify the tested merge parents
+        env:
+          BASE: ${{ needs.candidate.outputs.base }}
+          HEAD: ${{ needs.candidate.outputs.head }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          test "$(git rev-parse HEAD^2)" = "$HEAD"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: trivy-report
+          path: ${{ runner.temp }}/scan-report
+      - run: |
+          test "$(cat "$RUNNER_TEMP/scan-report/source")" = "$(git rev-parse HEAD)"
+          cp "$RUNNER_TEMP/scan-report/constraints.txt" .ci-constraints.txt
+      - uses: ./.github/actions/build
+
+  scan:
+    needs: candidate
+    if: needs.candidate.outputs.source != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source: ${{ needs.candidate.outputs.source }}
+
+  confirm:
+    if: needs.candidate.outputs.source != ''
+    needs: [candidate, build, scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dependency-candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: trivy-report
+          path: scan-report
+      - name: Verify the proposed security fixes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 packaging/security/fixes.py confirm

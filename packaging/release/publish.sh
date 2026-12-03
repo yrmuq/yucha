@@ -26,7 +26,13 @@ printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
     exit 1
 }
 git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
-python3 packaging/appimage/verify.py dist
+case "$VER" in
+    *.*.0) python3 packaging/appimage/verify.py dist ;;
+    *)
+        export YUCHA_PRERELEASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/yucha-x86_64.AppImage"
+        python3 packaging/appimage/verify.py dist --channel prerelease
+        ;;
+esac
 git tag -l --format='%(contents)' "$TAG" > notes.md
 if ! grep -q '[^[:space:]]' notes.md; then
     echo "the annotated tag message is the release notes, and it is empty" >&2
@@ -40,11 +46,11 @@ fi
 case "$VER" in
     *.*.0)
         title="yucha ${VER}"
-        extra=""
+        extra="--latest"
         ;;
     *)
         title="yucha ${VER}"
-        extra="--prerelease"
+        extra="--prerelease --latest=false"
         ;;
 esac
 
@@ -53,5 +59,5 @@ if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
     exit 0
 fi
 # shellcheck disable=SC2086
-gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" $extra --title "$title" --notes-file notes.md
+gh release create "$TAG" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" $extra --title "$title" --notes-file notes.md
 python3 packaging/release/verify-upload.py "$TAG" false

@@ -207,37 +207,17 @@ class ReleaseNotes(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(git("ls-remote", "origin", "refs/heads/deps").split()[0], synced)
 
-    def test_prerelease_allocation_survives_deleted_tags(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp) / "work"
-            work.mkdir()
-            remote = Path(tmp) / "origin.git"
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=work, text=True,
-                                               stderr=subprocess.STDOUT).strip()
-            git("init", "--bare", str(remote))
-            git("init", "-b", "main")
-            git("config", "user.name", "Release Test")
-            git("config", "user.email", "release@example.test")
-            (work / "packaging/release").mkdir(parents=True)
-            (work / "yucha").mkdir()
-            (work / ".github").mkdir()
-            for name in ("prerelease.sh", "bump.py", "notes.py"):
-                shutil.copy(NOTES.parent / name, work / "packaging/release" / name)
-            (work / "yucha/__init__.py").write_text('__version__ = "0.7.0"\n')
-            (work / ".github/allocated-versions.txt").write_text("0.6.99\n0.7.9\n")
-            (work / "requirements.txt").write_text("example>=1\n")
-            git("add", ".")
-            git("commit", "-m", "Add an allocation record without its deleted tag")
-            git("remote", "add", "origin", str(remote))
-            git("push", "origin", "main")
-            (work / "requirements.txt").write_text("example>=2\n")
-            git("commit", "-am", "Update the pending dependency")
-            result = subprocess.run(["bash", "packaging/release/prerelease.sh"], cwd=work,
-                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertEqual(result.stdout.splitlines()[-1], "0.7.10")
-            self.assertIn("0.7.10", (work / ".github/allocated-versions.txt").read_text())
+    def test_weekly_cutoff_uses_the_original_job_time_and_retains_allocations(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+
+        with patch("sys.path", [str(NOTES.parent), *os.sys.path]):
+            import weekly
+        friday = datetime(2026, 12, 4, 17, tzinfo=timezone.utc)
+        self.assertEqual(weekly.cutoff(datetime(2026, 12, 5, 1, tzinfo=timezone.utc)), friday)
+        self.assertEqual(weekly.cutoff(datetime(2026, 12, 4, 16, tzinfo=timezone.utc)),
+                         datetime(2026, 11, 27, 17, tzinfo=timezone.utc))
+        self.assertEqual(weekly.next_version((0, 7, 0), ["0.6.99", "0.7.9", "v0.7.4"]), "0.7.10")
 
     def test_dependency_notes_name_the_old_and_new_versions(self):
         self.assertEqual(
