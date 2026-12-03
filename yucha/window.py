@@ -5826,10 +5826,13 @@ class MainWindow(QMainWindow):
             fixed += max(item.minimumSize().height(), item.heightForWidth(width) if item.hasHeightForWidth() else 0)
         panel_height = self._panel_rect().height()
         available = panel_height - margins.top() - margins.bottom() - fixed - layout.spacing() * max(0, len(visible) - 1)
-        chat_min = min(chat_max, max(self.chat.minimumSizeHint().height(), QFontMetrics(self.chat.font()).lineSpacing() * 3 + 12))
+        chat_min = min(chat_max, self.chat.minimumSizeHint().height())
+        chat_preferred = min(chat_max, max(chat_min, QFontMetrics(self.chat.font()).lineSpacing() * 3 + 12))
         row_h = max(24, QFontMetrics(self.files.font()).height() + 12)
         frame = self.files.frameWidth() * 2
-        rows = min(12, max(3, self.files.count()), max(0, (available - chat_min - frame) // row_h))
+        min_rows = min(3, (available - chat_min - frame) // row_h)
+        preferred_rows = (available - chat_preferred - frame) // row_h
+        rows = min(12, max(3, self.files.count()), max(0, min_rows, preferred_rows))
         height = rows * row_h + frame
         changed = self.files.height() != height
         self.files.setFixedHeight(height)
