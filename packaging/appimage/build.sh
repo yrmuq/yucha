@@ -110,7 +110,7 @@ for line in listed.splitlines():
         src = line.split("=>", 1)[1].strip()
         break
 if not src or not os.path.isfile(src):
-    raise SystemExit("libmpv was not found. Install the libmpv2 package and rerun.")
+    raise SystemExit("libmpv was not found. Install the libmpv shared library and rerun.")
 
 skip = (
     "libc.so", "libm.so", "libdl.so", "librt.so", "libpthread.so",
@@ -124,8 +124,8 @@ def skipped(name):
     return any(name.startswith(prefix) for prefix in skip)
 
 def take(path, subdir=""):
-    # Keep the name the loader asks for. ldd prints libavcodec.so.60, which
-    # is a link to libavcodec.so.60.31.102. Copying only the real file leaves
+    # Keep the name the loader asks for. ldd prints the SONAME, which can
+    # be a link to a versioned file. Copying only the real file leaves
     # the short name missing, and the player dies on startup.
     if not os.path.exists(path):
         return
@@ -214,7 +214,11 @@ PY
 mkdir -p "$APPDIR/usr/etc/fonts"
 # Host configurations may use syntax newer than the bundled Fontconfig library.
 cp -aL /etc/fonts/fonts.conf /etc/fonts/conf.d "$APPDIR/usr/etc/fonts/"
-cp /usr/share/doc/fontconfig-config/copyright "$APPDIR/payload/LICENSE.fontconfig"
+if [ -f /usr/share/licenses/fontconfig/COPYING ]; then
+    cp /usr/share/licenses/fontconfig/COPYING "$APPDIR/payload/LICENSE.fontconfig"
+else
+    cp /usr/share/doc/fontconfig-config/copyright "$APPDIR/payload/LICENSE.fontconfig"
+fi
 
 QT_QPA_PLATFORM=offscreen PYTHONNOUSERSITE=1 PYTHONPATH="$APPDIR/payload" \
     FONTCONFIG_PATH="$APPDIR/usr/etc/fonts" FONTCONFIG_FILE="$APPDIR/usr/etc/fonts/fonts.conf" \
@@ -226,21 +230,35 @@ python3 "$PACK/check-abi.py" "$APPDIR"
 cp "$PACK/AppRun" "$APPDIR/AppRun"
 # Syncplay runs `mpv --version` and then attaches to libmpv. The stub
 # prints the version of the libmpv package copied above.
-raw=""
-if dpkg-query -W -f='${Status}' libmpv2 2>/dev/null | grep -q 'install ok installed'; then
-    raw=$(dpkg-query -W -f='${Version}' libmpv2)
-elif dpkg-query -W -f='${Status}' libmpv-dev 2>/dev/null | grep -q 'install ok installed'; then
-    raw=$(dpkg-query -W -f='${Version}' libmpv-dev)
-else
-    echo "libmpv2 is not installed" >&2
-    exit 1
-fi
-raw=${raw#*:}
-raw=${raw%%[-+]*}
-if ! printf '%s\n' "$raw" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-    echo "libmpv version is not numeric: $raw" >&2
-    exit 1
-fi
+raw=$(
+    PYTHONNOUSERSITE=1 PYTHONPATH="$APPDIR/payload" \
+        YUCHA_LIBMPV="$APPDIR/usr/lib/yucha/libmpv.so.2" \
+        LD_LIBRARY_PATH="$APPDIR/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$APPDIR/python/bin/python3" - <<'PYMPV'
+import ctypes
+import os
+import re
+
+from yucha.engine import _import_mpv
+
+player = _import_mpv().MPV(vo="null", ao="null", config="no")
+try:
+    version = re.search(r"\bv?(\d+\.\d+\.\d+)\b", player.mpv_version)
+    if not version:
+        raise SystemExit("Unable to read the bundled libmpv version")
+    if tuple(map(int, version[1].split("."))) < (0, 40, 0):
+        raise SystemExit("The AppImage requires libmpv 0.40 or newer")
+    avcodec = ctypes.CDLL(os.path.join(os.path.dirname(os.environ["YUCHA_LIBMPV"]), "libavcodec.so.61"))
+    avcodec.avcodec_find_decoder_by_name.argtypes = [ctypes.c_char_p]
+    avcodec.avcodec_find_decoder_by_name.restype = ctypes.c_void_p
+    for codec in (b"h264", b"hevc", b"av1"):
+        if not avcodec.avcodec_find_decoder_by_name(codec):
+            raise SystemExit("Bundled FFmpeg is missing the decoder for " + codec.decode())
+    print(version[1])
+finally:
+    player.terminate()
+PYMPV
+)
 printf '%s\n' '#!/bin/sh' "echo \"mpv ${raw}\"" > "$APPDIR/mpv-launch"
 chmod +x "$APPDIR/AppRun" "$APPDIR/mpv-launch"
 ln -s ../../AppRun "$APPDIR/usr/bin/yucha"
@@ -264,11 +282,5 @@ esac
 )
 python3 "$PACK/check-abi.py" "$OUT"
 chmod +x "$OUT"
-if [ "$channel" = prerelease ]; then
-    test -n "${YUCHA_PRERELEASE_URL:-}"
-    zsyncmake -u "$YUCHA_PRERELEASE_URL" -o "$OUT.zsync" "$OUT"
-fi
 echo "wrote $OUT"
 ls -lh "$OUT"
-
-python3 "$PACK/verify.py" "$DIST" --channel "$channel" --write

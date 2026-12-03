@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from dependency import PIN_FILES, REPO, SHA, dispatch, gh
+from dependency import PIN_FILES, REPO, SECURITY_FILES, SHA, dispatch, gh
 
 
 def git(*args):
@@ -17,7 +17,7 @@ def propose(kind, base, patch):
     if not SHA.fullmatch(base):
         raise SystemExit("Invalid updater base SHA")
     branch = {"pins": "automation/dependency-pins", "security": "automation/security-fixes"}[kind]
-    allowed = PIN_FILES if kind == "pins" else {"requirements.txt"}
+    allowed = PIN_FILES if kind == "pins" else SECURITY_FILES
     existing = json.loads(gh("pr", "list", "--repo", REPO, "--state", "open", "--base", "deps",
                              "--head", branch, "--json", "number,headRefOid"))
     if existing:
@@ -33,19 +33,20 @@ def propose(kind, base, patch):
     changed = set(git("diff", "--cached", "--name-only").splitlines())
     if not changed or not changed <= allowed:
         raise SystemExit("Updater patch contains unexpected paths")
+    title = "Update pinned build tools" if kind == "pins" else "Update vulnerable dependencies and Trivy waivers"
     git("-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit",
-        "-m", "Update pinned build tools" if kind == "pins" else "Fix vulnerable Python dependencies")
+        "-m", title)
     git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
         "push", "origin", f"HEAD:refs/heads/{branch}")
     args = ["pr", "create", "--repo", REPO, "--base", "deps", "--head", branch,
-            "--title", "Update pinned build tools" if kind == "pins" else "Fix vulnerable Python dependencies"]
+            "--title", title]
     verified = patch.parent / "advisories.json"
     if kind == "security":
-        body = "Trivy findings with fixes verified against PyPI.\n\n<!-- trivy-findings: "
+        body = "Apply verified Python fixes and remove expired or obsolete Trivy waivers.\n\n<!-- trivy-findings: "
         body += json.dumps(json.loads(verified.read_text()), separators=(",", ":")) + " -->"
     else:
-        body = "Refresh pinned upstream releases, checksums and the Ubuntu image digest."
+        body = "Refresh pinned upstream releases and checksums for the Python, Node.js and AppImage tools."
     gh(*args, "--body", body)
     pr = json.loads(gh("pr", "view", branch, "--repo", REPO, "--json", "number,headRefOid"))
     dispatch(pr["number"], pr["headRefOid"])

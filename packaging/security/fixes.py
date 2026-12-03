@@ -34,8 +34,8 @@ def released(package, version):
             and any(not item["yanked"] and item["packagetype"] == "bdist_wheel" for item in release["urls"]))
 
 
-def verified_fixes(folder):
-    for target, issue in findings(folder):
+def verified_fixes(rows):
+    for target, issue in rows:
         if target["Type"] not in {"pip", "python-pkg"} or not issue.get("FixedVersion"):
             continue
         name = canonicalize_name(issue["PkgName"])
@@ -56,7 +56,8 @@ def propose(folder, expected, output):
     if (folder / "source").read_text().strip() != expected:
         raise SystemExit("The trusted updater received a report for another SHA")
     grouped = {}
-    for package, advisory, fixed in verified_fixes(folder):
+    effective = folder / "gate"
+    for package, advisory, fixed in verified_fixes(findings(effective if effective.is_dir() else folder)):
         record = grouped.setdefault(package, {})
         record[advisory] = str(fixed)
     path = Path("requirements.txt")
@@ -110,8 +111,8 @@ def confirm():
         return
     match = re.search(r"<!-- trivy-findings: (\{[^\n]+\}) -->", pr["body"] or "")
     expected = json.loads(match[1]) if match else {}
-    if not expected:
-        raise SystemExit("The security PR lacks its verified advisories")
+    if match is None:
+        raise SystemExit("The security PR lacks its verified advisory metadata")
     for _, issue in findings(folder):
         package = canonicalize_name(issue["PkgName"])
         if issue["VulnerabilityID"] in expected.get(package, {}):

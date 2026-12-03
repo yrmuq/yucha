@@ -17,7 +17,7 @@
 
 ## Compatibility Workarounds
 - Pair AppImage Fontconfig defaults with the bundled library until compatibility with newer host syntax is verified; Fedora configs use unsupported generic-family syntax, while system and user font directories must remain accessible.
-- Keep the Ubuntu 24.04 AppImage ABI at glibc 2.39. The test desktop has glibc 2.41 and could not start a build with a newer ABI.
+- Build the AppImage on AlmaLinux 10.3 and keep the glibc 2.39 ABI. Use libmpv 0.40 or newer with FFmpeg 7.1, because the Ubuntu 24.04 stack dropped frames on the native Wayland test desktop.
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.

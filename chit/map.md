@@ -21,7 +21,7 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 
 ## Packaging
 - `packaging/appimage/build.sh` — builds the image and `.zsync`, bundles `libmpv` and PipeWire client modules/config, stages a separate libva fallback, writes the `mpv --version` stub.
-- `packaging/appimage/build-ci.sh` — all CI builds use Ubuntu 24.04 LTS with glibc 2.39; tests run with the bundled Python and libraries.
+- `packaging/appimage/build-ci.sh` — builds in the AlmaLinux 10.3 image specified by the adjacent Dockerfile and writes zsync metadata on the runner.
 - `packaging/appimage/verify.py` — checks final update metadata, zsync contents and release checksums.
 - `packaging/flatpak/build-test.sh` — standalone x86_64 test builder, selected with `include_flatpak` in a manual dev run.
 - `.github/actions/build/` — shared desktop build and dependency cache.
@@ -33,15 +33,15 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `.github/workflows/release.yml` — a merge from `dev` into `main` raises Y, publishes, then merges the published commit back into `dev`. Pending dependency changes block publication; successful publication refreshes the dev draft.
 - `.github/workflows/dev.yml` — tests every dev push and updates the existing draft without a tag; Flatpak test packages require a manual request.
 - `.github/workflows/weekly-deps.yml` — freezes the Friday deps source and version, scans and builds it, then publishes the dependency prerelease.
-- `.github/workflows/dependency-pins.yml` — refreshes runtime, build image and scanner pins through verified PRs to deps.
-- `.github/workflows/trivy.yml` — scans the exact repository and resolved Python packages with a fresh vulnerability database. `packaging/security/` formats findings and checks Python fixes.
+- `.github/workflows/dependency-pins.yml` — refreshes Python, Node.js and appimagetool pins through verified PRs to deps. Dependabot tracks the AppImage Dockerfile and pinned Actions.
+- `.github/workflows/trivy.yml` — runs the pinned Trivy Action on the exact repository and resolved Python packages. `trivy-scheduled.yml` verifies fixes and removes expired or unmatched waivers through deps PRs.
 - `.github/workflows/dependency-checks.yml`, `merge-deps.yml`, `route-dependabot.yml` — route and validate dependency PRs against deps.
 - `.github/workflows/appimage-channel.yml` — updates the Pages zsync channel after stable or prerelease publication.
 - `packaging/appimage/smoke.sh` — opens the final AppImage under native X11 and Wayland in CI.
 - `packaging/release/` — version allocation, notes, verified asset publication and safe synchronization of `main`, `dev` and `deps`. Not the player.
 
 ## Libraries
-- `libmpv` — decodes and draws. Ubuntu 24.04 package copied at build time.
+- `libmpv` — decodes and draws. EPEL package copied together with RPM Fusion FFmpeg at build time.
 - `python-mpv` — the binding `engine.py` uses to call `libmpv`.
 - `yt-dlp` with `yt-dlp-ejs` and `Node.js` — resolve YouTube streams for `libmpv` and import browser cookies; `secretstorage` reads Chromium keys through Linux Secret Service. AppImage bundles the runtime and Python wheels.
 - `PySide6_Essentials` — the window. Used modules: QtCore, QtGui, QtWidgets, QtDBus, QtOpenGLWidgets.

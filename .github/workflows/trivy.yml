@@ -1,14 +1,14 @@
 name: Trivy
 on:
-  schedule:
-    - cron: "0 9 * * 5"
+  pull_request:
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       source:
-        description: Exact dev commit SHA for a release check. Leave blank to scan the deps tip.
+        description: Exact SHA to scan. A release check requires the current dev SHA.
         type: string
       release:
-        description: Block a release on HIGH or CRITICAL findings with a fixed version.
+        description: Block a release on HIGH or CRITICAL findings with an applicable fix.
         type: boolean
         default: false
   workflow_call:
@@ -17,6 +17,9 @@ on:
         type: string
         required: true
       release:
+        type: boolean
+        default: false
+      triage:
         type: boolean
         default: false
 
@@ -35,18 +38,11 @@ jobs:
       - name: Resolve the exact source
         id: target
         env:
-          REQUESTED: ${{ inputs.source }}
+          REQUESTED: ${{ inputs.source || github.sha }}
           RELEASE: ${{ inputs.release }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ -z "$REQUESTED" && "$RELEASE" == true ]]; then
-            echo "A release check needs the exact dev SHA" >&2
-            exit 1
-          fi
-          if [[ -z "$REQUESTED" ]]; then
-            REQUESTED="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deps" --jq .object.sha)"
-          fi
           [[ "$REQUESTED" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$RELEASE" == true ]]; then
             dev="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)"
@@ -58,23 +54,70 @@ jobs:
           ref: ${{ steps.target.outputs.sha }}
           path: target
           persist-credentials: false
-      - name: Scan the repository and resolved Python packages with a fresh database
+      - name: Resolve the Python packages on the scanned revision
         env:
           SOURCE_SHA: ${{ steps.target.outputs.sha }}
+        run: bash automation/packaging/security/prepare.sh target scan-report "$SOURCE_SHA"
+
+      - name: Scan the repository with a fresh vulnerability database
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: ${{ runner.temp }}/trivy-no-ignore
+        with:
+          scan-type: fs
+          scan-ref: target
+          scanners: vuln
+          format: json
+          output: scan-report/repository.json
+          cache: false
+          cache-dir: ${{ runner.temp }}/trivy-db
+
+      - name: Scan the resolved Python packages
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: ${{ runner.temp }}/trivy-no-ignore
+          TRIVY_SKIP_DB_UPDATE: 'true'
+        with:
+          skip-setup-trivy: true
+          scan-type: fs
+          scan-ref: ${{ runner.temp }}/trivy-python
+          scanners: vuln
+          format: json
+          output: scan-report/python.json
+          cache: false
+          cache-dir: ${{ runner.temp }}/trivy-db
+
+      - name: Evaluate waivers using Trivy
+        if: inputs.release || inputs.triage
+        run: |
+          set -euo pipefail
+          waiver=target/.trivyignore.yaml
+          if test -f "$waiver"; then
+            mkdir scan-report/gate
+            for report in repository python; do
+              trivy convert --ignorefile "$waiver" --format json --show-suppressed \
+                --output "scan-report/gate/$report.json" "scan-report/$report.json"
+            done
+            ruby -ryaml -rjson -rdate -e 'puts JSON.generate(YAML.safe_load_file(ARGV[0], permitted_classes: [Date]))' \
+              "$waiver" > scan-report/waivers.json
+          fi
+
+      - name: Mark the scan purpose
+        env:
           RELEASE: ${{ inputs.release }}
         run: |
-          bash automation/packaging/security/scan.sh target scan-report "$SOURCE_SHA"
           if [[ "$RELEASE" == true ]]; then
             echo release > scan-report/purpose
           else
             echo audit > scan-report/purpose
           fi
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: trivy-report
           path: scan-report
           if-no-files-found: error
-      - name: Report all findings
+      - name: Report all findings and enforce the release gate
         env:
           SOURCE_SHA: ${{ steps.target.outputs.sha }}
           RELEASE: ${{ inputs.release }}

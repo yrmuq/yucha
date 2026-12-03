@@ -1,8 +1,7 @@
-name: Triage Trivy findings
+name: Scheduled Trivy scan and triage
 on:
-  workflow_run:
-    workflows: [Trivy]
-    types: [completed]
+  schedule:
+    - cron: "0 9 * * 5"
 
 permissions:
   contents: read
@@ -12,17 +11,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'schedule' &&
-      github.event.workflow_run.path == '.github/workflows/trivy.yml' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+  select:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: read
+    outputs:
+      source: ${{ steps.tip.outputs.source }}
+    steps:
+      - name: Capture the deps tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deps" --jq .object.sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "source=$sha" >> "$GITHUB_OUTPUT"
+
+  scan:
+    needs: select
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source: ${{ needs.select.outputs.source }}
+      triage: true
+
+  verify:
+    needs: [select, scan]
+    runs-on: ubuntu-24.04
     outputs:
       changed: ${{ steps.patch.outputs.changed }}
     steps:
@@ -30,21 +43,29 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: trivy-report
+          path: ${{ runner.temp }}/scan-report
       - name: Fetch the report and verify released PyPI fixes
         id: patch
         env:
-          GH_TOKEN: ${{ github.token }}
-          RUN: ${{ github.event.workflow_run.id }}
+          SOURCE: ${{ needs.select.outputs.source }}
         run: |
           set -euo pipefail
-          gh run download "$RUN" --name trivy-report --dir "$RUNNER_TEMP/scan-report"
           git fetch origin deps
           sha="$(git rev-parse FETCH_HEAD)"
-          [[ "$(cat "$RUNNER_TEMP/scan-report/source")" == "$sha" ]] || exit 0
+          [[ "$(cat "$RUNNER_TEMP/scan-report/source")" == "$SOURCE" ]]
+          [[ "$sha" == "$SOURCE" ]] || exit 0
           git show "$sha:requirements.txt" > requirements.txt
           git add requirements.txt
           python3.12 packaging/security/fixes.py propose "$RUNNER_TEMP/scan-report" "$sha" "$RUNNER_TEMP/advisories.json"
-          git diff --binary -- requirements.txt > "$RUNNER_TEMP/security.patch"
+          if git cat-file -e "$sha:.trivyignore.yaml" 2>/dev/null; then
+            git show "$sha:.trivyignore.yaml" > .trivyignore.yaml
+            git add .trivyignore.yaml
+            python3.12 packaging/security/prune-waivers.py "$RUNNER_TEMP/scan-report"
+          fi
+          git diff --binary -- requirements.txt .trivyignore.yaml > "$RUNNER_TEMP/security.patch"
           if [[ -s "$RUNNER_TEMP/security.patch" ]]; then
             echo "$sha" > "$RUNNER_TEMP/security-base"
             echo 'changed=true' >> "$GITHUB_OUTPUT"

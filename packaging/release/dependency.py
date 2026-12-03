@@ -12,7 +12,8 @@ SHA = re.compile(r"[a-f0-9]{40}")
 REPO = os.environ.get("GITHUB_REPOSITORY")
 BOT = "github-actions[bot]"
 DEPENDABOT = "dependabot[bot]"
-PIN_FILES = {"packaging/appimage/build.sh", "packaging/appimage/build-ci.sh", "packaging/security/scan.sh"}
+PIN_FILES = {"packaging/appimage/build.sh"}
+SECURITY_FILES = {"requirements.txt", ".trivyignore.yaml"}
 
 
 def gh(*args):
@@ -40,11 +41,11 @@ def allowed(pr, base="deps"):
 
 def valid_file(pr, path):
     if pr["user"]["login"] == DEPENDABOT:
-        return (path == "requirements.txt" or path == ".github/actions/build/action.yml"
+        return (path in {"requirements.txt", ".github/actions/build/action.yml", "packaging/appimage/Dockerfile"}
                 or re.fullmatch(r"\.github/workflows/[\w-]+\.ya?ml", path) is not None)
     if pr["head"]["ref"] == "automation/dependency-pins":
         return path in PIN_FILES
-    return path == "requirements.txt"
+    return path in SECURITY_FILES
 
 
 def validate_files(pr):

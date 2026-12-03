@@ -19,16 +19,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Resolve runtime, tool and image pins
+      - name: Resolve runtime and AppImage tool pins
         id: pins
         run: |
           git fetch origin deps
           git show FETCH_HEAD:packaging/appimage/build.sh > packaging/appimage/build.sh
-          git show FETCH_HEAD:packaging/appimage/build-ci.sh > packaging/appimage/build-ci.sh
-          git show FETCH_HEAD:packaging/security/scan.sh > packaging/security/scan.sh
           git add packaging
           sh packaging/release/pin-tool.sh || [[ $? == 2 ]]
-          python3 packaging/release/scan-pins.py
           git diff --binary -- packaging > "$RUNNER_TEMP/pins.patch"
           if [[ -s "$RUNNER_TEMP/pins.patch" ]]; then
             git rev-parse FETCH_HEAD > "$RUNNER_TEMP/pins-base"

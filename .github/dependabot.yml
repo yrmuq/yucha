@@ -23,3 +23,11 @@ updates:
       actions:
         patterns:
           - "*"
+
+  - package-ecosystem: docker
+    directory: "/packaging/appimage"
+    target-branch: deps
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * 5"
+    open-pull-requests-limit: 1
