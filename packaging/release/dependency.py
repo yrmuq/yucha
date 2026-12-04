@@ -63,7 +63,7 @@ def trusted_event():
 def dispatch(number, head):
     if not SHA.fullmatch(head):
         raise SystemExit("Invalid dependency PR head SHA")
-    gh("workflow", "run", "dependency-checks.yml", "--repo", REPO, "--ref", "main",
+    gh("workflow", "run", "merge-deps.yml", "--repo", REPO, "--ref", "main",
        "-f", f"pr={int(number)}", "-f", f"head={head}")
 
 

@@ -3,7 +3,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
     branches: [deps]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       pr:
         type: string
@@ -11,6 +11,9 @@ on:
       head:
         type: string
         required: true
+    outputs:
+      source:
+        value: ${{ jobs.candidate.outputs.source }}
 
 permissions:
   contents: read

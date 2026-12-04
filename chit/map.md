@@ -35,7 +35,7 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `.github/workflows/weekly-deps.yml` — freezes the Friday deps source and version, scans and builds it, then publishes the dependency prerelease.
 - `.github/workflows/dependency-pins.yml` — refreshes Python, Node.js and appimagetool pins through verified PRs to deps. Dependabot tracks the AppImage Dockerfile and pinned Actions.
 - `.github/workflows/trivy.yml` — runs the pinned Trivy Action on the exact repository and resolved Python packages. `trivy-scheduled.yml` verifies fixes and removes expired or unmatched waivers through deps PRs.
-- `.github/workflows/dependency-checks.yml`, `merge-deps.yml`, `route-dependabot.yml` — route and validate dependency PRs against deps.
+- `.github/workflows/dependency-checks.yml` runs read-only dependency PR checks. `merge-deps.yml` merges verified revisions and calls the checks directly for updater dispatches. `route-dependabot.yml` routes security PRs from main to deps.
 - `.github/workflows/appimage-channel.yml` — updates the Pages zsync channel after stable or prerelease publication.
 - `packaging/appimage/smoke.sh` — opens the final AppImage under native X11 and Wayland in CI.
 - `packaging/release/` — version allocation, notes, verified asset publication and safe synchronization of `main`, `dev` and `deps`. Not the player.
