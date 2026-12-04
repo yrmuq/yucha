@@ -3,21 +3,45 @@ on:
   workflow_run:
     workflows: [Dependency checks]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Dependency PR number
+        type: string
+        required: true
+      head:
+        description: Exact dependency PR head SHA
+        type: string
+        required: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: merge-dependency-prs
-  queue: max
-  cancel-in-progress: false
-
 jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/dependency-checks.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      pr: ${{ inputs.pr }}
+      head: ${{ inputs.head }}
+
   merge:
+    needs: check
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.path == '.github/workflows/dependency-checks.yml' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      !cancelled() && (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+         needs.check.result == 'success' && needs.check.outputs.source != '') ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.path == '.github/workflows/dependency-checks.yml' &&
+         github.event.workflow_run.head_repository.full_name == github.repository)
+      )
+    concurrency:
+      group: merge-dependency-prs
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -28,7 +52,12 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - name: Merge the verified PR revision into deps
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: dependency-candidate
+      - name: Download the candidate from PR checks
+        if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
@@ -36,5 +65,11 @@ jobs:
           count="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" --jq '[.artifacts[] | select(.name == "dependency-candidate" and (.expired | not))] | length')"
           if [[ "$count" == 1 ]]; then
             gh run download "$RUN" --name dependency-candidate
+          fi
+      - name: Merge the verified PR revision into deps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f dependency-candidate.json ]]; then
             python3 packaging/release/dependency.py merge
           fi
