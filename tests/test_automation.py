@@ -21,6 +21,14 @@ def load(name):
 
 
 class AutomationTests(unittest.TestCase):
+    def test_dependency_recheck_dispatches_the_workflow_that_can_merge(self):
+        dependency = load("dependency")
+        head = "a" * 40
+        with patch.object(dependency, "REPO", "test/project"), patch.object(dependency, "gh") as gh:
+            dependency.dispatch(9, head)
+        gh.assert_called_once_with("workflow", "run", "merge-deps.yml", "--repo", "test/project",
+                                   "--ref", "main", "-f", "pr=9", "-f", f"head={head}")
+
     def test_trivy_waiver_reporting_keeps_the_unfiltered_findings(self):
         path = ROOT / "packaging/security/report.py"
         spec = importlib.util.spec_from_file_location("security_report", path)
