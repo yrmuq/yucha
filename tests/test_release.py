@@ -219,6 +219,27 @@ class ReleaseNotes(unittest.TestCase):
                          datetime(2026, 11, 27, 17, tzinfo=timezone.utc))
         self.assertEqual(weekly.next_version((0, 7, 0), ["0.6.99", "0.7.9", "v0.7.4"]), "0.7.10")
 
+    def test_weekly_push_uses_release_credentials_for_atomic_tag_updates(self):
+        from unittest.mock import patch
+
+        with patch("sys.path", [str(NOTES.parent), *os.sys.path]):
+            import weekly
+
+        with patch.dict(os.environ, {"GH_TOKEN": "workflow-token", "YUCHA_RELEASE_TOKEN": "release-token"}):
+            with patch.object(weekly.subprocess, "run") as run:
+                weekly.push_tags("v0.12.1", "deps-week-2026-12-04")
+                self.assertEqual(run.call_args.args[0], [
+                    "git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                    "push", "--atomic", "origin", "refs/tags/v0.12.1", "refs/tags/deps-week-2026-12-04",
+                ])
+                self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "release-token")
+                self.assertEqual(os.environ["GH_TOKEN"], "workflow-token")
+                run.reset_mock()
+                with patch.dict(os.environ, {"YUCHA_RELEASE_TOKEN": ""}):
+                    with self.assertRaisesRegex(SystemExit, "YUCHA-RELEASE-001"):
+                        weekly.push_tags("v0.12.1")
+                run.assert_not_called()
+
     def test_dependency_notes_name_the_old_and_new_versions(self):
         self.assertEqual(
             notes.deps_notes(DIFF),
