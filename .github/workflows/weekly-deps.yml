@@ -2,6 +2,7 @@ name: Dependency prerelease
 on:
   schedule:
     - cron: "0 17 * * 5"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,10 +14,11 @@ concurrency:
 
 jobs:
   reserve:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       actions: read
-      contents: write
+      contents: read
     outputs:
       source: ${{ steps.reserve.outputs.source }}
       build: ${{ steps.reserve.outputs.build }}
@@ -27,10 +29,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Reserve the Friday snapshot and version
         id: reserve
         env:
           GH_TOKEN: ${{ github.token }}
+          YUCHA_RELEASE_TOKEN: ${{ secrets.YUCHA_RELEASE_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -78,6 +82,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dependency-packages
@@ -86,11 +92,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.reserve.outputs.tag }}
+        run: bash packaging/release/publish.sh "$TAG"
+      - name: Record the prerelease publication
+        env:
+          GH_TOKEN: ${{ secrets.YUCHA_RELEASE_TOKEN }}
+          TAG: ${{ needs.reserve.outputs.tag }}
           PUBLICATION: ${{ needs.reserve.outputs.publication }}
         run: |
-          bash packaging/release/publish.sh "$TAG"
+          : "${GH_TOKEN:?YUCHA-RELEASE-001: The YUCHA_RELEASE_TOKEN secret is required to push prerelease tags.}"
           git tag "$PUBLICATION" "$TAG^{commit}"
-          git push origin "refs/tags/$PUBLICATION"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push origin "refs/tags/$PUBLICATION"
 
   appimage-channel:
     needs: [reserve, publish]
