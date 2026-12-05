@@ -24,6 +24,17 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+def push_tags(*tags):
+    token = os.environ.get("YUCHA_RELEASE_TOKEN")
+    if not token:
+        raise SystemExit("YUCHA-RELEASE-001: The YUCHA_RELEASE_TOKEN secret is required to push prerelease tags.")
+    subprocess.run(
+        ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+         "push", "--atomic", "origin", *(f"refs/tags/{tag}" for tag in tags)],
+        env={**os.environ, "GH_TOKEN": token}, check=True,
+    )
+
+
 def cutoff(created):
     created = created.astimezone(timezone.utc)
     date = created.replace(hour=17, minute=0, second=0, microsecond=0)
@@ -77,7 +88,7 @@ def main():
             raise SystemExit("The reserved source no longer matches the build commit")
         if not git("tag", "--list", tag):
             git("tag", "-a", tag, "-m", state["notes"], build)
-            git("push", "origin", f"refs/tags/{tag}")
+            push_tags(tag)
         if git("rev-parse", f"{tag}^{{commit}}") != build:
             raise SystemExit("The prerelease tag does not match the reservation")
     else:
@@ -103,7 +114,7 @@ def main():
         build = git("rev-parse", "HEAD")
         git("tag", "-a", tag, "-m", notes)
         git("tag", "-a", reservation, "-m", json.dumps({"source": source, "version": version, "notes": notes}))
-        git("push", "--atomic", "origin", f"refs/tags/{tag}", f"refs/tags/{reservation}")
+        push_tags(tag, reservation)
 
     published = subprocess.run(
         ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,isPrerelease"],
@@ -113,7 +124,7 @@ def main():
         if release["isDraft"] or not release["isPrerelease"]:
             raise SystemExit("The reserved tag already has an unexpected release")
         git("tag", publication, build)
-        git("push", "origin", f"refs/tags/{publication}")
+        push_tags(publication)
         print(f"{tag} was already published")
         published = "true"
     elif "release not found" in published.stderr.lower():
