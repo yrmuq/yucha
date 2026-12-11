@@ -2,6 +2,8 @@ name: Release
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '0 17 * * 5'
 
 permissions:
   contents: read
@@ -13,131 +15,192 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
-      version: ${{ steps.tag.outputs.version }}
+      source: ${{ steps.version.outputs.source }}
+      build: ${{ steps.version.outputs.build }}
+      version: ${{ steps.version.outputs.version }}
+      published: ${{ steps.version.outputs.published }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
-      - name: Test release flow
-        run: python3 -m unittest discover -s tests -p test_release.py -v
-      - name: Require Trivy and prepare the version commit
-        id: tag
+      - name: Select and reserve the release
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          version="$(bash packaging/release/cut.sh | tail -n 1)"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then
-            exit 0
-          fi
-          python3 packaging/release/check-release-scan.py "$(git rev-parse "$GITHUB_SHA^2")" "$RUNNER_TEMP/release-constraints.txt"
-          git bundle create "$RUNNER_TEMP/stable.bundle" "refs/tags/v$version" "^$GITHUB_SHA"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: steps.tag.outputs.version != ''
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 packaging/release/prepare.py
+      - name: Verify the tested dev revision
+        if: github.event_name == 'push' && steps.version.outputs.source != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 packaging/release/check-release-scan.py "$(git rev-parse "$GITHUB_SHA^2")" release-constraints.txt
+      - name: Prepare the version commit
+        if: steps.version.outputs.source != ''
+        env:
+          BUILD: ${{ steps.version.outputs.build }}
+          SOURCE: ${{ steps.version.outputs.source }}
+        run: |
+          git checkout --detach "$BUILD"
+          git bundle create release.bundle HEAD "^$SOURCE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.source != ''
         with:
           name: release-version
           path: |
-            ${{ runner.temp }}/stable.bundle
-            ${{ runner.temp }}/release-constraints.txt
+            release.bundle
+            release-constraints.txt
           if-no-files-found: error
+
+  scan:
+    needs: prepare
+    if: github.event_name == 'schedule' && needs.prepare.outputs.source != ''
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source: ${{ needs.prepare.outputs.source }}
 
   build:
-    needs: prepare
-    if: needs.prepare.outputs.version != ''
-    runs-on: ubuntu-24.04
+    needs: [prepare, scan]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.source != '' &&
+      (needs.scan.result == 'success' || (github.event_name == 'push' && needs.scan.result == 'skipped'))
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          ref: ${{ needs.prepare.outputs.source }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-version
-          path: ${{ runner.temp }}
-      - name: Check out the prepared version
+      - name: Check out the reserved build
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
         run: |
-          git fetch "$RUNNER_TEMP/stable.bundle" "refs/tags/v$VERSION:refs/tags/v$VERSION"
-          git checkout --detach "v$VERSION"
-          test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
-          cp "$RUNNER_TEMP/release-constraints.txt" .ci-constraints.txt
+          git fetch ./release.bundle HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$BUILD"
+          git checkout --detach "$BUILD"
+          if [[ -f release-constraints.txt ]]; then
+            cp release-constraints.txt .ci-constraints.txt
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'schedule'
+        with:
+          name: trivy-report
+          path: scan-report
+      - if: github.event_name == 'schedule'
+        env:
+          SOURCE: ${{ needs.prepare.outputs.source }}
+        run: |
+          test "$(cat scan-report/source)" = "$SOURCE"
+          cp scan-report/constraints.txt .ci-constraints.txt
       - uses: ./.github/actions/build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - run: bash packaging/flatpak/build.sh stable
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-packages
-          path: dist/*
+          path: |
+            dist/*
+            flatpak-stage.tar
           if-no-files-found: error
 
+  sign:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stable-packages
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends flatpak
+      - env:
+          FLATPAK_SIGNING_KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
+          FLATPAK_SIGNING_FINGERPRINT: ${{ vars.FLATPAK_SIGNING_FINGERPRINT }}
+        run: bash packaging/flatpak/publish.sh
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-packages
+          path: dist/*
+
+  pages:
+    needs: sign
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  verify-install:
+    needs: [prepare, pages]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-packages
+          path: dist
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends flatpak
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash packaging/flatpak/verify-install.sh "$VERSION"
+
   publish:
-    needs: [prepare, build]
-    runs-on: ubuntu-latest
+    needs: [prepare, verify-install]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.verify-install.result == 'success' || needs.prepare.outputs.published == 'true')
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.prepare.outputs.published != 'true'
         with:
           name: release-version
-          path: ${{ runner.temp }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.prepare.outputs.published != 'true'
         with:
-          name: stable-packages
+          name: signed-packages
           path: dist
-      - name: Publish stable assets and synchronize dev
+      - name: Publish stable assets and sync dev
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          SOURCE: ${{ needs.prepare.outputs.source }}
+          PUBLISHED: ${{ needs.prepare.outputs.published }}
         run: |
-          set -euo pipefail
-          tag="v$VERSION"
-          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            git fetch "$RUNNER_TEMP/stable.bundle" "refs/tags/$tag:refs/tags/$tag"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [[ "$PUBLISHED" == true ]]; then
+            git fetch origin main
+            git checkout --detach FETCH_HEAD
+            bash packaging/release/sync-dev.sh
+            exit 0
           fi
-          git checkout --detach "$tag"
-          test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
-          current="$(git ls-remote origin refs/heads/main | cut -f1)"
-          if [[ "$current" != "$(git rev-parse HEAD)" ]]; then
-            test "$current" = "$GITHUB_SHA"
-            git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
-          fi
-          bash packaging/release/publish.sh "$tag"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          bash packaging/release/sync-dev.sh
-          gh workflow run dev.yml --ref dev
-
-  appimage-channel:
-    needs: publish
-    uses: ./.github/workflows/appimage-channel.yml
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-
-  sync-deps:
-    needs: [prepare, publish]
-    if: always() && (needs.publish.result == 'success' || needs.prepare.outputs.version == '')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: main
-          fetch-depth: 0
-      - name: Integrate main into deps without losing pending updates
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          bash packaging/release/sync-deps.sh
+          git fetch ./release.bundle HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$BUILD"
+          bash packaging/release/publish.sh "$VERSION" "$BUILD" "$SOURCE"

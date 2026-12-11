@@ -1,10 +1,8 @@
-yucha test AppImage
+Yucha AppImage
 Copyright (C) 2026 yrmuq
 SPDX-License-Identifier: GPL-3.0-or-later
 
-This file is a test build, not a 1.0 release. The program as a whole is
-GPL-3.0-or-later. The license text is LICENSE next to this file. NOTICE
-is the attribution file. Neither one is modified to add these notes.
+License and attribution are in LICENSE and NOTICE beside this file.
 
 What this image contains:
 
@@ -39,13 +37,6 @@ What this image contains:
     Sources: https://github.com/yt-dlp/yt-dlp and https://github.com/yt-dlp/ejs
     License: Unlicense. Package license files stay with the wheels.
     libmpv uses yt-dlp to obtain streams, audio tracks, and subtitles.
-
-  Fontconfig fallback
-    The included configuration matches the fallback Fontconfig library.
-    When the host library can load, it uses the host configuration.
-    Source: https://fontconfig.org/
-    Copyright and permission notices: LICENSE.fontconfig.
-    System and user font directories remain in use.
 
   Node.js
     Source: https://github.com/nodejs/node

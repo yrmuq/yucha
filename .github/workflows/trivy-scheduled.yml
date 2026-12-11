@@ -12,17 +12,17 @@ concurrency:
 
 jobs:
   select:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       source: ${{ steps.tip.outputs.source }}
     steps:
-      - name: Capture the deps tip
+      - name: Capture the main tip
         id: tip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deps" --jq .object.sha)"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           echo "source=$sha" >> "$GITHUB_OUTPUT"
 
@@ -35,64 +35,68 @@ jobs:
 
   verify:
     needs: [select, scan]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       changed: ${{ steps.patch.outputs.changed }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trivy-report
           path: ${{ runner.temp }}/scan-report
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Fetch the report and verify released PyPI fixes
         id: patch
         env:
           SOURCE: ${{ needs.select.outputs.source }}
         run: |
           set -euo pipefail
-          git fetch origin deps
+          git fetch origin main
           sha="$(git rev-parse FETCH_HEAD)"
           [[ "$(cat "$RUNNER_TEMP/scan-report/source")" == "$SOURCE" ]]
           [[ "$sha" == "$SOURCE" ]] || exit 0
-          git show "$sha:requirements.txt" > requirements.txt
-          git add requirements.txt
-          python3.12 packaging/security/fixes.py propose "$RUNNER_TEMP/scan-report" "$sha" "$RUNNER_TEMP/advisories.json"
-          if git cat-file -e "$sha:.trivyignore.yaml" 2>/dev/null; then
-            git show "$sha:.trivyignore.yaml" > .trivyignore.yaml
-            git add .trivyignore.yaml
-            python3.12 packaging/security/prune-waivers.py "$RUNNER_TEMP/scan-report"
-          fi
-          git diff --binary -- requirements.txt .trivyignore.yaml > "$RUNNER_TEMP/security.patch"
-          if [[ -s "$RUNNER_TEMP/security.patch" ]]; then
+          git checkout --detach "$sha"
+          cd "$GITHUB_WORKSPACE"
+          for mode in minor major; do
+            python3.12 packaging/security/fixes.py propose "$RUNNER_TEMP/scan-report" "$sha" "$RUNNER_TEMP/security-$mode.json" "$mode"
+            if [[ "$mode" == minor && -f .trivyignore.yaml ]]; then
+              python3.12 packaging/security/prune-waivers.py "$RUNNER_TEMP/scan-report"
+            fi
+            git diff --binary -- requirements.txt .trivyignore.yaml > "$RUNNER_TEMP/security-$mode.patch"
+            git checkout HEAD -- requirements.txt
+          done
+          if [[ -s "$RUNNER_TEMP/security-minor.patch" || -s "$RUNNER_TEMP/security-major.patch" ]]; then
             echo "$sha" > "$RUNNER_TEMP/security-base"
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.patch.outputs.changed == 'true'
         with:
           name: security-update
           path: |
-            ${{ runner.temp }}/security.patch
+            ${{ runner.temp }}/security-*.patch
             ${{ runner.temp }}/security-base
-            ${{ runner.temp }}/advisories.json
+            ${{ runner.temp }}/security-*.json
 
   propose:
     needs: verify
     if: needs.verify.outputs.changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       actions: write
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: security-update
           path: ${{ runner.temp }}
@@ -100,4 +104,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 packaging/release/propose-deps.py security "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security.patch"
+          python3 packaging/release/propose-deps.py security-major "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security-major.patch"
+          python3 packaging/release/propose-deps.py security "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security-minor.patch"

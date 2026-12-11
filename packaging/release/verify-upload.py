@@ -15,7 +15,7 @@ def verify(tag, draft):
     release = json.loads(subprocess.check_output(
         ["gh", "api", "--paginate", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/releases?per_page=100",
          "--jq", ".[] | select(.tag_name == " + json.dumps(tag) + ")"], text=True))
-    prerelease = False if draft else int(tag.lstrip("v").split(".")[2]) > 0
+    prerelease = False
     if release["draft"] != draft or release["prerelease"] != prerelease:
         raise SystemExit("Release channel flags do not match")
     if draft and (("Commit: " + os.environ["GITHUB_SHA"]) not in release.get("body", "")

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 yrmuq
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Validate dependency pull requests before a trusted job writes to deps."""
+"""Validate dependency pull requests before a trusted job writes to main."""
 
 import json
 import os
@@ -12,7 +12,9 @@ SHA = re.compile(r"[a-f0-9]{40}")
 REPO = os.environ.get("GITHUB_REPOSITORY")
 BOT = "github-actions[bot]"
 DEPENDABOT = "dependabot[bot]"
-PIN_FILES = {"packaging/appimage/build.sh"}
+PIN_FILES = {"packaging/appimage/build.sh", "packaging/appimage/build-ci.sh",
+             "packaging/appimage/smoke-container.sh", "packaging/flatpak/build.sh",
+             ".github/actions/build/action.yml"}
 SECURITY_FILES = {"requirements.txt", ".trivyignore.yaml"}
 
 
@@ -28,23 +30,23 @@ def pull(number):
     return api(f"pulls/{int(number)}")
 
 
-def allowed(pr, base="deps"):
+def allowed(pr, base="main"):
     login = pr["user"]["login"]
     namespace = pr["head"]["ref"]
     owner = pr["head"]["repo"]
     return (pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == base
             and owner and owner["full_name"] == REPO
             and ((login == DEPENDABOT and namespace.startswith("dependabot/"))
-                 or (login == BOT and base == "deps" and namespace in
-                     {"automation/dependency-pins", "automation/security-fixes"})))
+                 or (login == BOT and namespace in
+                     {"automation/dependency-pins", "automation/security-fixes", "automation/security-fixes-major"})))
 
 
 def valid_file(pr, path):
     if pr["user"]["login"] == DEPENDABOT:
-        return (path in {"requirements.txt", ".github/actions/build/action.yml", "packaging/appimage/Dockerfile"}
+        return (path in {"requirements.txt", ".github/actions/build/action.yml", ".github/dependabot.yml"}
                 or re.fullmatch(r"\.github/workflows/[\w-]+\.ya?ml", path) is not None)
     if pr["head"]["ref"] == "automation/dependency-pins":
-        return path in PIN_FILES
+        return path in PIN_FILES or re.fullmatch(r"\.github/workflows/[\w-]+\.yml", path) is not None
     return path in SECURITY_FILES
 
 
@@ -52,7 +54,7 @@ def validate_files(pr):
     files = json.loads(gh("api", "--paginate", "--slurp",
                           f"repos/{REPO}/pulls/{pr['number']}/files?per_page=100"))
     files = [file for page in files for file in page]
-    if not files or any(file["status"] != "modified" or not valid_file(pr, file["filename"]) for file in files):
+    if not files or any(not valid_file(pr, file["filename"]) or file["status"] not in {"modified", "added", "removed"} for file in files):
         raise SystemExit("The dependency PR changes files outside the configured updater's scope")
 
 
@@ -90,6 +92,33 @@ def prepare():
     Path("dependency-candidate.json").write_text(json.dumps(values))
 
 
+def dependency_majors(filename, text):
+    if filename == "requirements.txt":
+        return {name.lower().replace("_", "-"): int(major) for name, major in re.findall(
+            r"^([a-zA-Z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:>=|==|~=|>)\s*(\d+)", text, re.M)}
+    return {action: int(major) for action, major in re.findall(
+        r"uses:\s+([\w./-]+)@[0-9a-f]{40} # v(\d+)\.\d+\.\d+", text)}
+
+
+def major_update(pr):
+    if pr["user"]["login"] != DEPENDABOT:
+        return bool(pr["head"]["ref"].endswith("-major"))
+    files = json.loads(gh("api", "--paginate", "--slurp",
+                          f"repos/{REPO}/pulls/{pr['number']}/files?per_page=100"))
+    for file in (file for page in files for file in page):
+        if file["status"] != "modified":
+            return True
+        patch = file.get("patch", "")
+        filename = file["filename"]
+        before = dependency_majors(filename, "\n".join(line[1:] for line in patch.splitlines()
+                                                           if line.startswith("-")))
+        after = dependency_majors(filename, "\n".join(line[1:] for line in patch.splitlines()
+                                                          if line.startswith("+")))
+        if not before or before != after:
+            return True
+    return False
+
+
 def merge():
     state = json.loads(Path("dependency-candidate.json").read_text())
     pr = pull(state["number"])
@@ -104,27 +133,15 @@ def merge():
         print("The merge result changed while checks ran; requesting fresh checks")
         dispatch(pr["number"], pr["head"]["sha"])
         return
+    if major_update(pr):
+        print("Dependency update requires manual review")
+        return
     gh("pr", "merge", str(pr["number"]), "--repo", REPO, "--merge",
        "--match-head-commit", state["head"], "--delete-branch")
-
-
-def route():
-    event = trusted_event()["pull_request"]
-    pr = pull(event["number"])
-    if not allowed(pr, "main") or pr["head"]["sha"] != event["head"]["sha"]:
-        return
-    validate_files(pr)
-    patch = gh("pr", "diff", str(pr["number"]), "--repo", REPO)
-    if subprocess.run(["git", "apply", "--reverse", "--check", "-"], input=patch, text=True,
-                      capture_output=True).returncode == 0:
-        gh("pr", "close", str(pr["number"]), "--repo", REPO, "--delete-branch",
-           "--comment", "The complete dependency patch is already present in deps.")
-        return
-    gh("pr", "edit", str(pr["number"]), "--repo", REPO, "--base", "deps")
-    dispatch(pr["number"], pr["head"]["sha"])
+    gh("workflow", "run", "sync-main.yml", "--repo", REPO, "--ref", "main")
 
 
 if __name__ == "__main__":
     import sys
 
-    {"prepare": prepare, "merge": merge, "route": route}[sys.argv[1]]()
+    {"prepare": prepare, "merge": merge}[sys.argv[1]]()

@@ -2,7 +2,7 @@ name: Dependency checks
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    branches: [deps]
+    branches: [main]
   workflow_call:
     inputs:
       pr:
@@ -25,13 +25,13 @@ concurrency:
 
 jobs:
   candidate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       source: ${{ steps.candidate.outputs.source }}
       head: ${{ steps.candidate.outputs.head }}
       base: ${{ steps.candidate.outputs.base }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
@@ -42,7 +42,7 @@ jobs:
           PR_NUMBER: ${{ inputs.pr }}
           PR_HEAD: ${{ inputs.head }}
         run: python3 packaging/release/dependency.py prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.candidate.outputs.source != ''
         with:
           name: dependency-candidate
@@ -52,13 +52,13 @@ jobs:
   build:
     needs: [candidate, scan]
     if: needs.candidate.outputs.source != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     env:
       YUCHA_CHANNEL: draft
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.candidate.outputs.source }}
           persist-credentials: false
@@ -70,7 +70,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD^1)" = "$BASE"
           test "$(git rev-parse HEAD^2)" = "$HEAD"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trivy-report
           path: ${{ runner.temp }}/scan-report
@@ -91,19 +91,22 @@ jobs:
   confirm:
     if: needs.candidate.outputs.source != ''
     needs: [candidate, build, scan]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dependency-candidate
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trivy-report
           path: scan-report
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Verify the proposed security fixes
         env:
           GH_TOKEN: ${{ github.token }}

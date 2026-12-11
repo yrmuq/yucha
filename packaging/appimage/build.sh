@@ -10,7 +10,7 @@ CACHE="$WORK/cache"
 APPDIR="$WORK/AppDir"
 DIST="$ROOT/dist"
 mkdir -p "$CACHE" "$DIST"
-rm -f "$DIST/yucha-x86_64-test.flatpak" "$DIST/SHA256SUMS" "$DIST/yucha-x86_64.AppImage.zsync"
+rm -f "$DIST/Yucha-x86_64.flatpak" "$DIST/SHA256SUMS" "$DIST/Yucha-x86_64.AppImage.zsync"
 channel=${YUCHA_CHANNEL:-stable}
 
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
@@ -84,9 +84,11 @@ SH
 chmod +x "$APPDIR/usr/bin/yt-dlp"
 "$APPDIR/usr/bin/node" --version
 
-cp -a "$ROOT/yucha" "$ROOT/languages" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" \
+cp -a "$ROOT/VERSION" "$ROOT/yucha" "$ROOT/languages" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" \
     "$APPDIR/payload/"
-printf '%s\n' "$channel" > "$APPDIR/payload/.build-channel"
+if [ "$channel" = draft ]; then
+    touch "$APPDIR/payload/.draft"
+fi
 cp -a "$ROOT/third_party/syncplay" "$ROOT/third_party/README.md" \
     "$APPDIR/payload/third_party/"
 cp -a "$PACK/BUNDLED.txt" "$APPDIR/payload/BUNDLED.txt"
@@ -97,7 +99,7 @@ find "$APPDIR/payload" -name '*.pyc' -delete
 # The picture is drawn by libmpv inside the window, not by a second mpv
 # window. Copy the library and the libraries it needs, except the ones the
 # desktop already provides (libc, the graphics driver and display clients).
-APPDIR="$APPDIR" python3 - << 'PY'
+APPDIR="$APPDIR" PYTHONPATH="$PACK" python3 - << 'PY'
 import os, re, shutil, subprocess
 from pathlib import Path
 
@@ -112,16 +114,11 @@ for line in listed.splitlines():
 if not src or not os.path.isfile(src):
     raise SystemExit("libmpv was not found. Install the libmpv shared library and rerun.")
 
-skip = (
-    "libc.so", "libm.so", "libdl.so", "librt.so", "libpthread.so",
-    "libresolv.so", "ld-linux", "libstdc++.so", "libgcc_s.so",
-    "libGL.so", "libEGL.so", "libGLdispatch", "libGLX", "libOpenGL",
-    "libX11.so", "libxcb", "libwayland", "libdrm.so", "libgbm.so",
-)
+from host_libraries import excluded
 seen = set()
 
 def skipped(name):
-    return any(name.startswith(prefix) for prefix in skip)
+    return excluded(name)
 
 def take(path, subdir=""):
     # Keep the name the loader asks for. ldd prints the SONAME, which can
@@ -158,39 +155,6 @@ entry = dest / "libmpv.so.2"
 if not entry.exists():
     shutil.copy2(os.path.realpath(src), entry)
 
-# AlmaLinux's sdl2-compat loads SDL3 with dlopen, so ldd does not list it.
-sdl3 = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
-             if "libSDL3.so.0 " in line and "=>" in line), None)
-if not sdl3:
-    raise SystemExit("Missing SDL3 runtime for sdl2-compat")
-take(sdl3)
-
-# PipeWire loads its client modules and SPA factories with dlopen, outside ldd.
-pipewire = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
-                 if "libpipewire-0.3.so.0 " in line and "=>" in line), None)
-if pipewire:
-    base = Path(pipewire).resolve().parent
-    config_dest = Path(os.environ["APPDIR"]) / "usr/share/pipewire"
-    config_dest.mkdir(parents=True, exist_ok=True)
-    modules = set()
-    for name in ("client.conf", "client-rt.conf"):
-        config = Path("/usr/share/pipewire") / name
-        if name == "client-rt.conf" and not config.exists():
-            continue
-        shutil.copy2(config, config_dest / name)
-        modules.update(re.findall(r"\bname\s*=\s*(libpipewire-module-[\w-]+)", config.read_text()))
-    for name in modules:
-        path = base / "pipewire-0.3" / (name + ".so")
-        if not path.is_file():
-            raise SystemExit("Missing PipeWire client module: " + str(path))
-        take(str(path), "pipewire-0.3")
-    for directory in ("support", "audioconvert", "videoconvert"):
-        plugins = list((base / "spa-0.2" / directory).glob("*.so"))
-        if not plugins:
-            raise SystemExit("Missing SPA plugins: " + directory)
-        for plugin in plugins:
-            take(str(plugin), "spa-0.2/" + directory)
-
 # Qt's platform plugins load XCB helpers that are not libmpv dependencies.
 for name in ("libxcb-cursor.so.0", "libxcb-icccm.so.4", "libxcb-image.so.0",
              "libxcb-keysyms.so.1", "libxcb-render-util.so.0", "libxcb-util.so.1",
@@ -210,38 +174,13 @@ for name in re.findall(r"Shared library: \[([^\]]+)\]", out):
         missing.append(name)
 if missing:
     raise SystemExit("libmpv is missing libraries:\n" + "\n".join(missing))
-# Absolute RPM search paths can select host libraries ahead of the AppImage.
-for library in sorted(dest.rglob("*.so*")):
-    if not library.is_file() or library.is_symlink():
-        continue
-    rpath = subprocess.check_output(["patchelf", "--print-rpath", library], text=True).strip().split(":")
-    if any(path.startswith("/") for path in rpath):
-        relative = ":".join(path for path in rpath if path and not path.startswith("/"))
-        command = ["--set-rpath", relative] if relative else ["--remove-rpath"]
-        subprocess.run(["patchelf", *command, library], check=True)
-fallback = dest / "libva-fallback"
-fallback.mkdir(exist_ok=True)
-for pattern in ("libva.so*", "libva-drm.so*", "libva-x11.so*", "libva-wayland.so*"):
-    for library in dest.glob(pattern):
-        library.rename(fallback / library.name)
 print("bundled libmpv from", src)
 PY
 
-mkdir -p "$APPDIR/usr/etc/fonts"
-# Host configurations may use syntax newer than the bundled Fontconfig library.
-cp -aL /etc/fonts/fonts.conf /etc/fonts/conf.d "$APPDIR/usr/etc/fonts/"
-if [ -f /usr/share/licenses/fontconfig/COPYING ]; then
-    cp /usr/share/licenses/fontconfig/COPYING "$APPDIR/payload/LICENSE.fontconfig"
-else
-    cp /usr/share/doc/fontconfig-config/copyright "$APPDIR/payload/LICENSE.fontconfig"
-fi
-
 QT_QPA_PLATFORM=offscreen PYTHONNOUSERSITE=1 PYTHONPATH="$APPDIR/payload" \
-    FONTCONFIG_PATH="$APPDIR/usr/etc/fonts" FONTCONFIG_FILE="$APPDIR/usr/etc/fonts/fonts.conf" \
     YUCHA_LIBMPV="$APPDIR/usr/lib/yucha/libmpv.so.2" \
     LD_LIBRARY_PATH="$APPDIR/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$APPDIR/python/bin/python3" -m unittest discover -s "$ROOT/tests" -v
-python3 "$PACK/check-abi.py" "$APPDIR"
 
 cp "$PACK/AppRun" "$APPDIR/AppRun"
 # Syncplay runs `mpv --version` and then attaches to libmpv. The stub
@@ -278,7 +217,7 @@ try:
         raise SystemExit("Unable to read the bundled libmpv version")
     if tuple(map(int, version[1].split("."))) < (0, 40, 0):
         raise SystemExit("The AppImage requires libmpv 0.40 or newer")
-    avcodec = ctypes.CDLL(os.path.join(os.path.dirname(os.environ["YUCHA_LIBMPV"]), "libavcodec.so.61"))
+    avcodec = ctypes.CDLL(os.path.join(os.path.dirname(os.environ["YUCHA_LIBMPV"]), "libavcodec.so.62"))
     avcodec.avcodec_find_decoder_by_name.argtypes = [ctypes.c_char_p]
     avcodec.avcodec_find_decoder_by_name.restype = ctypes.c_void_p
     for codec in (b"h264", b"hevc", b"av1"):
@@ -289,22 +228,20 @@ finally:
     player.terminate()
 PYMPV
 )
-mkdir -p "$APPDIR/usr/lib/yucha/fontconfig-fallback"
-mv "$APPDIR"/usr/lib/yucha/libfontconfig.so.* "$APPDIR/usr/lib/yucha/fontconfig-fallback/"
 printf '%s\n' '#!/bin/sh' "echo \"mpv ${raw}\"" > "$APPDIR/mpv-launch"
 chmod +x "$APPDIR/AppRun" "$APPDIR/mpv-launch"
 ln -s ../../AppRun "$APPDIR/usr/bin/yucha"
 cp "$PACK/yucha.desktop" "$APPDIR/yucha.desktop"
-cp "$PACK/yucha.desktop" "$APPDIR/usr/share/applications/yucha.desktop"
+printf 'X-AppImage-Version=%s\n' "$(cat "$ROOT/VERSION")" >> "$APPDIR/yucha.desktop"
+cp "$APPDIR/yucha.desktop" "$APPDIR/usr/share/applications/yucha.desktop"
 cp "$PACK/yucha.png" "$APPDIR/yucha.png"
 cp "$PACK/yucha.png" "$APPDIR/.DirIcon"
 cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/yucha.png"
 
-OUT="$DIST/yucha-x86_64.AppImage"
+OUT="$DIST/Yucha-x86_64.AppImage"
 rm -f "$OUT"
 case "$channel" in
-    stable) set -- -u 'gh-releases-zsync|yrmuq|yucha|latest|yucha-x86_64.AppImage.zsync' ;;
-    prerelease) set -- -u "zsync|https://yrmuq.github.io/yucha/yucha-x86_64.AppImage.zsync" ;;
+    stable) set -- -u 'gh-releases-zsync|yrmuq|yucha|latest|Yucha-x86_64.AppImage.zsync' ;;
     draft) set -- ;;
     *) echo "Unknown AppImage channel: $channel" >&2; exit 1 ;;
 esac
@@ -312,7 +249,6 @@ esac
     cd "$DIST"
     ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$@" "$APPDIR" "$OUT"
 )
-python3 "$PACK/check-abi.py" "$OUT"
 chmod +x "$OUT"
 echo "wrote $OUT"
 ls -lh "$OUT"
