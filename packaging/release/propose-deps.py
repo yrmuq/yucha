@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -31,14 +33,18 @@ def propose(kind, base, patch):
     git("checkout", "--detach", base)
     git("apply", "--index", str(patch.resolve()))
     changed = set(git("diff", "--cached", "--name-only").splitlines())
-    if not changed or not changed <= allowed:
+    workflows = {path for path in changed if re.fullmatch(r"\.github/workflows/[\w-]+\.yml", path)}
+    if not changed or not changed <= allowed | (workflows if kind == "pins" else set()):
         raise SystemExit("Updater patch contains unexpected paths")
     title = "Update pinned build tools" if kind == "pins" else "Update vulnerable dependencies and Trivy waivers"
     git("-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit",
         "-m", title)
-    git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-        "push", "origin", f"HEAD:refs/heads/{branch}")
+    env = os.environ.copy()
+    if workflows:
+        env["GH_TOKEN"] = env["PLATFORM_PUSH_TOKEN"]
+    subprocess.run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                    "push", "origin", f"HEAD:refs/heads/{branch}"], env=env, check=True)
     args = ["pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
             "--title", title]
     verified = patch.parent / "advisories.json"
@@ -46,7 +52,7 @@ def propose(kind, base, patch):
         body = "Apply verified Python fixes and remove expired or obsolete Trivy waivers.\n\n<!-- trivy-findings: "
         body += json.dumps(json.loads(verified.read_text()), separators=(",", ":")) + " -->"
     else:
-        body = "Refresh pinned upstream releases and checksums for the Python, Node.js and AppImage tools."
+        body = "Refresh verified build tools, GitHub-hosted runners, smoke images and the Flatpak runtime."
     gh(*args, "--body", body)
     pr = json.loads(gh("pr", "view", branch, "--repo", REPO, "--json", "number,headRefOid"))
     dispatch(pr["number"], pr["headRefOid"])

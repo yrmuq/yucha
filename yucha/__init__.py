@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """yucha — mpv window plus the Syncplay client, without Syncplay's window."""
 
-__version__ = "0.14.0"
+from pathlib import Path
+
+__version__ = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def version_tuple(text):

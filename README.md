@@ -86,39 +86,27 @@ Update controls are in `About`. Click its logo five times to show or hide `Dev`,
 
 ### Release Scheme
 
-Stable releases use `X.Y.0`. Versions `X.Y.Z` with `Z > 0` are automatic dependency-update prereleases, published on Fridays at 20:00 Moscow time when `deps` has received new commits. Development builds update the private dev draft without changing the version.
-
-Choose the [latest stable release](https://github.com/yrmuq/yucha/releases/latest) or browse [all releases](https://github.com/yrmuq/yucha/releases).
+Feature releases use `X.Y.0`. Weekly automated dependency and security releases use `X.Y.Z` with `Z > 0` and are scheduled for Fridays at 20:00 Moscow time. See the [latest stable release](https://github.com/yrmuq/yucha/releases/latest) and the [release history](https://github.com/yrmuq/yucha/releases).
 
 ### AppImage
 
-The AppImage requires `x86_64` Linux with `glibc 2.39` or newer and working desktop graphics drivers with OpenGL (`libOpenGL.so.0`). For older packages, check the README for the corresponding tag. The package includes the Python runtime and playback libraries.
-
-Download the `.AppImage` from the [latest stable release](https://github.com/yrmuq/yucha/releases/latest), or select another build from [all releases](https://github.com/yrmuq/yucha/releases). Use [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) for installation, desktop integration, and updates.
-
-Stable `.AppImage` builds update to newer stable releases. Dependency prereleases follow the newest published version, including a newer stable release, which switches the installation to the stable channel. Download or import only the `.AppImage`. Gear Lever reads the embedded `.zsync` address for delta updates. `SHA256SUMS` contains the package checksums.
+Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage bundles Python and playback libraries and uses the host desktop graphics stack. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
 
 <details>
 <summary>Terminal launch and systems without FUSE</summary>
 
 ```sh
-chmod +x yucha-x86_64.AppImage
-./yucha-x86_64.AppImage
+chmod +x Yucha-x86_64.AppImage
+./Yucha-x86_64.AppImage
 ```
 
-If FUSE is unavailable:
-
-```sh
-./yucha-x86_64.AppImage --appimage-extract-and-run
-```
-
-The file chooser uses `xdg-desktop-portal` through Qt, with Qt's own chooser as a fallback when the portal is unavailable.
+If FUSE is unavailable, run `./Yucha-x86_64.AppImage --appimage-extract-and-run`.
 
 </details>
 
 ### Flatpak
 
-Stable Flatpak distribution is planned. A maintainer can request an x86_64 Flatpak test bundle in a manual development build.
+For stable versions that publish Flatpak, open `Yucha.flatpakref` from GitHub Releases to add the signed Yucha remote on GitHub Pages. Update with `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse). The standalone `Yucha-x86_64.flatpak` bundle is also listed when available.
 
 ---
 

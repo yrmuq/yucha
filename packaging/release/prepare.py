@@ -103,6 +103,9 @@ def main():
     prior = latest or (json.loads(event_path.read_text())["before"] if event == "push" else f"{source}^")
     if prior == "0" * 40:
         prior = git("hash-object", "-t", "tree", "/dev/null")
+    if latest and subprocess.run(["git", "merge-base", "--is-ancestor", source, latest]).returncode == 0:
+        print("The selected source is already included in stable")
+        return
     if not program_changes(prior, source):
         print("Skipping release without program changes")
         return
@@ -121,7 +124,7 @@ def main():
         raise SystemExit(f"Version {tag} has already been allocated")
     write_version(number)
     records.write_text("\n".join(sorted(allocated | {tag})) + "\n")
-    git("add", "VERSION", "yucha/__init__.py", LEDGER)
+    git("add", "VERSION", LEDGER)
     git("commit", "-m", f"Version {number}.")
     if reservation:
         git("tag", reservation)

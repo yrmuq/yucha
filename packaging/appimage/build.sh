@@ -86,6 +86,9 @@ chmod +x "$APPDIR/usr/bin/yt-dlp"
 
 cp -a "$ROOT/VERSION" "$ROOT/yucha" "$ROOT/languages" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" \
     "$APPDIR/payload/"
+if [ "$channel" = draft ]; then
+    touch "$APPDIR/payload/.draft"
+fi
 cp -a "$ROOT/third_party/syncplay" "$ROOT/third_party/README.md" \
     "$APPDIR/payload/third_party/"
 cp -a "$PACK/BUNDLED.txt" "$APPDIR/payload/BUNDLED.txt"
@@ -255,7 +258,8 @@ printf '%s\n' '#!/bin/sh' "echo \"mpv ${raw}\"" > "$APPDIR/mpv-launch"
 chmod +x "$APPDIR/AppRun" "$APPDIR/mpv-launch"
 ln -s ../../AppRun "$APPDIR/usr/bin/yucha"
 cp "$PACK/yucha.desktop" "$APPDIR/yucha.desktop"
-cp "$PACK/yucha.desktop" "$APPDIR/usr/share/applications/yucha.desktop"
+printf 'X-AppImage-Version=%s\n' "$(cat "$ROOT/VERSION")" >> "$APPDIR/yucha.desktop"
+cp "$APPDIR/yucha.desktop" "$APPDIR/usr/share/applications/yucha.desktop"
 cp "$PACK/yucha.png" "$APPDIR/yucha.png"
 cp "$PACK/yucha.png" "$APPDIR/.DirIcon"
 cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/yucha.png"

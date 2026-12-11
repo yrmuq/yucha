@@ -12,7 +12,9 @@ SHA = re.compile(r"[a-f0-9]{40}")
 REPO = os.environ.get("GITHUB_REPOSITORY")
 BOT = "github-actions[bot]"
 DEPENDABOT = "dependabot[bot]"
-PIN_FILES = {"packaging/appimage/build.sh", "packaging/appimage/smoke-container.sh", "packaging/flatpak/build.sh", ".github/actions/build/action.yml"}
+PIN_FILES = {"packaging/appimage/build.sh", "packaging/appimage/build-ci.sh",
+             "packaging/appimage/smoke-container.sh", "packaging/flatpak/build.sh",
+             ".github/actions/build/action.yml"}
 SECURITY_FILES = {"requirements.txt", ".trivyignore.yaml"}
 
 
@@ -44,7 +46,7 @@ def valid_file(pr, path):
         return (path in {"requirements.txt", ".github/actions/build/action.yml", ".github/dependabot.yml"}
                 or re.fullmatch(r"\.github/workflows/[\w-]+\.ya?ml", path) is not None)
     if pr["head"]["ref"] == "automation/dependency-pins":
-        return path in PIN_FILES
+        return path in PIN_FILES or re.fullmatch(r"\.github/workflows/[\w-]+\.yml", path) is not None
     return path in SECURITY_FILES
 
 
@@ -90,14 +92,31 @@ def prepare():
     Path("dependency-candidate.json").write_text(json.dumps(values))
 
 
+def dependency_majors(filename, text):
+    if filename == "requirements.txt":
+        return {name.lower().replace("_", "-"): int(major) for name, major in re.findall(
+            r"^([a-zA-Z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:>=|==|~=|>)\s*(\d+)", text, re.M)}
+    return {action: int(major) for action, major in re.findall(
+        r"uses:\s+([\w./-]+)@[0-9a-f]{40} # v(\d+)\.\d+\.\d+", text)}
+
+
 def major_update(pr):
     if pr["user"]["login"] != DEPENDABOT:
         return bool(pr["head"]["ref"].endswith("-major"))
-    commits = api(f"pulls/{pr['number']}/commits")
-    kinds = [kind for commit in commits for kind in re.findall(
-        r"^update-type: ([a-z:-]+)$", commit["commit"]["message"], flags=re.M)]
-    return not kinds or any(kind not in {"version-update:semver-patch", "version-update:semver-minor"}
-                            for kind in kinds)
+    files = json.loads(gh("api", "--paginate", "--slurp",
+                          f"repos/{REPO}/pulls/{pr['number']}/files?per_page=100"))
+    for file in (file for page in files for file in page):
+        if file["status"] != "modified":
+            return True
+        patch = file.get("patch", "")
+        filename = file["filename"]
+        before = dependency_majors(filename, "\n".join(line[1:] for line in patch.splitlines()
+                                                           if line.startswith("-")))
+        after = dependency_majors(filename, "\n".join(line[1:] for line in patch.splitlines()
+                                                          if line.startswith("+")))
+        if not before or before != after:
+            return True
+    return False
 
 
 def merge():

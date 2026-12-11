@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
+if [ -f "$HERE/payload/.draft" ]; then
+    export YUCHA_CHANNEL=draft
+fi
 export YUCHA_MPV="${YUCHA_MPV:-$HERE/mpv-launch}"
 export YUCHA_LIBMPV="${YUCHA_LIBMPV:-$HERE/usr/lib/yucha/libmpv.so.2}"
 export LD_LIBRARY_PATH="$HERE/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
