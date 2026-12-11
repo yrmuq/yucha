@@ -44,6 +44,8 @@ class AppImageTests(unittest.TestCase):
                 self.assertTrue(libraries.excluded(name))
         self.assertFalse(libraries.excluded("libxcb-cursor.so.0"))
         self.assertFalse(libraries.excluded("libQt6WaylandClient.so.6"))
+        self.assertFalse(libraries.excluded("libdrm-egl-server.so"))
+        self.assertFalse(libraries.excluded("libvulkan-server.so"))
 
     def test_launcher_uses_the_package_runtime(self):
         with tempfile.TemporaryDirectory(prefix="yucha appimage ") as directory:
