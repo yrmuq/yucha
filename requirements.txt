@@ -1,5 +1,5 @@
 twisted[tls]>=26.10.0
-pem>=23.1.0
+pem>=23.1.0,<24
 certifi>=2026.11.20
 service-identity>=26.1.0
 PySide6_Essentials>=6.12.1,<6.13
