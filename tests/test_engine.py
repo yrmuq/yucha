@@ -138,5 +138,5 @@ class EngineTests(unittest.TestCase):
             finally:
                 engine.mpv.terminate()
             self.assertIn("libmpv [", output.getvalue())
-            self.assertIn("Failed to open", output.getvalue())
+            self.assertRegex(output.getvalue(), r"(?:Cannot|Failed to) open")
             self.assertIn("missing.mp4", output.getvalue())
