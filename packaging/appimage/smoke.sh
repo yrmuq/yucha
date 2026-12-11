@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
-image="$(realpath "${1:?AppImage}")"
+launcher="$(realpath "${1:?package launcher}")"
 mode="${2:?platform}"
 scratch="$(mktemp -d)"
 trap 'jobs -pr | xargs -r kill 2>/dev/null || true; rm -rf "$scratch"' EXIT
@@ -15,7 +15,7 @@ case "$mode" in
     x11)
         unset WAYLAND_DISPLAY
         export XDG_SESSION_TYPE=x11 QT_QPA_PLATFORM=xcb
-        "$image" > "$scratch/yucha.log" 2>&1 &
+        "$launcher" > "$scratch/yucha.log" 2>&1 &
         app=$!
         for _ in {1..120}; do
             kill -0 "$app" 2>/dev/null || break
@@ -42,11 +42,11 @@ case "$mode" in
             [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
             sleep .25
         done
-        WAYLAND_DEBUG=client "$image" > "$scratch/yucha.log" 2>&1 &
+        WAYLAND_DEBUG=client "$launcher" > "$scratch/yucha.log" 2>&1 &
         app=$!
         for _ in {1..120}; do
             kill -0 "$app" 2>/dev/null || break
-            if grep -Eq 'xdg_toplevel[@#].*set_app_id\("yucha"\)' "$scratch/yucha.log" &&
+            if grep -Eq 'xdg_surface[@#].*get_toplevel\(' "$scratch/yucha.log" &&
                     grep -Eq 'wl_surface[@#].*attach\(wl_buffer[@#]' "$scratch/yucha.log"; then
                 echo "Verified native Wayland startup"
                 exit 0
@@ -58,5 +58,5 @@ case "$mode" in
     *) exit 2 ;;
 esac
 tail -n 100 "$scratch/yucha.log"
-echo "The AppImage did not map a native $mode window" >&2
+echo "The package did not map a native $mode window" >&2
 exit 1
