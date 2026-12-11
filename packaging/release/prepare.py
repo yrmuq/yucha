@@ -35,12 +35,12 @@ def cutoff(created):
 def main_at(repo, date):
     pages = json.loads(github(
         "api", "--paginate", "--slurp",
-        f"repos/{repo}/activity?ref=refs/heads/main&direction=desc&time_period=month&per_page=100",
+        f"repos/{repo}/activity?ref=refs/heads/main&direction=desc&per_page=100",
     ))
     for page in pages:
         for activity in page:
             if (datetime.fromisoformat(activity["timestamp"]) <= date
-                    and activity["activity_type"] not in {"branch_deletion", "pr_merge_queue"}):
+                    and activity["after"] != "0" * 40):
                 return git("rev-parse", activity["after"] + "^{commit}")
     raise SystemExit("Cannot establish the main tip at the release cutoff")
 
@@ -93,9 +93,21 @@ def main():
         if found:
             build = git("rev-parse", f"{reservation}^{{commit}}")
             version = git("show", f"{build}:VERSION")
-            if latest == "v" + version:
+            existing = subprocess.run(
+                ["gh", "api", f"repos/{owner_repo}/releases/tags/v{version}", "--jq",
+                 "if .draft or .prerelease then error(\"Unexpected release channel\") else .tag_name end"],
+                capture_output=True, text=True,
+            )
+            if existing.returncode == 0:
                 print(f"Release v{version} has already been published for this cutoff")
                 outputs(published="true", version=version)
+                return
+            if "HTTP 404" not in existing.stderr:
+                raise SystemExit(existing.stderr)
+            if latest and subprocess.run(
+                ["git", "merge-base", "--is-ancestor", f"{build}^", latest]
+            ).returncode == 0:
+                print("The reserved source has been superseded by a stable release")
                 return
             outputs(source=git("rev-parse", f"{build}^"), build=build, version=version)
             return
@@ -126,10 +138,18 @@ def main():
     records.write_text("\n".join(sorted(allocated | {tag})) + "\n")
     git("add", "VERSION", LEDGER)
     git("commit", "-m", f"Version {number}.")
+    build = git("rev-parse", "HEAD")
     if reservation:
-        git("tag", reservation)
-        git("push", "origin", f"refs/tags/{reservation}")
-    outputs(source=source, build=git("rev-parse", "HEAD"), version=number)
+        git("tag", reservation, build)
+        git("fetch", "origin", "main")
+        tip = git("rev-parse", "FETCH_HEAD")
+        git("merge-base", "--is-ancestor", source, tip)
+        git("checkout", "--detach", tip)
+        records.write_text("\n".join(sorted(allocated | {tag})) + "\n")
+        git("add", LEDGER)
+        git("commit", "-m", f"Reserve the stable version {number}.")
+        git("push", "--atomic", "origin", "HEAD:refs/heads/main", f"refs/tags/{reservation}")
+    outputs(source=source, build=build, version=number)
 
 
 if __name__ == "__main__":
