@@ -164,8 +164,9 @@ jobs:
           name: stable-packages
           github-token: ${{ github.token }}
           run-id: ${{ needs.prepare.outputs.resume_run || github.run_id }}
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends flatpak
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends flatpak ostree
       - env:
+          GH_TOKEN: ${{ github.token }}
           FLATPAK_SIGNING_KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
           FLATPAK_SIGNING_FINGERPRINT: ${{ vars.FLATPAK_SIGNING_FINGERPRINT }}
         run: bash packaging/flatpak/publish.sh
