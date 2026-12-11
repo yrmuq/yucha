@@ -77,12 +77,12 @@ Update controls are in `About`. Click its logo five times to show or hide `Dev`,
 | Format | `x86_64` | `arm64` |
 | --- | :---: | :---: |
 | `AppImage` | ✅ | ❌ |
-| `Flatpak` | ❌ | ❌ |
+| `Flatpak` | ✅ | ❌ |
 
 | Format | Native Wayland | Native X11 |
 | --- | :---: | :---: |
 | `AppImage` | ✅ | ✅ |
-| `Flatpak` | ❌ | ❌ |
+| `Flatpak` | ✅ | ✅ |
 
 ### Release Scheme
 
@@ -90,7 +90,7 @@ Feature releases use `X.Y.0`. Weekly automated dependency and security releases 
 
 ### AppImage
 
-Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage bundles Python and playback libraries and uses the host desktop graphics stack. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
+Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage requires `glibc 2.43` or newer and working OpenGL graphics drivers. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
 
 <details>
 <summary>Terminal launch and systems without FUSE</summary>
@@ -106,7 +106,7 @@ If FUSE is unavailable, run `./Yucha-x86_64.AppImage --appimage-extract-and-run`
 
 ### Flatpak
 
-For stable versions that publish Flatpak, open `Yucha.flatpakref` from GitHub Releases to add the signed Yucha remote on GitHub Pages. Update with `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse). The standalone `Yucha-x86_64.flatpak` bundle is also listed when available.
+Open [the Yucha Flatpak installer](https://github.com/yrmuq/yucha/releases/latest/download/Yucha.flatpakref) from GitHub Releases to install the app and add its signed GitHub Pages remote. Update it with `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse). The standalone `Yucha-x86_64.flatpak` bundle also uses this remote for updates.
 
 ---
 
