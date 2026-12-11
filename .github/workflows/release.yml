@@ -4,6 +4,12 @@ on:
     branches: [main]
   schedule:
     - cron: '0 17 * * 5'
+  workflow_dispatch:
+    inputs:
+      resume_run:
+        description: Feature release run ID with completed package builds.
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -24,23 +30,48 @@ jobs:
       build: ${{ steps.version.outputs.build }}
       version: ${{ steps.version.outputs.version }}
       published: ${{ steps.version.outputs.published }}
+      resume_run: ${{ steps.version.outputs.resume_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Select and reserve the release
+      - name: Select, reserve or resume the release
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          RESUME_RUN: ${{ inputs.resume_run }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          python3 packaging/release/prepare.py
+          if [[ -z "$RESUME_RUN" ]]; then
+            python3 packaging/release/prepare.py
+            exit 0
+          fi
+          [[ "$RESUME_RUN" =~ ^[0-9]+$ ]]
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN")"
+          source="$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.event == "push" and .path == ".github/workflows/release.yml" and
+                   .head_branch == "main" and .head_repository.full_name == $repo and
+                   .status == "completed") | .head_sha
+          ' <<< "$run")"
+          git merge-base --is-ancestor "$source" "$GITHUB_SHA"
+          test "$(git show -s --format=%s "$source")" = "Merge branch 'dev'"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN/artifacts" \
+            --jq '.artifacts[] | select(.name == "stable-packages" and (.expired | not)) | .id' | grep -Eq '^[0-9]+$'
+          gh run download "$RESUME_RUN" --name release-version
+          git fetch ./release.bundle HEAD
+          build="$(git rev-parse FETCH_HEAD)"
+          test "$(git rev-parse "$build^")" = "$source"
+          version="$(git show "$build:VERSION")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.0$ ]]
+          printf 'source=%s\nbuild=%s\nversion=%s\nresume_run=%s\n' \
+            "$source" "$build" "$version" "$RESUME_RUN" >> "$GITHUB_OUTPUT"
       - name: Verify the tested dev revision
-        if: github.event_name == 'push' && steps.version.outputs.source != ''
+        if: github.event_name != 'schedule' && steps.version.outputs.source != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 packaging/release/check-release-scan.py "$(git rev-parse "$GITHUB_SHA^2")" release-constraints.txt
+          SOURCE: ${{ steps.version.outputs.source }}
+        run: python3 packaging/release/check-release-scan.py "$(git rev-parse "$SOURCE^2")" release-constraints.txt
       - name: Prepare the version commit
         if: steps.version.outputs.source != ''
         env:
@@ -69,7 +100,7 @@ jobs:
     needs: [prepare, scan]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.source != '' &&
-      (needs.scan.result == 'success' || (github.event_name == 'push' && needs.scan.result == 'skipped'))
+      needs.prepare.outputs.resume_run == '' && (needs.scan.result == 'success' || (github.event_name == 'push' && needs.scan.result == 'skipped'))
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,8 +142,14 @@ jobs:
           if-no-files-found: error
 
   sign:
-    needs: build
+    needs: [prepare, build]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.build.result == 'success' || needs.prepare.outputs.resume_run != '')
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,6 +157,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stable-packages
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.prepare.outputs.resume_run || github.run_id }}
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends flatpak
       - env:
           FLATPAK_SIGNING_KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
@@ -135,6 +174,7 @@ jobs:
 
   pages:
     needs: sign
+    if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: ubuntu-26.04
     permissions:
       pages: write
@@ -148,6 +188,7 @@ jobs:
 
   verify-install:
     needs: [prepare, pages]
+    if: ${{ !cancelled() && needs.pages.result == 'success' }}
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
