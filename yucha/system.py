@@ -21,6 +21,7 @@ from yucha.i18n import tr, trf
 
 # Idle keeps the screen from blanking. Suspend keeps the machine awake.
 _AWAKE_FLAGS = 4 | 8
+FILE_TRANSFER_MIME = "application/vnd.portal.filetransfer"
 _SAVERS = (
     ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"),
     ("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver"),
@@ -315,6 +316,15 @@ def show_window_menu():
         "org.kde.kglobalaccel", "/component/kwin", "org.kde.kglobalaccel.Component", "invokeShortcut")
     message.setArguments(["Window Operations Menu"])
     bus.asyncCall(message)
+
+
+def portal_drop_files(data):
+    key = bytes(data).rstrip(b"\0").decode("utf-8", errors="replace")
+    if not key:
+        return []
+    reply = _call("org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents",
+                  "org.freedesktop.portal.FileTransfer", "RetrieveFiles", [key, {}])
+    return reply[0] if reply and isinstance(reply[0], list) else []
 
 
 def _call(service, path, interface, method, args):
