@@ -17,4 +17,6 @@
 | YUCHA-166 | The room synchronization loop could not process a network event. |
 | YUCHA-167 | The GitHub Releases request failed or returned an invalid response. |
 | YUCHA-168 | The settings export could not be written to the selected file. |
+| YUCHA-171 | The desktop file transfer portal returned no accessible paths for the drop. |
+| YUCHA-172 | A video selected to complete a drop is missing or unreadable. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

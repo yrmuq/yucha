@@ -4222,7 +4222,7 @@ class MainWindow(QMainWindow):
         self.video.fullscreenRequested.connect(self._toggle_full)
         self.video.volumeChanged.connect(self._show_volume)
         self.video.arrowPressed.connect(self._on_arrow)
-        self.video.filesDropped.connect(self._add_dropped)
+        self.video.filesDropped.connect(self._open_drop, Qt.ConnectionType.QueuedConnection)
         self.video.enterPressed.connect(self._enter_chat)
         self.video.youtubeAuthRequired.connect(self._youtube_auth_required)
         self.board.repaint_frame = self.video.redraw
@@ -5605,6 +5605,66 @@ class MainWindow(QMainWindow):
     def _pick_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, tr(118))
         self._add_dropped(files)
+
+    def _choose_drop_folder(self, folder):
+        dialog = QFileDialog(self, trf(169, folder.name or str(folder)))
+        dialog.setFileMode(QFileDialog.FileMode.Directory)
+        dialog.setOption(QFileDialog.Option.ShowDirsOnly)
+        # Set the portal's initial folder after Qt's local path lookup.
+        dialog.setDirectory(str(folder))
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return next(iter(dialog.selectedFiles()), "")
+            return ""
+        finally:
+            dialog.deleteLater()
+
+    def _open_drop(self, paths):
+        def readable(path):
+            try:
+                return path.is_file() and os.access(path, os.R_OK)
+            except OSError:
+                return False
+
+        wanted = []
+        folders = {}
+        choose_files = not paths
+        sandbox = bool(os.environ.get("FLATPAK_ID"))
+        documents = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/{}".format(os.getuid())) / "doc"
+        for item in paths:
+            if item.startswith(("http://", "https://")):
+                wanted.append(item)
+                continue
+            path = Path(item)
+            if readable(path):
+                wanted.append(str(path))
+            elif sandbox and not path.is_relative_to(documents) and not path.is_relative_to("/run/flatpak/doc"):
+                folders.setdefault(path.parent, []).append(path.name)
+            else:
+                choose_files = True
+
+        initial_folder = ""
+        for folder, names in folders.items():
+            selection = self._choose_drop_folder(folder)
+            if not selection:
+                continue
+            initial_folder = selection
+            for name in names:
+                path = Path(selection) / name
+                if readable(path):
+                    wanted.append(str(path))
+                else:
+                    choose_files = True
+
+        if choose_files:
+            selected, _ = QFileDialog.getOpenFileNames(self, tr(170), initial_folder)
+            if selected:
+                accessible = [path for path in selected if readable(Path(path))]
+                if len(accessible) != len(selected):
+                    QMessageBox.warning(self, tr(170), tr_error(172))
+                wanted.extend(accessible)
+        if wanted:
+            self._add_dropped(wanted)
 
     def _pick_link(self):
         dialog = QDialog(self)

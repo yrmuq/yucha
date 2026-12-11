@@ -12,10 +12,36 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from PySide6.QtCore import QMimeData, QUrl
+
 from yucha.engine import Picture, _hardware_decoding, _player_log
+from yucha.system import FILE_TRANSFER_MIME
 
 
 class EngineTests(unittest.TestCase):
+    def test_drop_prefers_portal_paths_and_rejects_a_transfer_key_as_a_filename(self):
+        picture = SimpleNamespace(filesDropped=Mock())
+        event = Mock()
+        mime = QMimeData()
+        event.mimeData.return_value = mime
+        mime.setData(FILE_TRANSFER_MIME, b"abc123")
+        Picture.dragEnterEvent(picture, event)
+        event.acceptProposedAction.assert_called_once_with()
+        path = "/run/user/1000/doc/abc/Video #1.mkv"
+        with patch("yucha.system._call", return_value=[[path]]) as call:
+            Picture.dropEvent(picture, event)
+        picture.filesDropped.emit.assert_called_once_with([path])
+        call.assert_called_once_with(
+            "org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents",
+            "org.freedesktop.portal.FileTransfer", "RetrieveFiles", ["abc123", {}])
+
+        picture.filesDropped.reset_mock()
+        mime.setUrls([QUrl("abc123")])
+        with patch("yucha.system._call", return_value=None), redirect_stderr(io.StringIO()) as output:
+            Picture.dropEvent(picture, event)
+        picture.filesDropped.emit.assert_called_once_with([])
+        self.assertIn("YUCHA-171", output.getvalue())
+
     def test_youtube_auth_log_reports_once_and_keeps_unrelated_errors_in_stderr(self):
         engine = SimpleNamespace(youtube_auth_failed=False, youtubeAuthRequired=Mock())
         bot = "ERROR: [youtube] video: Sign in to confirm you’re not a bot."

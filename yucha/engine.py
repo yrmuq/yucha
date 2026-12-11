@@ -10,12 +10,13 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt, Signal
+from PySide6.QtCore import QByteArray, Qt, QUrl, Signal
 from PySide6.QtGui import QOpenGLFunctions, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QSizePolicy
 
 from yucha.i18n import tr_error
+from yucha.system import FILE_TRANSFER_MIME, portal_drop_files
 from yucha.youtube import playback_options, youtube_format
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -292,21 +293,32 @@ class Picture(QOpenGLWidget):
         event.accept()
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        mime = event.mimeData()
+        if mime.hasFormat(FILE_TRANSFER_MIME) or mime.hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
-        urls = event.mimeData().urls()
+        mime = event.mimeData()
+        portal = mime.hasFormat(FILE_TRANSFER_MIME)
+        if not portal and not mime.hasUrls():
+            event.ignore()
+            return
+        files = portal_drop_files(mime.data(FILE_TRANSFER_MIME)) if portal else []
+        if portal and not files:
+            print(tr_error(171), file=sys.stderr)
+        urls = [QUrl.fromLocalFile(path) for path in files] if files else mime.urls()
         paths = []
         for url in urls:
-            path = url.toLocalFile() or url.toString()
-            if path:
-                paths.append(path)
-        if paths:
-            self.filesDropped.emit(paths)
+            if url.isLocalFile():
+                path = Path(url.toLocalFile())
+                if path.is_absolute() and path.name not in {"", ".."}:
+                    paths.append(str(path))
+            elif url.isValid() and url.scheme() in {"http", "https"} and url.host():
+                paths.append(url.toString())
         event.acceptProposedAction()
+        self.filesDropped.emit(paths)
 
     def _pause(self):
         if self.mpv is None:

@@ -64,6 +64,8 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 
 Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. YouTube session import does not verify access to a particular video. If YouTube reports that the saved session has expired or was rejected, import cookies again through `Connect YouTube`. Imported cookies and saved configuration use `0600` permissions.
 
+When Flatpak needs permission to open a dropped video, choose its folder in the system dialog. If the file manager did not provide a usable path, select the video in the file chooser.
+
 Update controls are in `About`. Click its logo five times to show or hide `Dev`, which contains `Forward if behind` and `Slow if ahead`. `Dev` stores explicit overrides only; its `Reset` clears those overrides and restores the advanced synchronization switches without changing ordinary appearance settings.
 
 </details>

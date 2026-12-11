@@ -90,6 +90,29 @@ class VisibilityEvents(QObject):
 
 
 class WindowTests(unittest.TestCase):
+    def test_flatpak_drop_asks_once_for_a_folder_and_uses_the_portal_paths(self):
+        folder = Path(self.temp.name)
+        choose = Mock(return_value=str(folder))
+        window = SimpleNamespace(_add_dropped=Mock(), _choose_drop_folder=choose)
+        files = [folder / "Эпизод #1.mkv", folder / "Episode 2.mkv"]
+        for path in files:
+            path.touch()
+        with patch.dict(os.environ, {"FLATPAK_ID": "org.yqhome.yucha"}), \
+                patch("yucha.window.QFileDialog.getOpenFileNames") as pick:
+            MainWindow._open_drop(window, [f"/media/Films/{path.name}" for path in files])
+        choose.assert_called_once_with(Path("/media/Films"))
+        pick.assert_not_called()
+        window._add_dropped.assert_called_once_with([str(path) for path in files])
+
+        window._add_dropped.reset_mock()
+        choose.reset_mock()
+        with patch.dict(os.environ, {"FLATPAK_ID": "org.yqhome.yucha"}), \
+                patch("yucha.window.QFileDialog.getOpenFileNames", return_value=([str(files[0])], "")) as pick:
+            MainWindow._open_drop(window, [])
+        choose.assert_not_called()
+        pick.assert_called_once()
+        window._add_dropped.assert_called_once_with([str(files[0])])
+
     @classmethod
     def setUpClass(cls):
         cls.qt = QApplication.instance() or QApplication([])
