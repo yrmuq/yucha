@@ -14,9 +14,20 @@ remote=https://yrmuq.github.io/yucha/flatpak
 runtime=https://dl.flathub.org/repo/flathub.flatpakrepo
 mkdir -p site/flatpak
 touch site/.nojekyll
+ostree --repo=site/flatpak init --mode=archive
+previous="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+previous_digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$previous" \
+    --jq '.assets[] | select(.name == "Yucha-x86_64.flatpak") | .digest')"
+if [[ -n "$previous_digest" ]]; then
+    [[ "$previous_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+    gh release download "$previous" --pattern Yucha-x86_64.flatpak --dir "$stage"
+    printf '%s  %s\n' "${previous_digest#sha256:}" "$stage/Yucha-x86_64.flatpak" | sha256sum -c
+    flatpak build-import-bundle site/flatpak "$stage/Yucha-x86_64.flatpak"
+fi
 flatpak build-export --arch=x86_64 --gpg-sign="$FLATPAK_SIGNING_FINGERPRINT" \
     --gpg-homedir="$GNUPGHOME" site/flatpak "$stage/app" stable
-flatpak build-update-repo --gpg-sign="$FLATPAK_SIGNING_FINGERPRINT" \
+flatpak build-update-repo --generate-static-deltas --static-delta-jobs=2 --prune --prune-depth=1 \
+    --gpg-sign="$FLATPAK_SIGNING_FINGERPRINT" \
     --gpg-homedir="$GNUPGHOME" site/flatpak
 gpg --batch --export "$FLATPAK_SIGNING_FINGERPRINT" > site/flatpak/yucha.gpg
 test -s site/flatpak/summary.sig
