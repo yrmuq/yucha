@@ -21,6 +21,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -55,6 +56,10 @@ jobs:
                    .status == "completed") | .head_sha
           ' <<< "$run")"
           git merge-base --is-ancestor "$source" "$GITHUB_SHA"
+          latest="$(PYTHONPATH=packaging/release python3 -c 'import os; from prepare import latest_stable; print(latest_stable(os.environ["GITHUB_REPOSITORY"]) or "")')"
+          if [[ -n "$latest" ]]; then
+            git merge-base --is-ancestor "$latest" "$source"
+          fi
           test "$(git show -s --format=%s "$source")" = "Merge branch 'dev'"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN/artifacts" \
             --jq '.artifacts[] | select(.name == "stable-packages" and (.expired | not)) | .id' | grep -Eq '^[0-9]+$'
