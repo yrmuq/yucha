@@ -15,29 +15,6 @@ notes = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(notes)
 
 
-DIFF = """diff --git a/requirements.txt b/requirements.txt
---- a/requirements.txt
-+++ b/requirements.txt
-@@ -1,2 +1,2 @@
--twisted[tls]>=22.4.0
-+twisted[tls]>=24.3.0
--PySide6_Essentials>=6.6,<6.13
-+PySide6_Essentials>=6.7,<6.13
-diff --git a/.github/workflows/appimage.yml b/.github/workflows/appimage.yml
---- a/.github/workflows/appimage.yml
-+++ b/.github/workflows/appimage.yml
-@@ -1 +1 @@
--        uses: actions/checkout@v4
-+        uses: actions/checkout@v5
-diff --git a/packaging/appimage/build.sh b/packaging/appimage/build.sh
---- a/packaging/appimage/build.sh
-+++ b/packaging/appimage/build.sh
-@@ -1 +1 @@
--TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
-+TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.2/appimagetool-x86_64.AppImage"
-"""
-
-
 class ReleaseNotes(unittest.TestCase):
     def test_published_release_sync_preserves_dev_and_stops_on_conflicts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,157 +80,17 @@ class ReleaseNotes(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(git("ls-remote", "origin", "refs/heads/dev").split()[0], conflicted_dev)
 
-    def test_release_requires_tested_dependencies_and_preserves_published_tags(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp) / "work"
-            work.mkdir()
-            remote = Path(tmp) / "origin.git"
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=work, text=True,
-                                               stderr=subprocess.STDOUT).strip()
-            git("init", "--bare", str(remote))
-            git("init", "-b", "main")
-            git("config", "user.name", "Release Test")
-            git("config", "user.email", "release@example.test")
-            (work / "packaging/release").mkdir(parents=True)
-            (work / "yucha").mkdir()
-            for name in ("cut.sh", "bump.py", "notes.py"):
-                shutil.copy(NOTES.parent / name, work / "packaging/release" / name)
-            init = work / "yucha/__init__.py"
-            init.write_text('__version__ = "0.6.0"\n')
-            git("add", ".")
-            git("commit", "-m", "Add initial release")
-            git("tag", "-a", "v0.6.0", "-m", "Initial release")
-            original = git("rev-parse", "v0.6.0")
-            git("remote", "add", "origin", str(remote))
-            git("branch", "deps")
-            git("branch", "dev")
-            git("push", "origin", "main", "dev", "deps", "--tags")
-            git("checkout", "dev")
-            (work / "feature").write_text("first change\n")
-            git("add", "feature")
-            git("commit", "-m", "Fix the settings")
-            git("push", "origin", "dev")
-            git("checkout", "main")
-            git("merge", "--no-ff", "dev", "-m", "Merge branch 'dev'")
-            result = subprocess.check_output(["bash", "packaging/release/cut.sh"], cwd=work,
-                                             text=True, stderr=subprocess.STDOUT)
-            self.assertEqual(result.splitlines()[-1], "0.7.0")
-            self.assertEqual(git("rev-parse", "v0.6.0"), original)
-            self.assertIn('"0.7.0"', init.read_text())
-            git("checkout", "deps")
-            (work / "requirements.txt").write_text("example>=2\n")
-            git("add", ".")
-            git("commit", "-m", "Update a pending dependency")
-            git("push", "origin", "deps")
-            git("checkout", "dev")
-            (work / "feature").write_text("second change\n")
-            git("commit", "-am", "Fix the next setting")
-            git("push", "origin", "dev")
-            git("checkout", "main")
-            git("merge", "--no-ff", "dev", "-m", "Merge branch 'dev'")
-            result = subprocess.run(["bash", "packaging/release/cut.sh"], cwd=work,
-                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Merge deps into dev", result.stdout)
-            self.assertEqual(git("tag", "-l", "v0.8.0"), "")
-
-    def test_main_sync_preserves_pending_dependencies_and_stops_on_other_conflicts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp) / "work"
-            work.mkdir()
-            remote = Path(tmp) / "origin.git"
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=work, text=True,
-                                               stderr=subprocess.STDOUT).strip()
-            git("init", "--bare", str(remote))
-            git("init", "-b", "main")
-            git("config", "user.name", "Release Test")
-            git("config", "user.email", "release@example.test")
-            (work / "packaging/release").mkdir(parents=True)
-            (work / "yucha").mkdir()
-            for name in ("sync-deps.sh", "bump.py"):
-                shutil.copy(NOTES.parent / name, work / "packaging/release" / name)
-            init = work / "yucha/__init__.py"
-            init.write_text('__version__ = "0.6.0"\n')
-            (work / "requirements.txt").write_text("example>=1\n")
-            git("add", ".")
-            git("commit", "-m", "Add initial release")
-            git("remote", "add", "origin", str(remote))
-            git("checkout", "-b", "deps")
-            init.write_text('__version__ = "0.6.1"\n')
-            (work / "requirements.txt").write_text("example>=2\n")
-            git("commit", "-am", "Update a dependency")
-            pending = git("rev-parse", "HEAD")
-            git("push", "origin", "deps")
-            git("checkout", "main")
-            init.write_text('__version__ = "0.7.0"\nNEW = True\n')
-            git("commit", "-am", "Version 0.7.0")
-            git("push", "origin", "main")
-            sync = subprocess.run(["bash", "packaging/release/sync-deps.sh"], cwd=work,
-                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertEqual(sync.returncode, 0, sync.stdout)
-            self.assertEqual(git("show", "origin/deps:requirements.txt"), "example>=2")
-            self.assertIn('"0.7.0"', git("show", "origin/deps:yucha/__init__.py"))
-            self.assertIn("NEW = True", git("show", "origin/deps:yucha/__init__.py"))
-            git("merge-base", "--is-ancestor", pending, "origin/deps")
-            synced = git("rev-parse", "origin/deps")
-            git("checkout", "main")
-            (work / "requirements.txt").write_text("incompatible-main-change\n")
-            git("commit", "-am", "Change the dependency differently")
-            git("push", "origin", "main")
-            result = subprocess.run(["bash", "packaging/release/sync-deps.sh"], cwd=work,
-                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(git("ls-remote", "origin", "refs/heads/deps").split()[0], synced)
-
-    def test_weekly_cutoff_uses_the_original_job_time_and_retains_allocations(self):
+    def test_patch_respects_historical_allocations_and_friday_cutoff(self):
+        import sys
         from datetime import datetime, timezone
-        from unittest.mock import patch
 
-        with patch("sys.path", [str(NOTES.parent), *os.sys.path]):
-            import weekly
-        friday = datetime(2026, 12, 4, 17, tzinfo=timezone.utc)
-        self.assertEqual(weekly.cutoff(datetime(2026, 12, 5, 1, tzinfo=timezone.utc)), friday)
-        self.assertEqual(weekly.cutoff(datetime(2026, 12, 4, 16, tzinfo=timezone.utc)),
-                         datetime(2026, 11, 27, 17, tzinfo=timezone.utc))
-        self.assertEqual(weekly.next_version((0, 7, 0), ["0.6.99", "0.7.9", "v0.7.4"]), "0.7.10")
+        sys.path.insert(0, str(NOTES.parent))
+        self.addCleanup(sys.path.remove, str(NOTES.parent))
+        from prepare import cutoff, next_patch
 
-    def test_weekly_push_uses_release_credentials_for_atomic_tag_updates(self):
-        from unittest.mock import patch
-
-        with patch("sys.path", [str(NOTES.parent), *os.sys.path]):
-            import weekly
-
-        with patch.dict(os.environ, {"GH_TOKEN": "workflow-token", "YUCHA_RELEASE_TOKEN": "release-token"}):
-            with patch.object(weekly.subprocess, "run") as run:
-                weekly.push_tags("v0.12.1", "deps-week-2026-12-04")
-                self.assertEqual(run.call_args.args[0], [
-                    "git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-                    "push", "--atomic", "origin", "refs/tags/v0.12.1", "refs/tags/deps-week-2026-12-04",
-                ])
-                self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "release-token")
-                self.assertEqual(os.environ["GH_TOKEN"], "workflow-token")
-                run.reset_mock()
-                with patch.dict(os.environ, {"YUCHA_RELEASE_TOKEN": ""}):
-                    with self.assertRaisesRegex(SystemExit, "YUCHA-RELEASE-001"):
-                        weekly.push_tags("v0.12.1")
-                run.assert_not_called()
-
-    def test_dependency_notes_name_the_old_and_new_versions(self):
-        self.assertEqual(
-            notes.deps_notes(DIFF),
-            "\n".join(
-                [
-                    "Dependency updates.",
-                    "- `PySide6_Essentials` >=6.6,<6.13 -> >=6.7,<6.13",
-                    "- `actions/checkout` v4 -> v5",
-                    "- `appimagetool` 1.9.1 -> 1.9.2",
-                    "- `twisted[tls]` >=22.4.0 -> >=24.3.0",
-                    "",
-                ]
-            ),
-        )
+        self.assertEqual(next_patch((0, 14, 2), ["v0.14.2", "v0.14.4", "v0.13.99"]), (0, 14, 5))
+        date = datetime(2026, 12, 11, 18, 30, tzinfo=timezone.utc)
+        self.assertEqual(cutoff(date), datetime(2026, 12, 11, 17, tzinfo=timezone.utc))
 
     def test_commit_notes_skip_merges_and_version_bumps(self):
         text = notes.commit_notes(

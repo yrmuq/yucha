@@ -42,7 +42,7 @@ jobs:
       group: merge-dependency-prs
       queue: max
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       actions: write
       contents: write
@@ -66,7 +66,7 @@ jobs:
           if [[ "$count" == 1 ]]; then
             gh run download "$RUN" --name dependency-candidate
           fi
-      - name: Merge the verified PR revision into deps
+      - name: Merge the verified PR revision into main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

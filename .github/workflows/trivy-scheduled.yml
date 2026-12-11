@@ -12,17 +12,17 @@ concurrency:
 
 jobs:
   select:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       source: ${{ steps.tip.outputs.source }}
     steps:
-      - name: Capture the deps tip
+      - name: Capture the main tip
         id: tip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deps" --jq .object.sha)"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           echo "source=$sha" >> "$GITHUB_OUTPUT"
 
@@ -35,7 +35,7 @@ jobs:
 
   verify:
     needs: [select, scan]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       changed: ${{ steps.patch.outputs.changed }}
     steps:
@@ -47,13 +47,16 @@ jobs:
         with:
           name: trivy-report
           path: ${{ runner.temp }}/scan-report
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Fetch the report and verify released PyPI fixes
         id: patch
         env:
           SOURCE: ${{ needs.select.outputs.source }}
         run: |
           set -euo pipefail
-          git fetch origin deps
+          git fetch origin main
           sha="$(git rev-parse FETCH_HEAD)"
           [[ "$(cat "$RUNNER_TEMP/scan-report/source")" == "$SOURCE" ]]
           [[ "$sha" == "$SOURCE" ]] || exit 0
@@ -82,7 +85,7 @@ jobs:
   propose:
     needs: verify
     if: needs.verify.outputs.changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       actions: write
       contents: write

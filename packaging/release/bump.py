@@ -23,6 +23,7 @@ def write_version(version):
     if init_count != 1:
         raise SystemExit("version line was not found")
     init.write_text(init_new, encoding="utf-8")
+    (ROOT / "VERSION").write_text(version + "\n", encoding="utf-8")
 
 
 def main():

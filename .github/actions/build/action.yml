@@ -6,20 +6,16 @@ runs:
     - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: packaging/appimage/build/cache
-        key: desktop-${{ runner.os }}-${{ runner.arch }}-almalinux10.3-${{ hashFiles('requirements.txt', '.ci-constraints.txt', 'packaging/appimage/build.sh', 'packaging/appimage/build-ci.sh', 'packaging/appimage/Dockerfile') }}
-    - name: Install host tools for the package checks
+        key: desktop-${{ runner.os }}-${{ runner.arch }}-ubuntu-26.04-${{ hashFiles('requirements.txt', '.ci-constraints.txt', 'packaging/appimage/build.sh', 'packaging/appimage/build-ci.sh') }}
+    - name: Install build dependencies
       shell: bash
       run: |
-        sudo sed -i -E 's#https?://[^/ ]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/sources.list.d/ubuntu.sources
         sudo apt-get -o Acquire::Retries=3 update
-        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libopengl0 weston xvfb xauth x11-utils zsync
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          libmpv2 pipewire libspa-0.2-modules libopengl0 libegl1 zsync \
+          libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+          libxcb-util1 libxcb-xkb1 libxkbcommon-x11-0
     - shell: bash
       run: bash packaging/appimage/build-ci.sh
     - shell: bash
-      run: python3 packaging/appimage/verify.py dist --channel "${YUCHA_CHANNEL:-stable}"
-    - name: Test native Wayland and X11 startup
-      shell: bash
-      run: |
-        xvfb-run -a dbus-run-session -- \
-          bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage x11
-        dbus-run-session -- bash packaging/appimage/smoke.sh dist/yucha-x86_64.AppImage wayland
+      run: bash packaging/appimage/smoke-container.sh

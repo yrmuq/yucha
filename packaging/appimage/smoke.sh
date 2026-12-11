@@ -36,7 +36,7 @@ case "$mode" in
     wayland)
         unset DISPLAY
         export WAYLAND_DISPLAY=yucha-weston XDG_SESSION_TYPE=wayland QT_QPA_PLATFORM=wayland
-        weston --backend=headless-backend.so --use-gl --socket="$WAYLAND_DISPLAY" --idle-time=0 \
+        weston --backend=headless --renderer=gl --socket="$WAYLAND_DISPLAY" --idle-time=0 \
             > "$scratch/weston.log" 2>&1 &
         for _ in {1..80}; do
             [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break

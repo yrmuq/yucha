@@ -18,16 +18,16 @@ def propose(kind, base, patch):
         raise SystemExit("Invalid updater base SHA")
     branch = {"pins": "automation/dependency-pins", "security": "automation/security-fixes"}[kind]
     allowed = PIN_FILES if kind == "pins" else SECURITY_FILES
-    existing = json.loads(gh("pr", "list", "--repo", REPO, "--state", "open", "--base", "deps",
+    existing = json.loads(gh("pr", "list", "--repo", REPO, "--state", "open", "--base", "main",
                              "--head", branch, "--json", "number,headRefOid"))
     if existing:
         dispatch(existing[0]["number"], existing[0]["headRefOid"])
         return
     if not patch.stat().st_size:
         return
-    git("fetch", "origin", "deps")
+    git("fetch", "origin", "main")
     if git("rev-parse", "FETCH_HEAD") != base:
-        raise SystemExit("deps moved while the update was being prepared")
+        raise SystemExit("main moved while the update was being prepared")
     git("checkout", "--detach", base)
     git("apply", "--index", str(patch.resolve()))
     changed = set(git("diff", "--cached", "--name-only").splitlines())
@@ -39,7 +39,7 @@ def propose(kind, base, patch):
         "-m", title)
     git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
         "push", "origin", f"HEAD:refs/heads/{branch}")
-    args = ["pr", "create", "--repo", REPO, "--base", "deps", "--head", branch,
+    args = ["pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
             "--title", title]
     verified = patch.parent / "advisories.json"
     if kind == "security":

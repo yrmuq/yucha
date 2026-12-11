@@ -22,8 +22,8 @@ def version_tuple(text):
     return tuple(parts) or None
 
 
-def newer_stable(current, releases, include_prereleases=False):
-    """Newest published release newer than current on the selected channel."""
+def newer_stable(current, releases):
+    """Newest published release newer than current on the stable channel."""
     current_v = version_tuple(current)
     if current_v is None:
         return None
@@ -31,7 +31,7 @@ def newer_stable(current, releases, include_prereleases=False):
     best_v = None
     for item in releases:
         if (not isinstance(item, dict) or item.get("draft")
-                or (item.get("prerelease") and not include_prereleases)):
+                or item.get("prerelease")):
             continue
         found = version_tuple(item.get("tag_name") or "")
         if found is None or found <= current_v:
@@ -47,7 +47,6 @@ def newer_stable(current, releases, include_prereleases=False):
 def fetch_newer_stable(current):
     """Check the update channel of the installed package."""
     import json
-    import os
     import urllib.request
     request = urllib.request.Request(
         "https://api.github.com/repos/yrmuq/yucha/releases?per_page=30",
@@ -57,4 +56,4 @@ def fetch_newer_stable(current):
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, list):
         raise ValueError("Invalid response from GitHub Releases")
-    return newer_stable(current, payload, include_prereleases=os.environ.get("YUCHA_CHANNEL") == "prerelease")
+    return newer_stable(current, payload)

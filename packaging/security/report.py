@@ -4,7 +4,6 @@
 import json
 import os
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -45,13 +44,12 @@ def report_waivers(folder, out):
     if not waived:
         return
     config = json.loads((folder / "waivers.json").read_text())
-    today = datetime.now(timezone.utc).date().isoformat()
     out.write("\n### Active waivers for otherwise blocking findings\n\n")
     for entry in config.get("vulnerabilities", []):
         advisory = str(entry["id"])
         statement = entry.get("statement", "")
         expires = str(entry.get("expired_at", ""))
-        if (advisory, statement) in waived and expires > today:
+        if (advisory, statement) in waived:
             out.write(f"- {advisory} (expires {expires}) — {statement}\n")
 
 

@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -22,7 +22,7 @@ jobs:
       - name: Resolve runtime and AppImage tool pins
         id: pins
         run: |
-          git fetch origin deps
+          git fetch origin main
           git show FETCH_HEAD:packaging/appimage/build.sh > packaging/appimage/build.sh
           git add packaging
           sh packaging/release/pin-tool.sh || [[ $? == 2 ]]
@@ -44,7 +44,7 @@ jobs:
   propose:
     needs: prepare
     if: needs.prepare.outputs.changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       pull-requests: write

@@ -2,7 +2,7 @@ name: Dependency checks
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    branches: [deps]
+    branches: [main]
   workflow_call:
     inputs:
       pr:
@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   candidate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       source: ${{ steps.candidate.outputs.source }}
       head: ${{ steps.candidate.outputs.head }}
@@ -52,7 +52,7 @@ jobs:
   build:
     needs: [candidate, scan]
     if: needs.candidate.outputs.source != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     env:
@@ -91,7 +91,7 @@ jobs:
   confirm:
     if: needs.candidate.outputs.source != ''
     needs: [candidate, build, scan]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -104,6 +104,9 @@ jobs:
         with:
           name: trivy-report
           path: scan-report
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Verify the proposed security fixes
         env:
           GH_TOKEN: ${{ github.token }}
