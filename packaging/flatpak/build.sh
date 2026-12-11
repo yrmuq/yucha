@@ -27,7 +27,7 @@ flatpak build-export --arch=x86_64 "$work/repo" "$work/app" "$branch"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
     "$work/repo" "$work/test.flatpak" "$app" "$branch"
 flatpak install --user --noninteractive "$work/test.flatpak"
-printf '#!/bin/sh\nexec flatpak run --user %s//%s "$@"\n' "$app" "$branch" > "$work/launch"
+printf '#!/bin/sh\nexec flatpak run --user --env=QT_QPA_PLATFORM="$QT_QPA_PLATFORM" --env=WAYLAND_DEBUG="${WAYLAND_DEBUG:-}" %s//%s "$@"\n' "$app" "$branch" > "$work/launch"
 chmod +x "$work/launch"
 xvfb-run -a dbus-run-session -- bash packaging/appimage/smoke.sh "$work/launch" x11
 dbus-run-session -- bash packaging/appimage/smoke.sh "$work/launch" wayland

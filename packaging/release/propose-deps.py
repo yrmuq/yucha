@@ -18,7 +18,8 @@ def git(*args):
 def propose(kind, base, patch):
     if not SHA.fullmatch(base):
         raise SystemExit("Invalid updater base SHA")
-    branch = {"pins": "automation/dependency-pins", "security": "automation/security-fixes"}[kind]
+    branch = {"pins": "automation/dependency-pins", "security": "automation/security-fixes",
+              "security-major": "automation/security-fixes-major"}[kind]
     allowed = PIN_FILES if kind == "pins" else SECURITY_FILES
     existing = json.loads(gh("pr", "list", "--repo", REPO, "--state", "open", "--base", "main",
                              "--head", branch, "--json", "number,headRefOid"))
@@ -37,6 +38,8 @@ def propose(kind, base, patch):
     if not changed or not changed <= allowed | (workflows if kind == "pins" else set()):
         raise SystemExit("Updater patch contains unexpected paths")
     title = "Update pinned build tools" if kind == "pins" else "Update vulnerable dependencies and Trivy waivers"
+    if kind == "security-major":
+        title = "Review major dependency upgrades for verified Trivy findings"
     git("-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit",
         "-m", title)
@@ -47,8 +50,8 @@ def propose(kind, base, patch):
                     "push", "origin", f"HEAD:refs/heads/{branch}"], env=env, check=True)
     args = ["pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
             "--title", title]
-    verified = patch.parent / "advisories.json"
-    if kind == "security":
+    verified = patch.with_suffix(".json")
+    if kind.startswith("security"):
         body = "Apply verified Python fixes and remove expired or obsolete Trivy waivers.\n\n<!-- trivy-findings: "
         body += json.dumps(json.loads(verified.read_text()), separators=(",", ":")) + " -->"
     else:

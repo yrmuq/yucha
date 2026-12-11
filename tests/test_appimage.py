@@ -45,7 +45,7 @@ class AppImageTests(unittest.TestCase):
         self.assertFalse(libraries.excluded("libxcb-cursor.so.0"))
         self.assertFalse(libraries.excluded("libQt6WaylandClient.so.6"))
 
-    def test_launcher_relocates_pipewire(self):
+    def test_launcher_uses_the_package_runtime(self):
         with tempfile.TemporaryDirectory(prefix="yucha appimage ") as directory:
             root = Path(directory)
             (root / "python/bin").mkdir(parents=True)
@@ -54,23 +54,19 @@ class AppImageTests(unittest.TestCase):
             python.write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
-keys = ('LD_LIBRARY_PATH', 'SPA_PLUGIN_DIR', 'PIPEWIRE_MODULE_DIR', 'PIPEWIRE_CONFIG_DIR', 'YUCHA_LIBMPV')
+keys = ('LD_LIBRARY_PATH', 'YUCHA_LIBMPV')
 Path(os.environ['TEST_RESULT']).write_text(json.dumps({
     'args': sys.argv[1:], 'env': {key: os.environ.get(key) for key in keys}}))
 ''')
             python.chmod(0o700)
             result = root / "result.json"
             env = {**os.environ, "TEST_RESULT": str(result), "YUCHA_LIBMPV": "",
-                   "LD_LIBRARY_PATH": "/existing libraries", "SPA_PLUGIN_DIR": "",
-                   "PIPEWIRE_MODULE_DIR": "", "PIPEWIRE_CONFIG_DIR": "/custom/pipewire"}
+                   "LD_LIBRARY_PATH": "/existing libraries"}
             subprocess.run(["sh", str(root / "AppRun"), "/video with spaces.mkv"], env=env, check=True)
             data = json.loads(result.read_text())
             self.assertEqual(data["args"], ["-m", "yucha", "/video with spaces.mkv"])
             library_dir = str(root / "usr/lib/yucha")
             self.assertEqual(data["env"], {
                 "LD_LIBRARY_PATH": library_dir + ":/existing libraries",
-                "SPA_PLUGIN_DIR": library_dir + "/spa-0.2",
-                "PIPEWIRE_MODULE_DIR": library_dir + "/pipewire-0.3",
-                "PIPEWIRE_CONFIG_DIR": "/custom/pipewire",
                 "YUCHA_LIBMPV": library_dir + "/libmpv.so.2",
             })

@@ -90,6 +90,12 @@ jobs:
           cache: false
           cache-dir: ${{ runner.temp }}/trivy-db
 
+      - name: Generate the full SARIF reports
+        run: |
+          for target in repository python; do
+            trivy convert --format sarif --output "scan-report/$target.sarif" "scan-report/$target.json"
+          done
+
       - name: Evaluate waivers using Trivy
         if: inputs.release || inputs.triage
         run: |

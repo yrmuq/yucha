@@ -155,32 +155,6 @@ entry = dest / "libmpv.so.2"
 if not entry.exists():
     shutil.copy2(os.path.realpath(src), entry)
 
-# PipeWire loads its client modules and SPA factories with dlopen, outside ldd.
-pipewire = next((line.split("=>", 1)[1].strip() for line in listed.splitlines()
-                 if "libpipewire-0.3.so.0 " in line and "=>" in line), None)
-if pipewire:
-    base = Path(pipewire).resolve().parent
-    config_dest = Path(os.environ["APPDIR"]) / "usr/share/pipewire"
-    config_dest.mkdir(parents=True, exist_ok=True)
-    modules = set()
-    for name in ("client.conf", "client-rt.conf"):
-        config = Path("/usr/share/pipewire") / name
-        if name == "client-rt.conf" and not config.exists():
-            continue
-        shutil.copy2(config, config_dest / name)
-        modules.update(re.findall(r"\bname\s*=\s*(libpipewire-module-[\w-]+)", config.read_text()))
-    for name in modules:
-        path = base / "pipewire-0.3" / (name + ".so")
-        if not path.is_file():
-            raise SystemExit("Missing PipeWire client module: " + str(path))
-        take(str(path), "pipewire-0.3")
-    for directory in ("support", "audioconvert", "videoconvert"):
-        plugins = list((base / "spa-0.2" / directory).glob("*.so"))
-        if not plugins:
-            raise SystemExit("Missing SPA plugins: " + directory)
-        for plugin in plugins:
-            take(str(plugin), "spa-0.2/" + directory)
-
 # Qt's platform plugins load XCB helpers that are not libmpv dependencies.
 for name in ("libxcb-cursor.so.0", "libxcb-icccm.so.4", "libxcb-image.so.0",
              "libxcb-keysyms.so.1", "libxcb-render-util.so.0", "libxcb-util.so.1",

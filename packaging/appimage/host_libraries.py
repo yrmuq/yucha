@@ -6,10 +6,13 @@ import tempfile
 from pathlib import Path
 
 
+# AppImageCommunity/pkg2appimage excludelist and host graphics driver families.
 HOST_LIBRARIES = re.compile(
-    r"^(?:ld-linux[^/]*|lib(?:c|m|dl|rt|pthread|resolv|stdc\+\+|gcc_s|anl|util|nss_[^/]+|"
-    r"GL[^/]*|EGL[^/]*|OpenGL|vulkan[^/]*|drm[^/]*|gbm|glapi|wayland-[^/]+|"
-    r"X11(?:-xcb)?|xcb|fontconfig))\.so(?:\.|$)|_dri\.so$"
+    r"^(?:ld-linux[^/]*|lib(?:c|m|mvec|dl|rt|pthread|resolv|stdc\+\+|gcc_s|anl|util|"
+    r"BrokenLocale|cidn|thread_db|nss_[^/]+|GL[^/]*|EGL[^/]*|OpenGL|vulkan[^/]*|"
+    r"drm[^/]*|gbm|glapi|wayland-[^/]+|X11(?:-xcb)?|xcb(?:-dri[23])?|fontconfig|"
+    r"asound|freetype|harfbuzz|com_err|expat|gpg-error|ICE|SM|usb-1\.0|uuid|z|"
+    r"jack|pipewire-0\.3|fribidi|gmp))\.so(?:\.|$)|_dri\.so$"
 )
 
 

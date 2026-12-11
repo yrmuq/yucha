@@ -60,16 +60,17 @@ jobs:
           sha="$(git rev-parse FETCH_HEAD)"
           [[ "$(cat "$RUNNER_TEMP/scan-report/source")" == "$SOURCE" ]]
           [[ "$sha" == "$SOURCE" ]] || exit 0
-          git show "$sha:requirements.txt" > requirements.txt
-          git add requirements.txt
-          python3.12 packaging/security/fixes.py propose "$RUNNER_TEMP/scan-report" "$sha" "$RUNNER_TEMP/advisories.json"
-          if git cat-file -e "$sha:.trivyignore.yaml" 2>/dev/null; then
-            git show "$sha:.trivyignore.yaml" > .trivyignore.yaml
-            git add .trivyignore.yaml
-            python3.12 packaging/security/prune-waivers.py "$RUNNER_TEMP/scan-report"
-          fi
-          git diff --binary -- requirements.txt .trivyignore.yaml > "$RUNNER_TEMP/security.patch"
-          if [[ -s "$RUNNER_TEMP/security.patch" ]]; then
+          git checkout --detach "$sha"
+          cd "$GITHUB_WORKSPACE"
+          for mode in minor major; do
+            python3.12 packaging/security/fixes.py propose "$RUNNER_TEMP/scan-report" "$sha" "$RUNNER_TEMP/security-$mode.json" "$mode"
+            if [[ "$mode" == minor && -f .trivyignore.yaml ]]; then
+              python3.12 packaging/security/prune-waivers.py "$RUNNER_TEMP/scan-report"
+            fi
+            git diff --binary -- requirements.txt .trivyignore.yaml > "$RUNNER_TEMP/security-$mode.patch"
+            git checkout HEAD -- requirements.txt
+          done
+          if [[ -s "$RUNNER_TEMP/security-minor.patch" || -s "$RUNNER_TEMP/security-major.patch" ]]; then
             echo "$sha" > "$RUNNER_TEMP/security-base"
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           fi
@@ -78,9 +79,9 @@ jobs:
         with:
           name: security-update
           path: |
-            ${{ runner.temp }}/security.patch
+            ${{ runner.temp }}/security-*.patch
             ${{ runner.temp }}/security-base
-            ${{ runner.temp }}/advisories.json
+            ${{ runner.temp }}/security-*.json
 
   propose:
     needs: verify
@@ -103,4 +104,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 packaging/release/propose-deps.py security "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security.patch"
+          python3 packaging/release/propose-deps.py security-major "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security-major.patch"
+          python3 packaging/release/propose-deps.py security "$RUNNER_TEMP/security-base" "$RUNNER_TEMP/security-minor.patch"

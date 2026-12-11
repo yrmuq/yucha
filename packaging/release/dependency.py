@@ -38,7 +38,7 @@ def allowed(pr, base="main"):
             and owner and owner["full_name"] == REPO
             and ((login == DEPENDABOT and namespace.startswith("dependabot/"))
                  or (login == BOT and namespace in
-                     {"automation/dependency-pins", "automation/security-fixes"})))
+                     {"automation/dependency-pins", "automation/security-fixes", "automation/security-fixes-major"})))
 
 
 def valid_file(pr, path):

@@ -52,14 +52,16 @@ def verified_fixes(rows):
                 break
 
 
-def propose(folder, expected, output):
+def propose(folder, expected, output, major):
     if (folder / "source").read_text().strip() != expected:
         raise SystemExit("The trusted updater received a report for another SHA")
     grouped = {}
     effective = folder / "gate"
-    for package, advisory, fixed in verified_fixes(findings(effective if effective.is_dir() else folder)):
-        record = grouped.setdefault(package, {})
-        record[advisory] = str(fixed)
+    for row in findings(effective if effective.is_dir() else folder):
+        for package, advisory, fixed in verified_fixes([row]):
+            is_major = fixed.major != Version(row[1]["InstalledVersion"]).major
+            if is_major == major:
+                grouped.setdefault(package, {})[advisory] = str(fixed)
     path = Path("requirements.txt")
     lines = path.read_text().splitlines()
     applied = {}
@@ -73,10 +75,12 @@ def propose(folder, expected, output):
             if canonicalize_name(req.name) != package:
                 continue
             specs = [str(spec) for spec in req.specifier if spec.operator not in {">=", ">", "==", "==="}]
-            if fixed not in req.specifier and any(not spec.contains(fixed, prereleases=True)
-                                                  for spec in req.specifier if spec.operator in {"<", "<=", "!="}):
-                print(f"{package} {fixed}: the released fix is outside the configured compatibility range")
+            incompatible = [spec for spec in req.specifier if spec.operator in {"<", "<=", "!="}
+                            and not spec.contains(fixed, prereleases=True)]
+            if incompatible and not major:
+                print(f"{package} {fixed}: the fix needs a compatibility review")
                 break
+            specs = [spec for spec in specs if spec not in set(map(str, incompatible))]
             if any(spec.operator == ">=" and Version(spec.version) >= fixed for spec in req.specifier):
                 break
             extras = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
@@ -90,7 +94,7 @@ def propose(folder, expected, output):
         path.write_text("\n".join(candidate) + "\n")
         result = subprocess.run([sys.executable, "-m", "pip", "install", "--dry-run", "--ignore-installed",
                                  "--only-binary=:all:", "-r", str(path)], capture_output=True, text=True)
-        if result.returncode:
+        if result.returncode and not major:
             print(f"{package} {fixed}: no compatible Python 3.12 resolution")
             path.write_text("\n".join(lines) + "\n")
             continue
@@ -107,7 +111,7 @@ def confirm():
     pr = pull(state["number"])
     if pr["head"]["sha"] != state["head"]:
         raise SystemExit("The PR changed during validation")
-    if pr["head"]["ref"] != "automation/security-fixes":
+    if pr["head"]["ref"] not in {"automation/security-fixes", "automation/security-fixes-major"}:
         return
     match = re.search(r"<!-- trivy-findings: (\{[^\n]+\}) -->", pr["body"] or "")
     expected = json.loads(match[1]) if match else {}
@@ -121,6 +125,6 @@ def confirm():
 
 if __name__ == "__main__":
     if sys.argv[1] == "propose":
-        propose(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
+        propose(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), sys.argv[5] == "major")
     else:
         confirm()

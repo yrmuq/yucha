@@ -57,7 +57,12 @@ class SystemTests(unittest.TestCase):
             launcher.chmod(0o755)
             python = root / "python/bin/python3"
             python.parent.mkdir(parents=True)
-            python.write_text("#!/bin/sh\ntest -z \"\${FONTCONFIG_FILE:-}\"\ntest -z \"\${FONTCONFIG_PATH:-}\"\nexec fc-list : file\n")
+            python.write_text("""#!/bin/sh
+set -eu
+test -z "${FONTCONFIG_FILE:-}"
+test -z "${FONTCONFIG_PATH:-}"
+exec fc-list : file
+""")
             python.chmod(0o755)
             environment = {key: value for key, value in os.environ.items()
                            if key not in ("FONTCONFIG_FILE", "FONTCONFIG_PATH", "FC_DEBUG")}
