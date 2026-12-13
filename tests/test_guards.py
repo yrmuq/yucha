@@ -206,6 +206,7 @@ class Guards(unittest.TestCase):
 
         client = Mock()
         client._running = False
+        client._proxy_spec = None
         client._config = {"room": "room"}
         client.stop = Mock()
         _keep_window_on_login_failure(client)

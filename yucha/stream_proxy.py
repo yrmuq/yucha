@@ -5,6 +5,7 @@
 import atexit
 import json
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -37,9 +38,6 @@ def _curl_kwargs(proxy_url, headers, timeout):
     }
     if proxy_url:
         kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
-    if CurlOpt is not None:
-        # Force IPv4 to avoid slow broken-IPv6 timeouts on VPNs.
-        kwargs["curl_options"] = {CurlOpt.IPRESOLVE: 1}
     return kwargs
 
 
@@ -52,7 +50,11 @@ class _HttpPool(object):
     def _session(self):
         session = getattr(self._local, "session", None)
         if session is None and CurlSession is not None:
-            session = CurlSession(impersonate="chrome")
+            opts = {CurlOpt.IPRESOLVE: 1} if CurlOpt is not None and hasattr(CurlOpt, "IPRESOLVE") else None
+            try:
+                session = CurlSession(impersonate="chrome", curl_options=opts) if opts else CurlSession(impersonate="chrome")
+            except TypeError:
+                session = CurlSession(impersonate="chrome")
             self._local.session = session
         return session
 
@@ -433,7 +435,8 @@ class StreamProxyServer(object):
                     handler.wfile.write(block)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
-        except Exception:
+        except Exception as exc:
+            print(f"stream_proxy error: {exc}", file=sys.stderr)
             try:
                 handler.send_error(502)
             except OSError:

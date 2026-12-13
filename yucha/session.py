@@ -401,7 +401,7 @@ def connect_network(client, host, port):
         host = host.strip("[]")
     port = int(port)
     proxy = getattr(client, "_proxy_spec", None)
-    if proxy:
+    if isinstance(proxy, (tuple, list)) and len(proxy) == 3:
         p_scheme, p_host, p_port = proxy
         client._endpoint = ProxyEndpoint(reactor, p_scheme, p_host, p_port, host, port)
     else:

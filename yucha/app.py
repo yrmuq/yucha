@@ -179,7 +179,9 @@ class App(object):
             self.client._config["pauseOnLeave"] = True
             self.client._config["fastforwardOnDesync"] = appearance["fastforwardOnDesync"]
             self.client._config["slowOnDesync"] = appearance["slowOnDesync"]
-            self.resolver.set_quality(appearance["youtubeQuality"])
+            resolver = getattr(self, "resolver", None)
+            if resolver is not None:
+                resolver.set_quality(appearance["youtubeQuality"])
             self.store.save()
         elif kind == "proxy":
             previous_sync = self.proxy.syncplay_proxy()
