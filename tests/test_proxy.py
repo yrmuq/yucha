@@ -223,6 +223,59 @@ class ProxyTests(unittest.TestCase):
             upstream.server_close()
             up_thread.join()
 
+    def test_tail_probe_does_not_abort_active_sequential_stream(self):
+        import time as _time
+
+        total_len = CHUNK_SIZE * 3 + 12_345
+        payload = (b"TAILPROBE0123456" * ((total_len // 16) + 1))[:total_len]
+
+        class SlowMidHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hdr = self.headers.get("Range") or "bytes=0-"
+                s_str, e_str = hdr.split("=", 1)[1].split("-", 1)
+                start = int(s_str)
+                end = min(int(e_str) if e_str else total_len - 1, total_len - 1)
+                if start >= CHUNK_SIZE and start < CHUNK_SIZE * 2:
+                    _time.sleep(0.15)  # stay in-flight while EOF tail probe runs
+                body = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), SlowMidHandler)
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+        proxy = StreamProxyServer()
+        proxy.start()
+        try:
+            media_url = proxy.register(f"http://127.0.0.1:{upstream.server_port}/movie.webm")
+            main_stream = urllib.request.urlopen(media_url, timeout=10)
+            first_bytes = main_stream.read(4096)
+            self.assertEqual(first_bytes, payload[:4096])
+
+            # Concurrent short tail probe mimicking ffmpeg reading webm Cues / mp4 moov
+            tail_req = urllib.request.Request(
+                media_url, headers={"Range": f"bytes={total_len - 4096}-{total_len - 1}"}
+            )
+            with urllib.request.urlopen(tail_req, timeout=10) as tail_resp:
+                self.assertEqual(tail_resp.read(), payload[-4096:])
+
+            rest = main_stream.read()
+            main_stream.close()
+            self.assertEqual(len(first_bytes) + len(rest), len(payload))
+            self.assertEqual(first_bytes + rest, payload)
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join()
+
     def test_detect_system_proxy_normalizes_socks5_dns(self):
         with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:10808"}, clear=False):
             self.assertEqual(detect_system_proxy(), "socks5h://127.0.0.1:10808")

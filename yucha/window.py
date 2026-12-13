@@ -4506,7 +4506,7 @@ class MainWindow(QMainWindow):
         self._ui_timer.start()
         self._knob_timer = QTimer(self)
         self._knob_timer.setInterval(33)
-        self._knob_timer.timeout.connect(self._move_knob)
+        self._knob_timer.timeout.connect(self._knob_tick)
         self._knob_timer.start()
         self._release = {"done": False, "version": None, "error": False}
         self._release_running = False
@@ -6855,18 +6855,28 @@ class MainWindow(QMainWindow):
         if pending:
             url = video_url(pending)
         loaded = bool(url) and video_url(self._get("path")) == url
-        if loaded:
-            tracks = self._read_tracks()
-            selected = next((track for track in tracks if track.get("type") == "audio" and track.get("selected")), None)
-            if selected:
-                for _name, best in audio_tracks(tracks):
-                    if track_language(best) == track_language(selected) and best.get("id") != selected.get("id"):
-                        self._set("aid", best["id"])
         height = 0
         if loaded:
-            height = next((resolution(track.get("demux-h")) for track in tracks
-                           if track.get("type") == "video" and track.get("selected")), 0)
+            raw_tracks = self._get("track-list")
+            if url == getattr(self, "_yt_tracks_url", None) and raw_tracks is getattr(self, "_yt_tracks_raw", None):
+                height = getattr(self, "_yt_tracks_height", 0)
+            else:
+                tracks = [track for track in raw_tracks if isinstance(track, dict)] if isinstance(raw_tracks, list) else []
+                selected = next((track for track in tracks if track.get("type") == "audio" and track.get("selected")), None)
+                if selected:
+                    for _name, best in audio_tracks(tracks):
+                        if track_language(best) == track_language(selected) and best.get("id") != selected.get("id"):
+                            self._set("aid", best["id"])
+                height = next((resolution(track.get("demux-h")) for track in tracks
+                               if track.get("type") == "video" and track.get("selected")), 0)
+                self._yt_tracks_url = url
+                self._yt_tracks_raw = raw_tracks
+                self._yt_tracks_height = height
             height = height or resolution(self._get("video-params/h"))
+        else:
+            self._yt_tracks_url = ""
+            self._yt_tracks_raw = None
+            self._yt_tracks_height = 0
         self.quality_btn.set_quality(height)
         title = next((item["name"] for item in self._playlist
                       if url and item["path"] == url and not video_url(item["name"])), "")
@@ -6923,6 +6933,11 @@ class MainWindow(QMainWindow):
         if self._duration > 0:
             shown = min(self._duration, max(0.0, shown))
         return max(0.0, shown)
+
+    def _knob_tick(self):
+        if self._paused and not any(slider.isSliderDown() for slider in (self.slider, self._pip_window.progress)):
+            return
+        self._move_knob()
 
     def _move_knob(self):
         shown = self._shown_position()

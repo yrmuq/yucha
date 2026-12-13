@@ -3,7 +3,9 @@
 """Local HTTP Range-prefetching proxy and YouTube resolver endpoint for libmpv."""
 
 import atexit
+import itertools
 import json
+import queue
 import secrets
 import sys
 import threading
@@ -11,7 +13,6 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,13 +24,15 @@ except ImportError:
     CurlSession = None
 
 
-CHUNK_SIZE = 2 * 1024 * 1024  # 2 MiB per HTTP Range slice
-PREFETCH_CHUNKS = 14          # 28 MiB lookahead window
-MAX_CACHED_CHUNKS = 48        # up to 96 MiB LRU RAM ring buffer per stream
-MAX_WORKERS = 12
+CHUNK_SIZE = 1024 * 1024          # 1 MiB per HTTP Range slice
+PREFETCH_CHUNKS = 8               # up to 8 MiB lookahead window in proxy RAM (+ mpv demuxer cache)
+MAX_CONCURRENT_PER_STREAM = 3     # cap active connections per stream so chunk N isn't starved
+MAX_CACHED_CHUNKS = 64            # up to 64 MiB LRU RAM ring buffer per stream
+MAX_WORKERS = 6
 STREAM_BLOCK_SIZE = 32 * 1024
 MAX_TOKENS = 256
 PROBE_MIN_SIZE = 512 * 1024
+TAIL_PROBE_LIMIT = 256 * 1024
 
 
 def _header_value(headers, target):
@@ -81,11 +84,11 @@ def _curl_options(proxy_url):
     if not proxy_url and hasattr(CurlOpt, "IPRESOLVE"):
         opts[CurlOpt.IPRESOLVE] = 1
     if hasattr(CurlOpt, "CONNECTTIMEOUT"):
-        opts[CurlOpt.CONNECTTIMEOUT] = 5
+        opts[CurlOpt.CONNECTTIMEOUT] = 6
     if hasattr(CurlOpt, "LOW_SPEED_LIMIT"):
-        opts[CurlOpt.LOW_SPEED_LIMIT] = 24576
+        opts[CurlOpt.LOW_SPEED_LIMIT] = 8192
     if hasattr(CurlOpt, "LOW_SPEED_TIME"):
-        opts[CurlOpt.LOW_SPEED_TIME] = 4
+        opts[CurlOpt.LOW_SPEED_TIME] = 5
     return opts or None
 
 
@@ -98,6 +101,48 @@ def _curl_kwargs(proxy_url, headers, timeout):
     if proxy_url:
         kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
     return kwargs
+
+
+class _PriorityPool(object):
+    """Fixed-size worker pool servicing urgent playback chunks ahead of distant prefetch."""
+
+    def __init__(self, max_workers=MAX_WORKERS):
+        self._queue = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._closed = False
+        self._workers = []
+        for idx in range(max_workers):
+            thread = threading.Thread(
+                target=self._loop, name=f"yucha-range-{idx}", daemon=True
+            )
+            thread.start()
+            self._workers.append(thread)
+
+    def submit(self, priority, fn):
+        if self._closed:
+            return
+        self._queue.put((int(priority), next(self._seq), fn))
+
+    def _loop(self):
+        while True:
+            item = self._queue.get()
+            try:
+                _prio, _seq, fn = item
+                if fn is None:
+                    return
+                try:
+                    fn()
+                except Exception:
+                    pass
+            finally:
+                self._queue.task_done()
+
+    def shutdown(self):
+        if self._closed:
+            return
+        self._closed = True
+        for _ in self._workers:
+            self._queue.put((-1, next(self._seq), None))
 
 
 class _HttpPool(object):
@@ -152,7 +197,7 @@ class _HttpPool(object):
                 return (
                     resp.status_code,
                     resp_headers,
-                    resp.iter_content(chunk_size=STREAM_BLOCK_SIZE),
+                    resp.iter_content(),
                     resp.close,
                 )
             except Exception:
@@ -180,20 +225,25 @@ class _HttpPool(object):
 class _ChunkState(object):
     """Progressive chunk buffer streaming bytes immediately as they arrive."""
 
-    def __init__(self, index):
+    def __init__(self, index, start, end):
         self.index = index
+        self.start = start
+        self.end = end
         self.cond = threading.Condition()
         self.buf = bytearray()
+        self.waiters = 0
+        self.started = False
+        self.aborted = False
         self.done = False
         self.error = None
 
 
 class _StreamEntry(object):
-    def __init__(self, url, headers, http_pool, executor, proxy_getter):
+    def __init__(self, url, headers, http_pool, pool, proxy_getter):
         self.url = url
         self.headers = dict(headers or {})
         self.http = http_pool
-        self.executor = executor
+        self.pool = pool
         self.proxy_getter = proxy_getter
         self.lock = threading.Lock()
         self.meta_ready = threading.Event()
@@ -202,14 +252,15 @@ class _StreamEntry(object):
         self.total_size = None
         self.content_type = "application/octet-stream"
         self.chunks = OrderedDict()
-        self.active = {}
+        self.states = {}
+        self.running = set()
         self.cursor = 0
 
     def ensure_opened(self):
         with self.lock:
             if self.probed:
                 return self.total_size, self.content_type, self.range_supported
-            self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1)
+            self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1, urgent=True)
             self._schedule_ahead_locked(1)
         self.meta_ready.wait(timeout=12.0)
         with self.lock:
@@ -218,10 +269,10 @@ class _StreamEntry(object):
     def prewarm(self, count=2):
         with self.lock:
             if not self.probed:
-                self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1)
+                self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1, urgent=False)
                 for idx in range(1, max(1, count)):
                     c_start = idx * CHUNK_SIZE
-                    self._ensure_chunk_locked(idx, c_start, c_start + CHUNK_SIZE - 1)
+                    self._ensure_chunk_locked(idx, c_start, c_start + CHUNK_SIZE - 1, urgent=False)
                 return
             if self.range_supported and self.total_size is not None:
                 self._schedule_ahead_locked(0, limit=count)
@@ -231,6 +282,7 @@ class _StreamEntry(object):
         while pos <= end:
             chunk_idx = pos // CHUNK_SIZE
             offset = pos - chunk_idx * CHUNK_SIZE
+            state = None
             with self.lock:
                 self.cursor = chunk_idx
                 cached = self.chunks.get(chunk_idx)
@@ -249,45 +301,95 @@ class _StreamEntry(object):
                     return
                 c_end = (min(total - 1, c_start + CHUNK_SIZE - 1) if total is not None
                          else c_start + CHUNK_SIZE - 1)
-                state = self._ensure_chunk_locked(chunk_idx, c_start, c_end)
+                state = self._ensure_chunk_locked(chunk_idx, c_start, c_end, urgent=True)
+                state.waiters += 1
                 self._schedule_ahead_locked(chunk_idx + 1)
 
-            while True:
-                with state.cond:
-                    avail = len(state.buf)
-                    if avail > offset:
-                        take = min(avail - offset, end - pos + 1)
-                        piece = bytes(state.buf[offset : offset + take])
-                        break
-                    if state.error is not None:
-                        raise state.error
-                    if state.done:
-                        return
-                    state.cond.wait(timeout=5.0)
-            yield piece
-            offset += take
-            pos += take
+            try:
+                while True:
+                    with state.cond:
+                        avail = len(state.buf)
+                        if avail > offset:
+                            take = min(avail - offset, end - pos + 1)
+                            piece = bytes(state.buf[offset : offset + take])
+                            break
+                        if state.error is not None:
+                            raise state.error
+                        if state.aborted:
+                            piece = None
+                            break
+                        if state.done:
+                            return
+                        state.cond.wait(timeout=5.0)
+                if piece is None:
+                    # Rescheduled chunk aborted before our wait: retry loop grabs a fresh state.
+                    continue
+                yield piece
+                offset += take
+                pos += take
+            finally:
+                with self.lock:
+                    state.waiters = max(0, state.waiters - 1)
 
-    def _schedule_ahead_locked(self, start_index, limit=PREFETCH_CHUNKS):
+    def _prefetch_budget_locked(self):
+        # Small streams (typically low-bitrate audio) need fewer lookahead slices than large video.
+        if self.total_size is not None and self.total_size <= 25 * 1024 * 1024:
+            return 4, 2
+        return PREFETCH_CHUNKS, MAX_CONCURRENT_PER_STREAM
+
+    def _schedule_ahead_locked(self, start_index, limit=None):
         total = self.total_size
         if not self.range_supported:
             return
-        max_index = ((total - 1) // CHUNK_SIZE) if total is not None else (start_index + limit - 1)
-        for idx in range(start_index, min(max_index + 1, start_index + limit)):
-            if idx not in self.chunks and idx not in self.active:
+        budget, max_conc = self._prefetch_budget_locked()
+        window = budget if limit is None else min(limit, budget)
+        max_index = ((total - 1) // CHUNK_SIZE) if total is not None else (start_index + window - 1)
+        for idx in range(start_index, min(max_index + 1, start_index + window)):
+            if idx not in self.chunks and idx not in self.states:
                 c_start = idx * CHUNK_SIZE
                 c_end = (min(total - 1, c_start + CHUNK_SIZE - 1) if total is not None
                          else c_start + CHUNK_SIZE - 1)
-                self._ensure_chunk_locked(idx, c_start, c_end)
+                self._queue_state_locked(idx, c_start, c_end)
+        self._pump_queue_locked(max_conc)
 
-    def _ensure_chunk_locked(self, index, start, end):
-        state = self.active.get(index)
-        if state is not None:
-            return state
-        state = _ChunkState(index)
-        self.active[index] = state
-        self.executor.submit(self._fetch_chunk, index, start, end, state)
+    def _queue_state_locked(self, index, start, end):
+        state = self.states.get(index)
+        if state is None:
+            state = _ChunkState(index, start, end)
+            self.states[index] = state
         return state
+
+    def _ensure_chunk_locked(self, index, start, end, urgent=False):
+        state = self._queue_state_locked(index, start, end)
+        if urgent and not state.started:
+            state.started = True
+            self.running.add(index)
+            self.pool.submit(0, lambda s=state: self._fetch_chunk(s))
+        else:
+            _, max_conc = self._prefetch_budget_locked()
+            self._pump_queue_locked(max_conc)
+        return state
+
+    def _pump_queue_locked(self, max_conc):
+        # Drop unstarted distant prefetch tasks behind the active cursor so seeks stay snappy.
+        for idx in list(self.states):
+            st = self.states[idx]
+            if not st.started and st.waiters == 0 and idx > 0 and idx + 2 < self.cursor:
+                st.aborted = True
+                self.states.pop(idx, None)
+        while len(self.running) < max_conc:
+            candidates = [
+                (abs(idx - self.cursor), idx, st)
+                for idx, st in self.states.items()
+                if not st.started and not st.aborted
+            ]
+            if not candidates:
+                break
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            prio, idx, st = candidates[0]
+            st.started = True
+            self.running.add(idx)
+            self.pool.submit(max(1, prio + 1), lambda s=st: self._fetch_chunk(s))
 
     def _set_meta(self, total, ctype, range_supported):
         with self.lock:
@@ -298,115 +400,137 @@ class _StreamEntry(object):
                 self.range_supported = bool(range_supported)
                 self.meta_ready.set()
 
-    def _fetch_chunk(self, index, start, end, state):
+    def _is_obsolete_prefetch(self, state):
+        with self.lock:
+            return state.waiters == 0 and state.index > 0 and state.index + 2 < self.cursor
+
+    def _fetch_chunk(self, state):
+        index, start, end = state.index, state.start, state.end
         proxy_url = self.proxy_getter()
         last_exc = None
-        for attempt in range(4):
-            with self.lock:
-                # Abort prefetch of obsolete chunks after a far seek.
-                if index > 0 and index + 4 < self.cursor:
-                    self.active.pop(index, None)
-                    with state.cond:
-                        state.done = True
-                        state.cond.notify_all()
+        try:
+            for attempt in range(4):
+                if self._is_obsolete_prefetch(state):
+                    self._abort_chunk(state)
                     return
-                total = self.total_size
-            if total is not None and start >= total:
-                self._finish_chunk(index, state, b"")
-                return
-            eff_end = min(total - 1, end) if total is not None else end
-            cur_offset = len(state.buf)
-            req_start = start + cur_offset
-            if req_start > eff_end:
-                self._finish_chunk(index, state, bytes(state.buf))
-                return
+                with self.lock:
+                    total = self.total_size
+                if total is not None and start >= total:
+                    self._finish_chunk(state, b"")
+                    return
+                eff_end = min(total - 1, end) if total is not None else end
+                cur_offset = len(state.buf)
+                req_start = start + cur_offset
+                if req_start > eff_end:
+                    self._finish_chunk(state, bytes(state.buf))
+                    return
 
-            close_fn = None
-            try:
-                status, hdrs, iterator, close_fn = self.http.open_stream(
-                    self.url,
-                    self.headers,
-                    range_header=f"bytes={req_start}-{eff_end}",
-                    proxy_url=proxy_url,
-                    timeout=10.0,
-                )
-                if status not in (200, 206):
-                    raise RuntimeError(f"HTTP {status}")
-                parsed_total = _parse_total_length(status, hdrs)
-                ctype = hdrs.get("content-type", "application/octet-stream")
-                if status == 200 and (parsed_total is None or parsed_total > CHUNK_SIZE):
-                    self._set_meta(parsed_total, ctype, False)
-                    self._fail_chunk(index, state, RuntimeError("Range not supported"))
-                    return
-                if index == 0 and status == 206:
-                    self._set_meta(parsed_total, ctype, parsed_total is not None and parsed_total > PROBE_MIN_SIZE)
-                elif index == 0 and status == 200:
-                    self._set_meta(parsed_total, ctype, False)
-                    if parsed_total is None or parsed_total <= PROBE_MIN_SIZE:
-                        self._fail_chunk(index, state, RuntimeError("Small stream"))
+                close_fn = None
+                try:
+                    status, hdrs, iterator, close_fn = self.http.open_stream(
+                        self.url,
+                        self.headers,
+                        range_header=f"bytes={req_start}-{eff_end}",
+                        proxy_url=proxy_url,
+                        timeout=12.0,
+                    )
+                    if status not in (200, 206):
+                        raise RuntimeError(f"HTTP {status}")
+                    parsed_total = _parse_total_length(status, hdrs)
+                    ctype = hdrs.get("content-type", "application/octet-stream")
+                    if status == 200 and (parsed_total is None or parsed_total > CHUNK_SIZE):
+                        self._set_meta(parsed_total, ctype, False)
+                        self._fail_chunk(state, RuntimeError("Range not supported"))
                         return
+                    if index == 0 and status == 206:
+                        self._set_meta(parsed_total, ctype, parsed_total is not None and parsed_total > PROBE_MIN_SIZE)
+                    elif index == 0 and status == 200:
+                        self._set_meta(parsed_total, ctype, False)
+                        if parsed_total is None or parsed_total <= PROBE_MIN_SIZE:
+                            self._fail_chunk(state, RuntimeError("Small stream"))
+                            return
 
-                expected = (eff_end - req_start + 1) if status == 206 else (
-                    (parsed_total - req_start) if parsed_total is not None else (eff_end - start + 1)
-                )
-                skip = req_start if status == 200 else 0
-                written_this_try = 0
-                for block in iterator:
-                    if not block:
-                        continue
-                    if skip > 0:
-                        if len(block) <= skip:
-                            skip -= len(block)
+                    expected = (eff_end - req_start + 1) if status == 206 else (
+                        (parsed_total - req_start) if parsed_total is not None else (eff_end - start + 1)
+                    )
+                    skip = req_start if status == 200 else 0
+                    written_this_try = 0
+                    for block in iterator:
+                        if not block:
                             continue
-                        block = block[skip:]
-                        skip = 0
-                    need = max(0, (eff_end - start + 1) - len(state.buf))
-                    if need <= 0:
-                        break
-                    if len(block) > need:
-                        block = block[:need]
-                    with state.cond:
-                        state.buf.extend(block)
-                        state.cond.notify_all()
-                    written_this_try += len(block)
-                    if len(state.buf) >= (eff_end - start + 1):
-                        break
+                        if self._is_obsolete_prefetch(state):
+                            self._abort_chunk(state)
+                            return
+                        if skip > 0:
+                            if len(block) <= skip:
+                                skip -= len(block)
+                                continue
+                            block = block[skip:]
+                            skip = 0
+                        need = max(0, (eff_end - start + 1) - len(state.buf))
+                        if need <= 0:
+                            break
+                        if len(block) > need:
+                            block = block[:need]
+                        with state.cond:
+                            state.buf.extend(block)
+                            state.cond.notify_all()
+                        written_this_try += len(block)
+                        if len(state.buf) >= (eff_end - start + 1):
+                            break
 
-                full_target = (eff_end - start + 1)
-                if len(state.buf) >= full_target or (expected > 0 and written_this_try >= expected):
-                    self._finish_chunk(index, state, bytes(state.buf[:full_target]))
-                    return
-                raise RuntimeError("Truncated chunk read")
-            except Exception as exc:
-                last_exc = exc
-                self.http.reset_session()
-                if attempt < 3:
-                    time.sleep(0.15 * (attempt + 1))
-            finally:
-                if close_fn is not None:
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+                    full_target = (eff_end - start + 1)
+                    if len(state.buf) >= full_target or (expected > 0 and written_this_try >= expected):
+                        self._finish_chunk(state, bytes(state.buf[:full_target]))
+                        return
+                    raise RuntimeError("Truncated chunk read")
+                except Exception as exc:
+                    last_exc = exc
+                    self.http.reset_session()
+                    if self._is_obsolete_prefetch(state):
+                        self._abort_chunk(state)
+                        return
+                    if attempt < 3:
+                        time.sleep(0.15 * (attempt + 1))
+                finally:
+                    if close_fn is not None:
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
-        if index == 0 and not self.probed:
-            self._set_meta(None, "application/octet-stream", False)
-        self._fail_chunk(index, state, last_exc or RuntimeError("Chunk download failed"))
+            if index == 0 and not self.probed:
+                self._set_meta(None, "application/octet-stream", False)
+            self._fail_chunk(state, last_exc or RuntimeError("Chunk download failed"))
+        finally:
+            with self.lock:
+                self.running.discard(index)
+                _, max_conc = self._prefetch_budget_locked()
+                self._pump_queue_locked(max_conc)
 
-    def _finish_chunk(self, index, state, data):
+    def _finish_chunk(self, state, data):
         with self.lock:
-            self.active.pop(index, None)
-            self.chunks[index] = data
-            self.chunks.move_to_end(index)
+            self.states.pop(state.index, None)
+            self.chunks[state.index] = data
+            self.chunks.move_to_end(state.index)
             while len(self.chunks) > MAX_CACHED_CHUNKS:
                 self.chunks.popitem(last=False)
         with state.cond:
             state.done = True
             state.cond.notify_all()
 
-    def _fail_chunk(self, index, state, exc):
+    def _abort_chunk(self, state):
         with self.lock:
-            self.active.pop(index, None)
+            if self.states.get(state.index) is state:
+                self.states.pop(state.index, None)
+        with state.cond:
+            state.aborted = True
+            state.cond.notify_all()
+
+    def _fail_chunk(self, state, exc):
+        with self.lock:
+            if self.states.get(state.index) is state:
+                self.states.pop(state.index, None)
         with state.cond:
             state.error = exc
             state.done = True
@@ -414,13 +538,13 @@ class _StreamEntry(object):
 
 
 class StreamProxyServer(object):
-    """Local HTTP server multiplexing chunked Range prefetching and yt-dlp resolution."""
+    """Local HTTP server multiplexing prioritized Range prefetching and yt-dlp resolution."""
 
     def __init__(self, proxy_getter=None, resolver=None):
         self._proxy_getter = proxy_getter or (lambda: "")
         self._resolver = resolver
         self._http = _HttpPool()
-        self._executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="yucha-range")
+        self._pool = _PriorityPool(max_workers=MAX_WORKERS)
         self._lock = threading.Lock()
         self._entries = OrderedDict()
         self._url_tokens = {}
@@ -485,7 +609,7 @@ class StreamProxyServer(object):
                 return f"http://127.0.0.1:{self.port}/s/{token}"
             token = secrets.token_hex(12)
             self._entries[token] = _StreamEntry(
-                url, headers, self._http, self._executor, self._proxy_getter
+                url, headers, self._http, self._pool, self._proxy_getter
             )
             self._url_tokens[key] = token
             while len(self._entries) > MAX_TOKENS:
@@ -563,6 +687,12 @@ class StreamProxyServer(object):
             handler.end_headers()
             return
 
+        # Serve short tail metadata probes (webm Cues / mp4 moov) directly without moving cursor.
+        is_tail_probe = (start >= max(0, total - CHUNK_SIZE) and (end - start + 1) <= TAIL_PROBE_LIMIT)
+        if is_tail_probe and (start // CHUNK_SIZE) not in entry.chunks:
+            self._stream_direct(handler, entry, f"bytes={start}-{end}", head_only)
+            return
+
         length = end - start + 1
         if range_header:
             handler.send_response(206)
@@ -625,7 +755,4 @@ class StreamProxyServer(object):
             except Exception:
                 pass
         self.clear_streams()
-        try:
-            self._executor.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        self._pool.shutdown()
