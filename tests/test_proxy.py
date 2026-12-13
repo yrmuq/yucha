@@ -21,11 +21,12 @@ from yucha.proxy import (
     ProxyManager,
     build_singbox_config,
     build_xray_config,
+    detect_system_proxy,
     load_proxy_settings,
     parse_proxy_link,
     save_proxy_settings,
 )
-from yucha.stream_proxy import StreamProxyServer
+from yucha.stream_proxy import CHUNK_SIZE, StreamProxyServer
 
 
 class ProxyTests(unittest.TestCase):
@@ -167,6 +168,64 @@ class ProxyTests(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
             up_thread.join()
+
+    def test_stream_proxy_resumes_truncated_chunk_and_prewarms(self):
+        total_len = CHUNK_SIZE + 64_000
+        payload = (b"YUCHASTREAM01234" * ((total_len // 16) + 1))[:total_len]
+        saw_resume_offset = threading.Event()
+        dropped_once = {"done": False}
+        lock = threading.Lock()
+
+        class FlakyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hdr = self.headers.get("Range") or "bytes=0-"
+                s_str, e_str = hdr.split("=", 1)[1].split("-", 1)
+                start = int(s_str)
+                end = min(int(e_str) if e_str else total_len - 1, total_len - 1)
+                body = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                with lock:
+                    should_drop = (start == 0 and not dropped_once["done"])
+                    if should_drop:
+                        dropped_once["done"] = True
+                if should_drop:
+                    half = min(len(body), 65536)
+                    self.wfile.write(body[:half])
+                    self.wfile.flush()
+                    return  # drop early to test exact-byte resume
+                if start > 0 and start < CHUNK_SIZE:
+                    saw_resume_offset.set()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler)
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+        proxy = StreamProxyServer()
+        proxy.start()
+        try:
+            media_url = proxy.register(f"http://127.0.0.1:{upstream.server_port}/flaky.mp4")
+            proxy.prewarm_urls([media_url], chunks=2)
+            with urllib.request.urlopen(media_url, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                received = resp.read()
+            self.assertEqual(received, payload)
+            self.assertTrue(saw_resume_offset.is_set())
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join()
+
+    def test_detect_system_proxy_normalizes_socks5_dns(self):
+        with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:10808"}, clear=False):
+            self.assertEqual(detect_system_proxy(), "socks5h://127.0.0.1:10808")
 
 
 if __name__ == "__main__":

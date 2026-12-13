@@ -134,6 +134,9 @@ def _parse_query(query):
     return {key: values[0] if values else "" for key, values in parsed.items()}
 
 
+_SYS_PROXY_CACHE = {"ts": 0.0, "url": ""}
+
+
 def _normalize_manual_url(raw):
     text = str(raw or "").strip()
     if not text:
@@ -142,13 +145,58 @@ def _normalize_manual_url(raw):
         text = "socks5h://" + text
     parts = urlsplit(text)
     scheme = parts.scheme.lower()
-    if scheme not in ("socks5", "socks5h", "http", "https"):
+    if scheme in ("socks", "socks5"):
+        text = "socks5h://" + text.split("://", 1)[1]
+        scheme = "socks5h"
+    if scheme not in ("socks5h", "http", "https"):
         raise ValueError("Unsupported manual proxy scheme")
     if not parts.hostname or not parts.port:
         raise ValueError("Proxy URL requires host and port")
-    if scheme == "socks5":
-        text = "socks5h://" + text.split("://", 1)[1]
     return text
+
+
+def _gnome_proxy():
+    if not shutil.which("gsettings"):
+        return ""
+    try:
+        mode = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.system.proxy", "mode"],
+            stderr=subprocess.DEVNULL, text=True, timeout=1.0,
+        ).strip().strip("'")
+        if mode != "manual":
+            return ""
+        for section, scheme in (("socks", "socks5h"), ("https", "https"), ("http", "http")):
+            host = subprocess.check_output(
+                ["gsettings", "get", f"org.gnome.system.proxy.{section}", "host"],
+                stderr=subprocess.DEVNULL, text=True, timeout=1.0,
+            ).strip().strip("'")
+            port = subprocess.check_output(
+                ["gsettings", "get", f"org.gnome.system.proxy.{section}", "port"],
+                stderr=subprocess.DEVNULL, text=True, timeout=1.0,
+            ).strip()
+            if host and port.isdigit() and int(port) > 0:
+                return f"{scheme}://{host}:{int(port)}"
+    except Exception:
+        pass
+    return ""
+
+
+def detect_system_proxy():
+    """Return active OS/environment proxy normalized with remote DNS (socks5h), if any."""
+    for key in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            try:
+                return _normalize_manual_url(raw)
+            except ValueError:
+                pass
+    now = time.monotonic()
+    if now - _SYS_PROXY_CACHE["ts"] < 15.0:
+        return _SYS_PROXY_CACHE["url"]
+    found = _gnome_proxy()
+    _SYS_PROXY_CACHE["ts"] = now
+    _SYS_PROXY_CACHE["url"] = found
+    return found
 
 
 def parse_proxy_link(link):
@@ -752,6 +800,9 @@ class ProxyManager(object):
     def active_url(self):
         with self._lock:
             return self._active_url if self._state in ("connecting", "connected") else ""
+
+    def effective_url(self):
+        return self.active_url() or detect_system_proxy()
 
     def syncplay_proxy(self):
         with self._lock:

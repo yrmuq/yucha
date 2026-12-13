@@ -897,6 +897,14 @@ def _paint_mark(painter, kind, band, color):
     painter.restore()
 
 
+def _proxy_url(proxy_mgr):
+    if proxy_mgr is None:
+        return ""
+    if hasattr(proxy_mgr, "effective_url"):
+        return proxy_mgr.effective_url()
+    return proxy_mgr.active_url()
+
+
 class NoticeBoard(QWidget):
     """Room notes drawn into the video frame. The timer redraws that frame while a toast moves."""
 
@@ -921,11 +929,28 @@ class NoticeBoard(QWidget):
         self.repeat = 0
         self._repeat_key = None
         self._repeat_image = None
+        self._last_render_key = None
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
 
     def show_state(self, font_px, page, me, mine, other, notices, ready, toasts):
+        key = (
+            font_px,
+            tuple(sorted(page.items())) if isinstance(page, dict) else page,
+            me,
+            mine,
+            other,
+            tuple(notices),
+            tuple((person.get("name"), bool(person.get("ready"))) for person in ready),
+            tuple((id(item), item.get("fresh", item.get("born")), item.get("leave")) for item in toasts),
+            tuple(sorted(self.force.items())) if isinstance(self.force, dict) else self.force,
+            self.repeat,
+            self.bar_h,
+        )
+        if key == self._last_render_key and not self._moving(time.monotonic()):
+            return
+        self._last_render_key = key
         self.font_px = font_px
         self.page = page
         self.me = me
@@ -3907,7 +3932,7 @@ class SettingsDialog(QDialog):
     def _connect_youtube(self):
         dialog = YouTubeConnect(self)
         proxy_mgr = getattr(self.parent().app, "proxy", None) if self.parent() is not None else None
-        proxy_url = proxy_mgr.active_url() if proxy_mgr is not None else ""
+        proxy_url = _proxy_url(proxy_mgr)
         dialog.changed.connect(lambda: self._on_youtube_cookies_changed(proxy_url))
         try:
             dialog.exec()
@@ -4428,6 +4453,8 @@ class MainWindow(QMainWindow):
         self._pos_when = time.monotonic()
         self._speed = 1.0
         self._paused = True
+        self._last_elapsed = None
+        self._last_duration_str = None
         self._playlist = []
         self._current_path = ""
         self._listed_path = ""
@@ -4495,7 +4522,7 @@ class MainWindow(QMainWindow):
 
     def _release_worker(self):
         proxy_mgr = getattr(self.app, "proxy", None)
-        proxy_url = proxy_mgr.active_url() if proxy_mgr is not None else ""
+        proxy_url = _proxy_url(proxy_mgr)
         try:
             found = fetch_newer_stable(__version__, proxy_url=proxy_url)
             self._release = {"done": True, "version": found, "error": False}
@@ -5479,7 +5506,7 @@ class MainWindow(QMainWindow):
             self.video.mpv.ytdl_format = selected
         proxy_mgr = getattr(self.app, "proxy", None)
         if proxy_mgr is not None and self.ctl is not None:
-            self._set("ytdl-raw-options", playback_options(proxy_mgr.active_url()))
+            self._set("ytdl-raw-options", playback_options(_proxy_url(proxy_mgr)))
 
     def _apply_subtitles(self):
         if self.ctl is None:
@@ -6210,21 +6237,25 @@ class MainWindow(QMainWindow):
         pal.update(self._face_paint(theme))
         row_h = max(24, QFontMetrics(self.files.font()).height() + 12)
         scroll = self.files.verticalScrollBar().value()
-        self.files.clear()
-        for index, item in enumerate(self._playlist, start=1):
-            row = QListWidgetItem("{}. {}".format(index, item["name"]))
-            row.setSizeHint(QSize(0, row_h))
-            row.setData(Qt.ItemDataRole.UserRole, item["path"])
-            if item["path"] == self._current_path:
-                row.setBackground(QColor(pal["accent"]))
-                row.setForeground(QColor(pal["on_fg"]))
-            self.files.addItem(row)
-        self.files.set_mark(pal["accent"], pal["border"])
-        resized = self._fit_playlist()
-        if self._listed_path != self._current_path:
-            self._center_current_file()
-        elif not resized:
-            self.files.verticalScrollBar().setValue(scroll)
+        self.files.setUpdatesEnabled(False)
+        try:
+            self.files.clear()
+            for index, item in enumerate(self._playlist, start=1):
+                row = QListWidgetItem("{}. {}".format(index, item["name"]))
+                row.setSizeHint(QSize(0, row_h))
+                row.setData(Qt.ItemDataRole.UserRole, item["path"])
+                if item["path"] == self._current_path:
+                    row.setBackground(QColor(pal["accent"]))
+                    row.setForeground(QColor(pal["on_fg"]))
+                self.files.addItem(row)
+            self.files.set_mark(pal["accent"], pal["border"])
+            resized = self._fit_playlist()
+            if self._listed_path != self._current_path:
+                self._center_current_file()
+            elif not resized:
+                self.files.verticalScrollBar().setValue(scroll)
+        finally:
+            self.files.setUpdatesEnabled(True)
         self._listed_path = self._current_path
         has_files = bool(self._playlist)
         self.tracks_btn.setEnabled(has_files)
@@ -6508,7 +6539,7 @@ class MainWindow(QMainWindow):
         self._proxy_text = event.get("text") or ""
         proxy_mgr = getattr(self.app, "proxy", None)
         if proxy_mgr is not None and self.ctl is not None:
-            self._set("ytdl-raw-options", playback_options(proxy_mgr.active_url()))
+            self._set("ytdl-raw-options", playback_options(_proxy_url(proxy_mgr)))
         self._refresh_banner()
 
     def _on_conn(self, event):
@@ -6783,7 +6814,10 @@ class MainWindow(QMainWindow):
         if not any(slider.isSliderDown() for slider in (self.slider, self._pip_window.progress)):
             self._pos_at = position
             self._pos_when = time.monotonic()
-        self.total.setText(_clock(self._duration))
+        total_text = _clock(self._duration)
+        if total_text != getattr(self, "_last_duration_str", None):
+            self._last_duration_str = total_text
+            self.total.setText(total_text)
 
         eof = self._get("eof-reached")
         ended = eof in (True, "yes", "true", 1) and self._duration > 0
@@ -6892,13 +6926,18 @@ class MainWindow(QMainWindow):
 
     def _move_knob(self):
         shown = self._shown_position()
-        self._pip_window.progress.setEnabled(self._duration > 0)
+        enabled = self._duration > 0
+        if self._pip_window.progress.isEnabled() != enabled:
+            self._pip_window.progress.setEnabled(enabled)
         value = int(round(shown / self._duration * SEEK_STEPS)) if self._duration > 0 else 0
         value = max(0, min(SEEK_STEPS, value))
         for slider in (self.slider, self._pip_window.progress):
             if not slider.isSliderDown() and value != slider.value():
                 slider.setValue(value)
-        self.elapsed.setText(_clock(shown))
+        clock = _clock(shown)
+        if clock != getattr(self, "_last_elapsed", None):
+            self._last_elapsed = clock
+            self.elapsed.setText(clock)
 
     def _refresh_osd(self):
         if self.ctl is not None and not getattr(self, "_osd_cleared", False):

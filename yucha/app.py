@@ -31,11 +31,12 @@ class App(object):
         self.client = make_client(self.ui, self.store)
         self.ui.addClient(self.client)
         self.proxy = ProxyManager(on_change=self._on_proxy_status)
-        self.stream_proxy = StreamProxyServer(proxy_getter=self.proxy.active_url)
+        self.stream_proxy = StreamProxyServer(proxy_getter=self.proxy.effective_url)
         self.resolver = YouTubeResolver(
             register_stream_fn=self.stream_proxy.register,
-            proxy_getter=self.proxy.active_url,
+            proxy_getter=self.proxy.effective_url,
             on_error=self._on_youtube_error,
+            prewarm_fn=self.stream_proxy.prewarm_urls,
         )
         self.resolver.set_quality(self.store.data["appearance"].get("youtubeQuality"))
         self.stream_proxy.set_resolver(self.resolver)

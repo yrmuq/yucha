@@ -38,12 +38,21 @@ local function fetch_resolved(url)
     local encoded = url:gsub("([^%w%-_%.~])", function(c)
         return string.format("%%%02X", string.byte(c))
     end)
+    local target = endpoint .. encoded
     local res = mp.command_native({
         _name = "subprocess",
-        args = {"curl", "-fsS", "--max-time", "25", endpoint .. encoded},
+        args = {"curl", "-fsS", "--max-time", "45", target},
         capture_stdout = true,
         capture_stderr = true,
     })
+    if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
+        res = mp.command_native({
+            _name = "subprocess",
+            args = {"wget", "-qO-", "-T", "45", target},
+            capture_stdout = true,
+            capture_stderr = true,
+        })
+    end
     if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
         return nil
     end

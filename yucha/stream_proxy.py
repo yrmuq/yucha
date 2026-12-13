@@ -23,106 +23,29 @@ except ImportError:
     CurlSession = None
 
 
-CHUNK_SIZE = 1024 * 1024  # 1 MiB per HTTP Range request
-PREFETCH_CHUNKS = 4
-MAX_CACHED_CHUNKS = 24
+CHUNK_SIZE = 2 * 1024 * 1024  # 2 MiB per HTTP Range slice
+PREFETCH_CHUNKS = 14          # 28 MiB lookahead window
+MAX_CACHED_CHUNKS = 48        # up to 96 MiB LRU RAM ring buffer per stream
+MAX_WORKERS = 12
+STREAM_BLOCK_SIZE = 32 * 1024
 MAX_TOKENS = 256
 PROBE_MIN_SIZE = 512 * 1024
 
 
-def _curl_kwargs(proxy_url, headers, timeout):
-    kwargs = {
-        "headers": headers or {},
-        "timeout": timeout,
-        "allow_redirects": True,
-    }
-    if proxy_url:
-        kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
-    return kwargs
+def _header_value(headers, target):
+    low = target.lower()
+    for key, val in (headers or {}).items():
+        if str(key).lower() == low:
+            return str(val)
+    return ""
 
 
-class _HttpPool(object):
-    """Thread-local HTTP client using curl_cffi (HTTP/2 + TLS) with urllib fallback."""
-
-    def __init__(self):
-        self._local = threading.local()
-
-    def _session(self):
-        session = getattr(self._local, "session", None)
-        if session is None and CurlSession is not None:
-            opts = {CurlOpt.IPRESOLVE: 1} if CurlOpt is not None and hasattr(CurlOpt, "IPRESOLVE") else None
-            try:
-                session = CurlSession(impersonate="chrome", curl_options=opts) if opts else CurlSession(impersonate="chrome")
-            except TypeError:
-                session = CurlSession(impersonate="chrome")
-            self._local.session = session
-        return session
-
-    def fetch_range(self, url, headers, start, end, proxy_url="", timeout=12.0):
-        req_headers = dict(headers or {})
-        req_headers["Range"] = f"bytes={start}-{end}"
-        session = self._session()
-        if session is not None:
-            resp = session.get(url, **_curl_kwargs(proxy_url, req_headers, timeout))
-            if resp.status_code in (200, 206):
-                return resp.status_code, dict(resp.headers), resp.content
-            raise RuntimeError(f"HTTP {resp.status_code}")
-
-        handlers = []
-        if proxy_url:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        opener = urllib.request.build_opener(*handlers)
-        request = urllib.request.Request(url, headers=req_headers)
-        with opener.open(request, timeout=timeout) as resp:
-            return resp.status, dict(resp.headers), resp.read()
-
-    def probe(self, url, headers, proxy_url="", timeout=8.0):
-        req_headers = dict(headers or {})
-        req_headers["Range"] = "bytes=0-0"
-        session = self._session()
-        if session is not None:
-            resp = session.get(url, **_curl_kwargs(proxy_url, req_headers, timeout))
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            total = _parse_total_length(resp.status_code, resp_headers)
-            content_type = resp_headers.get("content-type", "application/octet-stream")
-            return resp.status_code, total, content_type, resp.content
-
-        handlers = []
-        if proxy_url:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        opener = urllib.request.build_opener(*handlers)
-        request = urllib.request.Request(url, headers=req_headers)
-        with opener.open(request, timeout=timeout) as resp:
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            total = _parse_total_length(resp.status, resp_headers)
-            content_type = resp_headers.get("content-type", "application/octet-stream")
-            return resp.status, total, content_type, resp.read()
-
-    def open_stream(self, url, headers, range_header=None, proxy_url="", timeout=15.0):
-        req_headers = dict(headers or {})
-        if range_header:
-            req_headers["Range"] = range_header
-        session = self._session()
-        if session is not None:
-            resp = session.get(url, stream=True, **_curl_kwargs(proxy_url, req_headers, timeout))
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status_code, resp_headers, resp.iter_content(chunk_size=65536), resp.close
-        handlers = []
-        if proxy_url:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        opener = urllib.request.build_opener(*handlers)
-        request = urllib.request.Request(url, headers=req_headers)
-        resp = opener.open(request, timeout=timeout)
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-
-        def chunks():
-            while True:
-                block = resp.read(65536)
-                if not block:
-                    break
-                yield block
-
-        return resp.status, resp_headers, chunks(), resp.close
+def _wants_chrome_impersonate(headers):
+    ua = _header_value(headers, "user-agent")
+    if not ua:
+        return True
+    lower = ua.lower()
+    return "chrome/" in lower or "mozilla/" in lower
 
 
 def _parse_total_length(status_code, headers):
@@ -151,6 +74,120 @@ def _parse_range_header(header, total):
     return max(0, start), min(total - 1, end)
 
 
+def _curl_options(proxy_url):
+    if CurlOpt is None:
+        return None
+    opts = {}
+    if not proxy_url and hasattr(CurlOpt, "IPRESOLVE"):
+        opts[CurlOpt.IPRESOLVE] = 1
+    if hasattr(CurlOpt, "CONNECTTIMEOUT"):
+        opts[CurlOpt.CONNECTTIMEOUT] = 5
+    if hasattr(CurlOpt, "LOW_SPEED_LIMIT"):
+        opts[CurlOpt.LOW_SPEED_LIMIT] = 24576
+    if hasattr(CurlOpt, "LOW_SPEED_TIME"):
+        opts[CurlOpt.LOW_SPEED_TIME] = 4
+    return opts or None
+
+
+def _curl_kwargs(proxy_url, headers, timeout):
+    kwargs = {
+        "headers": headers or {},
+        "timeout": timeout,
+        "allow_redirects": True,
+    }
+    if proxy_url:
+        kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
+    return kwargs
+
+
+class _HttpPool(object):
+    """Thread-local HTTP client using curl_cffi with stall eviction and urllib fallback."""
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def _session(self, use_chrome, proxy_url):
+        if CurlSession is None:
+            return None
+        key = ("chrome" if use_chrome else "plain", bool(proxy_url))
+        sessions = getattr(self._local, "sessions", None)
+        if sessions is None:
+            sessions = {}
+            self._local.sessions = sessions
+        session = sessions.get(key)
+        if session is None:
+            opts = _curl_options(proxy_url)
+            kwargs = {"impersonate": "chrome"} if use_chrome else {}
+            try:
+                if opts:
+                    session = CurlSession(curl_options=opts, **kwargs)
+                else:
+                    session = CurlSession(**kwargs)
+            except TypeError:
+                session = CurlSession(**kwargs)
+            sessions[key] = session
+        return session
+
+    def reset_session(self):
+        sessions = getattr(self._local, "sessions", None)
+        if not sessions:
+            return
+        for session in list(sessions.values()):
+            try:
+                session.close()
+            except Exception:
+                pass
+        sessions.clear()
+
+    def open_stream(self, url, headers, range_header=None, proxy_url="", timeout=12.0):
+        req_headers = dict(headers or {})
+        if range_header:
+            req_headers["Range"] = range_header
+        use_chrome = _wants_chrome_impersonate(req_headers)
+        session = self._session(use_chrome, proxy_url)
+        if session is not None:
+            try:
+                resp = session.get(url, stream=True, **_curl_kwargs(proxy_url, req_headers, timeout))
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return (
+                    resp.status_code,
+                    resp_headers,
+                    resp.iter_content(chunk_size=STREAM_BLOCK_SIZE),
+                    resp.close,
+                )
+            except Exception:
+                self.reset_session()
+                raise
+
+        handlers = []
+        if proxy_url:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        opener = urllib.request.build_opener(*handlers)
+        request = urllib.request.Request(url, headers=req_headers)
+        resp = opener.open(request, timeout=timeout)
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+
+        def chunks():
+            while True:
+                block = resp.read(STREAM_BLOCK_SIZE)
+                if not block:
+                    break
+                yield block
+
+        return resp.status, resp_headers, chunks(), resp.close
+
+
+class _ChunkState(object):
+    """Progressive chunk buffer streaming bytes immediately as they arrive."""
+
+    def __init__(self, index):
+        self.index = index
+        self.cond = threading.Condition()
+        self.buf = bytearray()
+        self.done = False
+        self.error = None
+
+
 class _StreamEntry(object):
     def __init__(self, url, headers, http_pool, executor, proxy_getter):
         self.url = url
@@ -159,88 +196,221 @@ class _StreamEntry(object):
         self.executor = executor
         self.proxy_getter = proxy_getter
         self.lock = threading.Lock()
+        self.meta_ready = threading.Event()
         self.probed = False
+        self.range_supported = True
         self.total_size = None
         self.content_type = "application/octet-stream"
         self.chunks = OrderedDict()
-        self.in_flight = {}
+        self.active = {}
+        self.cursor = 0
 
-    def ensure_probed(self):
+    def ensure_opened(self):
         with self.lock:
             if self.probed:
-                return self.total_size, self.content_type
-        proxy_url = self.proxy_getter()
-        status, total, ctype, first_byte = self.http.probe(self.url, self.headers, proxy_url=proxy_url)
+                return self.total_size, self.content_type, self.range_supported
+            self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1)
+            self._schedule_ahead_locked(1)
+        self.meta_ready.wait(timeout=12.0)
+        with self.lock:
+            return self.total_size, self.content_type, self.range_supported
+
+    def prewarm(self, count=2):
+        with self.lock:
+            if not self.probed:
+                self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1)
+                for idx in range(1, max(1, count)):
+                    c_start = idx * CHUNK_SIZE
+                    self._ensure_chunk_locked(idx, c_start, c_start + CHUNK_SIZE - 1)
+                return
+            if self.range_supported and self.total_size is not None:
+                self._schedule_ahead_locked(0, limit=count)
+
+    def iter_range(self, start, end):
+        pos = start
+        while pos <= end:
+            chunk_idx = pos // CHUNK_SIZE
+            offset = pos - chunk_idx * CHUNK_SIZE
+            with self.lock:
+                self.cursor = chunk_idx
+                cached = self.chunks.get(chunk_idx)
+                if cached is not None:
+                    self.chunks.move_to_end(chunk_idx)
+                    self._schedule_ahead_locked(chunk_idx + 1)
+                    take = min(len(cached) - offset, end - pos + 1)
+                    if take <= 0:
+                        return
+                    yield cached[offset : offset + take]
+                    pos += take
+                    continue
+                total = self.total_size
+                c_start = chunk_idx * CHUNK_SIZE
+                if total is not None and c_start >= total:
+                    return
+                c_end = (min(total - 1, c_start + CHUNK_SIZE - 1) if total is not None
+                         else c_start + CHUNK_SIZE - 1)
+                state = self._ensure_chunk_locked(chunk_idx, c_start, c_end)
+                self._schedule_ahead_locked(chunk_idx + 1)
+
+            while True:
+                with state.cond:
+                    avail = len(state.buf)
+                    if avail > offset:
+                        take = min(avail - offset, end - pos + 1)
+                        piece = bytes(state.buf[offset : offset + take])
+                        break
+                    if state.error is not None:
+                        raise state.error
+                    if state.done:
+                        return
+                    state.cond.wait(timeout=5.0)
+            yield piece
+            offset += take
+            pos += take
+
+    def _schedule_ahead_locked(self, start_index, limit=PREFETCH_CHUNKS):
+        total = self.total_size
+        if not self.range_supported:
+            return
+        max_index = ((total - 1) // CHUNK_SIZE) if total is not None else (start_index + limit - 1)
+        for idx in range(start_index, min(max_index + 1, start_index + limit)):
+            if idx not in self.chunks and idx not in self.active:
+                c_start = idx * CHUNK_SIZE
+                c_end = (min(total - 1, c_start + CHUNK_SIZE - 1) if total is not None
+                         else c_start + CHUNK_SIZE - 1)
+                self._ensure_chunk_locked(idx, c_start, c_end)
+
+    def _ensure_chunk_locked(self, index, start, end):
+        state = self.active.get(index)
+        if state is not None:
+            return state
+        state = _ChunkState(index)
+        self.active[index] = state
+        self.executor.submit(self._fetch_chunk, index, start, end, state)
+        return state
+
+    def _set_meta(self, total, ctype, range_supported):
         with self.lock:
             if not self.probed:
                 self.probed = True
                 self.total_size = total
                 self.content_type = ctype or "application/octet-stream"
-                if status == 200 and total is not None and len(first_byte) == total and total <= CHUNK_SIZE:
-                    self.chunks[0] = first_byte
-            return self.total_size, self.content_type
+                self.range_supported = bool(range_supported)
+                self.meta_ready.set()
 
-    def get_chunk(self, index):
-        total = self.total_size
-        if total is None:
-            raise RuntimeError("Unknown stream length")
-        start = index * CHUNK_SIZE
-        if start >= total:
-            return b""
-        end = min(total - 1, start + CHUNK_SIZE - 1)
-        with self.lock:
-            cached = self.chunks.get(index)
-            if cached is not None:
-                self.chunks.move_to_end(index)
-                self._schedule_ahead_locked(index + 1)
-                return cached
-            fut = self._ensure_chunk_locked(index, start, end)
-            self._schedule_ahead_locked(index + 1)
-        data = fut.result()
-        return data
-
-    def _schedule_ahead_locked(self, start_index):
-        if self.total_size is None:
-            return
-        max_index = (self.total_size - 1) // CHUNK_SIZE
-        for idx in range(start_index, min(max_index + 1, start_index + PREFETCH_CHUNKS)):
-            if idx not in self.chunks and idx not in self.in_flight:
-                c_start = idx * CHUNK_SIZE
-                c_end = min(self.total_size - 1, c_start + CHUNK_SIZE - 1)
-                self._ensure_chunk_locked(idx, c_start, c_end)
-
-    def _ensure_chunk_locked(self, index, start, end):
-        fut = self.in_flight.get(index)
-        if fut is not None:
-            return fut
-        fut = self.executor.submit(self._fetch_chunk, index, start, end)
-        self.in_flight[index] = fut
-        return fut
-
-    def _fetch_chunk(self, index, start, end):
+    def _fetch_chunk(self, index, start, end, state):
         proxy_url = self.proxy_getter()
         last_exc = None
-        for attempt in range(3):
+        for attempt in range(4):
+            with self.lock:
+                # Abort prefetch of obsolete chunks after a far seek.
+                if index > 0 and index + 4 < self.cursor:
+                    self.active.pop(index, None)
+                    with state.cond:
+                        state.done = True
+                        state.cond.notify_all()
+                    return
+                total = self.total_size
+            if total is not None and start >= total:
+                self._finish_chunk(index, state, b"")
+                return
+            eff_end = min(total - 1, end) if total is not None else end
+            cur_offset = len(state.buf)
+            req_start = start + cur_offset
+            if req_start > eff_end:
+                self._finish_chunk(index, state, bytes(state.buf))
+                return
+
+            close_fn = None
             try:
-                status, _hdrs, data = self.http.fetch_range(
-                    self.url, self.headers, start, end, proxy_url=proxy_url
+                status, hdrs, iterator, close_fn = self.http.open_stream(
+                    self.url,
+                    self.headers,
+                    range_header=f"bytes={req_start}-{eff_end}",
+                    proxy_url=proxy_url,
+                    timeout=10.0,
                 )
-                if status == 200 and start > 0:
-                    data = data[start : end + 1]
-                with self.lock:
-                    self.in_flight.pop(index, None)
-                    self.chunks[index] = data
-                    self.chunks.move_to_end(index)
-                    while len(self.chunks) > MAX_CACHED_CHUNKS:
-                        self.chunks.popitem(last=False)
-                return data
+                if status not in (200, 206):
+                    raise RuntimeError(f"HTTP {status}")
+                parsed_total = _parse_total_length(status, hdrs)
+                ctype = hdrs.get("content-type", "application/octet-stream")
+                if status == 200 and (parsed_total is None or parsed_total > CHUNK_SIZE):
+                    self._set_meta(parsed_total, ctype, False)
+                    self._fail_chunk(index, state, RuntimeError("Range not supported"))
+                    return
+                if index == 0 and status == 206:
+                    self._set_meta(parsed_total, ctype, parsed_total is not None and parsed_total > PROBE_MIN_SIZE)
+                elif index == 0 and status == 200:
+                    self._set_meta(parsed_total, ctype, False)
+                    if parsed_total is None or parsed_total <= PROBE_MIN_SIZE:
+                        self._fail_chunk(index, state, RuntimeError("Small stream"))
+                        return
+
+                expected = (eff_end - req_start + 1) if status == 206 else (
+                    (parsed_total - req_start) if parsed_total is not None else (eff_end - start + 1)
+                )
+                skip = req_start if status == 200 else 0
+                written_this_try = 0
+                for block in iterator:
+                    if not block:
+                        continue
+                    if skip > 0:
+                        if len(block) <= skip:
+                            skip -= len(block)
+                            continue
+                        block = block[skip:]
+                        skip = 0
+                    need = max(0, (eff_end - start + 1) - len(state.buf))
+                    if need <= 0:
+                        break
+                    if len(block) > need:
+                        block = block[:need]
+                    with state.cond:
+                        state.buf.extend(block)
+                        state.cond.notify_all()
+                    written_this_try += len(block)
+                    if len(state.buf) >= (eff_end - start + 1):
+                        break
+
+                full_target = (eff_end - start + 1)
+                if len(state.buf) >= full_target or (expected > 0 and written_this_try >= expected):
+                    self._finish_chunk(index, state, bytes(state.buf[:full_target]))
+                    return
+                raise RuntimeError("Truncated chunk read")
             except Exception as exc:
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.2 * (attempt + 1))
+                self.http.reset_session()
+                if attempt < 3:
+                    time.sleep(0.15 * (attempt + 1))
+            finally:
+                if close_fn is not None:
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        if index == 0 and not self.probed:
+            self._set_meta(None, "application/octet-stream", False)
+        self._fail_chunk(index, state, last_exc or RuntimeError("Chunk download failed"))
+
+    def _finish_chunk(self, index, state, data):
         with self.lock:
-            self.in_flight.pop(index, None)
-        raise last_exc
+            self.active.pop(index, None)
+            self.chunks[index] = data
+            self.chunks.move_to_end(index)
+            while len(self.chunks) > MAX_CACHED_CHUNKS:
+                self.chunks.popitem(last=False)
+        with state.cond:
+            state.done = True
+            state.cond.notify_all()
+
+    def _fail_chunk(self, index, state, exc):
+        with self.lock:
+            self.active.pop(index, None)
+        with state.cond:
+            state.error = exc
+            state.done = True
+            state.cond.notify_all()
 
 
 class StreamProxyServer(object):
@@ -250,7 +420,7 @@ class StreamProxyServer(object):
         self._proxy_getter = proxy_getter or (lambda: "")
         self._resolver = resolver
         self._http = _HttpPool()
-        self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="yucha-range")
+        self._executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="yucha-range")
         self._lock = threading.Lock()
         self._entries = OrderedDict()
         self._url_tokens = {}
@@ -325,6 +495,14 @@ class StreamProxyServer(object):
                         self._url_tokens.pop(k, None)
         return f"http://127.0.0.1:{self.port}/s/{token}"
 
+    def prewarm_urls(self, proxy_urls, chunks=2):
+        for proxy_url in proxy_urls or ():
+            if "/s/" not in str(proxy_url):
+                continue
+            entry = self._entry_for(str(proxy_url))
+            if entry is not None:
+                entry.prewarm(count=chunks)
+
     def _entry_for(self, path):
         token = path.split("/s/", 1)[1].split("?", 1)[0].strip("/")
         with self._lock:
@@ -365,11 +543,11 @@ class StreamProxyServer(object):
             return
         range_header = handler.headers.get("Range")
         try:
-            total, ctype = entry.ensure_probed()
+            total, ctype, range_ok = entry.ensure_opened()
         except Exception:
-            total, ctype = None, "application/octet-stream"
+            total, ctype, range_ok = None, "application/octet-stream", False
 
-        if total is None or total <= PROBE_MIN_SIZE:
+        if not range_ok or total is None or total <= PROBE_MIN_SIZE:
             self._stream_direct(handler, entry, range_header, head_only)
             return
 
@@ -398,23 +576,13 @@ class StreamProxyServer(object):
         if head_only:
             return
 
-        pos = start
         try:
-            while pos <= end:
-                chunk_idx = pos // CHUNK_SIZE
-                chunk = entry.get_chunk(chunk_idx)
-                if not chunk:
-                    break
-                offset = pos - chunk_idx * CHUNK_SIZE
-                take = min(len(chunk) - offset, end - pos + 1)
-                if take <= 0:
-                    break
-                handler.wfile.write(chunk[offset : offset + take])
-                pos += take
+            for block in entry.iter_range(start, end):
+                handler.wfile.write(block)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"stream_proxy error: {exc}", file=sys.stderr)
 
     def _stream_direct(self, handler, entry, range_header, head_only):
         proxy_url = entry.proxy_getter()

@@ -154,13 +154,16 @@ class Picture(QOpenGLWidget):
             force_window="no",
             keep_open="yes",
             keep_open_pause="yes",
-            hr_seek="always",
+            hr_seek="default",
+            prefetch_playlist="yes",
             osc="no",
             config="no",
-            demuxer_max_bytes="512MiB",
-            demuxer_max_back_bytes="128MiB",
-            demuxer_readahead_secs=30,
-            stream_buffer_size="1MiB",
+            cache="yes",
+            demuxer_max_bytes="768MiB",
+            demuxer_max_back_bytes="256MiB",
+            demuxer_readahead_secs=60,
+            cache_pause_wait=0.5,
+            stream_buffer_size="256KiB",
             network_timeout=15,
             ytdl="yes",
             # libmpv merges streams itself; yt-dlp otherwise prefers 360p without ffmpeg.
@@ -336,8 +339,14 @@ class Picture(QOpenGLWidget):
         steps = event.angleDelta().y() / 120.0
         if steps and self.mpv is not None:
             try:
+                hit, cur = self.cached("volume") if hasattr(self, "cached") else (False, None)
                 self.mpv.command("add", "volume", 2 * steps)
-                level = int(round(float(self.mpv.volume)))
+                if hit and cur is not None:
+                    cap_hit, cap_val = self.cached("volume-max")
+                    ceiling = float(cap_val) if cap_hit and cap_val else 130.0
+                    level = max(0, min(int(round(ceiling)), int(round(float(cur) + 2 * steps))))
+                else:
+                    level = int(round(float(self.mpv.volume)))
             except Exception:
                 level = None
             if level is not None:

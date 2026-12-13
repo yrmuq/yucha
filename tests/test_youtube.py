@@ -261,15 +261,27 @@ class YouTubeTests(unittest.TestCase):
         self.assertEqual(payload["chapters"], [{"time": 0.0, "title": "Intro"}])
 
         titles = []
-        resolver = YouTubeResolver(register_stream_fn=lambda u, _h: u)
+        prewarmed = []
+        resolver = YouTubeResolver(
+            register_stream_fn=lambda u, _h: u,
+            prewarm_fn=lambda urls: prewarmed.append(list(urls)),
+        )
         try:
             with patch.object(PlaybackYDL, "extract_info", return_value=info) as extract:
                 fut = resolver.prefetch(url, on_title=lambda u, t: titles.append((u, t)))
                 result = fut.result(timeout=5)
                 self.assertEqual(result["title"], "Warm Video")
                 self.assertEqual(titles, [(url, "Warm Video")])
+                self.assertEqual(len(prewarmed), 1)
+                self.assertEqual(set(prewarmed[0]), {"https://cdn.example.test/audio", "https://cdn.example.test/720"})
                 again = resolver.resolve_payload(url, timeout=5)
                 self.assertEqual(again["edl"], result["edl"])
                 extract.assert_called_once()
+                resolver.invalidate_url(url)
+                self.assertIsNone(resolver.get_cached_payload(url))
         finally:
             resolver.shutdown()
+
+        proxied = playback_options("socks5h://127.0.0.1:10808")
+        self.assertEqual(proxied["proxy"], "socks5h://127.0.0.1:10808")
+        self.assertNotIn("force-ipv4", proxied)

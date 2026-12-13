@@ -69,13 +69,14 @@ def has_account_cookies(cookies):
 def playback_options(proxy_url=""):
     options = {
         "ignore-config": "",
-        "force-ipv4": "",
         "socket-timeout": "10",
         "write-auto-subs": "",
         "sub-langs": "en.*,{0}.*,-live_chat".format(QLocale.languageToCode(QLocale.system().language())),
     }
     if proxy_url:
         options["proxy"] = str(proxy_url)
+    else:
+        options["force-ipv4"] = ""
     path = cookie_file()
     if path.is_file():
         options["cookies"] = str(path)
@@ -242,7 +243,7 @@ def _safe_int(value):
     return number if -10**12 < number < 10**12 else 0
 
 
-def build_edl_payload(info, register_stream_fn=None):
+def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
     """Build an mpv edl:// payload from yt-dlp info, proxying media URLs if given."""
     if not isinstance(info, dict) or info.get("is_live"):
         return None
@@ -287,6 +288,8 @@ def build_edl_payload(info, register_stream_fn=None):
         headers = track.get("http_headers") or info.get("http_headers") or {}
         target_url = register_stream_fn(raw_url, headers) if register_stream_fn is not None else raw_url
         is_default = track.get("format_id") in default_ids
+        if is_default and default_urls_out is not None:
+            default_urls_out.append(target_url)
         dominated = bool(vcodec and vcodec != "none") or not has_video_only
         hdr = ["!new_stream", "!no_clip", "!no_chapters"]
         for media_type, codec in tracks:
@@ -380,10 +383,11 @@ class YouTubeResolver(object):
 
     TTL = 1800.0
 
-    def __init__(self, register_stream_fn=None, proxy_getter=None, on_error=None):
+    def __init__(self, register_stream_fn=None, proxy_getter=None, on_error=None, prewarm_fn=None):
         self._register_stream = register_stream_fn
         self._proxy_getter = proxy_getter or (lambda: "")
         self._on_error = on_error
+        self._prewarm = prewarm_fn
         self._height = 720
         self._lock = threading.Lock()
         self._cache = {}
@@ -401,6 +405,16 @@ class YouTubeResolver(object):
         with self._lock:
             self._cache.clear()
             self._futures.clear()
+
+    def invalidate_url(self, url):
+        canonical = video_url(url)
+        if not canonical:
+            return
+        with self._lock:
+            for key in [k for k in self._cache if k[0] == canonical]:
+                self._cache.pop(key, None)
+            for key in [k for k in self._futures if k[0] == canonical]:
+                self._futures.pop(key, None)
 
     def _cookie_stamp(self):
         path = cookie_file()
@@ -440,7 +454,7 @@ class YouTubeResolver(object):
                 return cached["payload"]
         return None
 
-    def resolve_payload(self, url, timeout=25.0):
+    def resolve_payload(self, url, timeout=40.0):
         canonical = video_url(url)
         if not canonical:
             return None
@@ -469,8 +483,10 @@ class YouTubeResolver(object):
             "skip_download": True,
             "ignoreconfig": True,
             "noplaylist": True,
-            "source_address": "0.0.0.0",
             "socket_timeout": 10,
+            "retries": 2,
+            "extractor_retries": 2,
+            "concurrent_fragment_downloads": 4,
             "format": youtube_format(height),
             "writesubtitles": True,
             "writeautomaticsub": True,
@@ -479,6 +495,8 @@ class YouTubeResolver(object):
         }
         if proxy_url:
             opts["proxy"] = proxy_url
+        else:
+            opts["source_address"] = "0.0.0.0"
         cfile = cookie_file()
         if cfile.is_file():
             opts["cookiefile"] = str(cfile)
@@ -499,12 +517,18 @@ class YouTubeResolver(object):
                 return {"url": canonical, "abort": True, "error": msg}
             return None
 
-        payload = build_edl_payload(info, self._register_stream)
+        default_urls = []
+        payload = build_edl_payload(info, self._register_stream, default_urls_out=default_urls)
         if payload is None:
             with self._lock:
                 self._futures.pop(key, None)
             return None
         payload["url"] = canonical
+        if self._prewarm is not None and default_urls:
+            try:
+                self._prewarm(default_urls)
+            except Exception:
+                pass
         if on_title and payload.get("title"):
             try:
                 on_title(canonical, payload["title"])
