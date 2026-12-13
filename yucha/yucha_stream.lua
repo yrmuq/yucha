@@ -25,80 +25,25 @@ local function is_youtube(url)
         or host == "music.youtube.com"
 end
 
-local function resolve_port()
-    options.read_options(opts, "yucha_stream")
-    if opts.port ~= nil and tostring(opts.port) ~= "" and tostring(opts.port) ~= "0" then
-        return tostring(opts.port)
+local function read_resolved(url)
+    local raw = mp.get_property_native("user-data/yucha/resolved")
+    local data = nil
+    if type(raw) == "table" then
+        data = raw
+    elseif type(raw) == "string" and raw ~= "" then
+        data = utils.parse_json(raw)
     end
-    local prop = mp.get_property("user-data/yucha/proxy-port", "")
-    if prop ~= "" and prop ~= "0" then
-        return prop
+    if type(data) == "table" and data.url == url then
+        mp.del_property("user-data/yucha/resolved")
+        msg.info("yucha_stream: resolved cache hit")
+        return data
     end
-    return ""
-end
-
-local function fetch_resolved(url)
-    local raw = mp.get_property("user-data/yucha/resolved", "")
-    if raw ~= "" then
-        local data = utils.parse_json(raw)
-        if type(data) == "table" and data.url == url then
-            mp.del_property("user-data/yucha/resolved")
-            msg.info("yucha_stream: resolved cache hit")
-            return data
-        end
-    end
-
-    local port = resolve_port()
-    if port == "" then
-        msg.warn("yucha_stream: no proxy-port configured, falling back to ytdl_hook")
-        return nil
-    end
-
-    local endpoint = "http://127.0.0.1:" .. port .. "/resolve?url="
-    local encoded = url:gsub("([^%w%-_%.~])", function(c)
-        return string.format("%%%02X", string.byte(c))
-    end)
-    local target = endpoint .. encoded
-    msg.info("yucha_stream: querying " .. endpoint)
-    local res = mp.command_native({
-        _name = "subprocess",
-        args = {"curl", "--noproxy", "*", "-fsS", "--max-time", "45", target},
-        capture_stdout = true,
-        capture_stderr = true,
-    })
-    if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
-        msg.warn("yucha_stream: curl failed status=" .. tostring(res and res.status) .. " err=" .. tostring(res and res.stderr))
-        res = mp.command_native({
-            _name = "subprocess",
-            args = {"wget", "--no-proxy", "-qO-", "-T", "45", target},
-            capture_stdout = true,
-            capture_stderr = true,
-        })
-        if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
-            msg.warn("yucha_stream: wget failed status=" .. tostring(res and res.status) .. " falling back to ytdl_hook")
-            return nil
-        end
-    end
-    local data = utils.parse_json(res.stdout)
-    if type(data) ~= "table" then
-        msg.warn("yucha_stream: invalid JSON from /resolve, falling back to ytdl_hook")
-        return nil
-    end
-    return data
+    return nil
 end
 
 local chapters_pending = nil
 
-mp.add_hook("on_load", 5, function()
-    chapters_pending = nil
-    local url = mp.get_property("stream-open-filename", "")
-    if not is_youtube(url) then
-        return
-    end
-    local data = fetch_resolved(url)
-    if not data then
-        return
-    end
+local function apply_resolved(data)
     if data.abort then
         msg.error(data.error or "YouTube load failed")
         mp.set_property("stream-open-filename", "memory://")
@@ -124,6 +69,71 @@ mp.add_hook("on_load", 5, function()
     if type(data.chapters) == "table" and #data.chapters > 0 then
         chapters_pending = data.chapters
     end
+end
+
+local resolve_seq = 0
+local pending_hook = nil
+local pending_url = nil
+local pending_seq = nil
+local pending_timer = nil
+
+local function finish_pending(apply)
+    local hook = pending_hook
+    local url = pending_url
+    pending_hook = nil
+    pending_url = nil
+    pending_seq = nil
+    if pending_timer then
+        pending_timer:kill()
+        pending_timer = nil
+    end
+    if apply and url then
+        local data = read_resolved(url)
+        if data then
+            apply_resolved(data)
+        else
+            msg.warn("yucha_stream: resolver returned no data, falling back to ytdl_hook")
+        end
+    end
+    if hook then
+        hook:cont()
+    end
+end
+
+mp.register_script_message("yucha-resolved", function(msg_seq)
+    if not pending_hook then
+        return
+    end
+    if msg_seq ~= nil and pending_seq ~= nil and tostring(msg_seq) ~= tostring(pending_seq) then
+        return
+    end
+    finish_pending(true)
+end)
+
+mp.add_hook("on_load", 5, function(hook)
+    chapters_pending = nil
+    finish_pending(false)
+    local url = mp.get_property("stream-open-filename", "")
+    if not is_youtube(url) then
+        return
+    end
+    local data = read_resolved(url)
+    if data then
+        apply_resolved(data)
+        return
+    end
+
+    resolve_seq = resolve_seq + 1
+    pending_hook = hook
+    pending_url = url
+    pending_seq = resolve_seq
+    hook:defer()
+    pending_timer = mp.add_timeout(45, function()
+        msg.warn("yucha_stream: resolve timed out, falling back to ytdl_hook")
+        finish_pending(false)
+    end)
+    msg.info("yucha_stream: requesting in-process resolve seq=" .. tostring(pending_seq))
+    mp.set_property_native("user-data/yucha/need-resolve", tostring(pending_seq) .. " " .. url)
 end)
 
 mp.add_hook("on_preloaded", 10, function()
@@ -134,4 +144,4 @@ mp.add_hook("on_preloaded", 10, function()
 end)
 
 mp.set_property_native("user-data/yucha/hook-ready", true)
-msg.info("yucha_stream: ready port=" .. tostring(resolve_port()))
+msg.info("yucha_stream: ready port=" .. tostring(opts.port or ""))

@@ -4600,10 +4600,16 @@ class MainWindow(QMainWindow):
         col.setSpacing(0)
         stream_proxy = getattr(self.app, "stream_proxy", None)
         proxy_port = getattr(stream_proxy, "port", 0) if stream_proxy is not None else 0
+        resolver = getattr(self.app, "resolver", None)
         try:
-            self.video = Picture(self.app.runtime, proxy_port=proxy_port)
+            self.video = Picture(self.app.runtime, proxy_port=proxy_port, resolver=resolver)
         except TypeError:
-            self.video = Picture(self.app.runtime)
+            try:
+                self.video = Picture(self.app.runtime, proxy_port=proxy_port)
+            except TypeError:
+                self.video = Picture(self.app.runtime)
+        if resolver is not None and hasattr(self.video, "set_resolver"):
+            self.video.set_resolver(resolver)
         self.video.fullscreenRequested.connect(self._toggle_full)
         self.video.volumeChanged.connect(self._show_volume)
         self.video.arrowPressed.connect(self._on_arrow)

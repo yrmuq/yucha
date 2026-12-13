@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import io
+import json
 import os
 import tempfile
 import threading
@@ -222,6 +223,7 @@ class EngineTests(unittest.TestCase):
                     ipc_path=Path(runtime) / "mpv.sock",
                     _on_log=_player_log,
                     _proxy_port=port,
+                    _resolver=FakeResolver(),
                 )
                 diag.set_enabled(True)
                 Picture._start_engine(engine)
@@ -247,6 +249,25 @@ class EngineTests(unittest.TestCase):
                     self.assertTrue(frames, "Expected decoded video frames through StreamProxyServer")
                     self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
                     self.assertIn("/video.y4m", media_requests)
+
+                    # Also verify pre-pushed set_resolved payload hits synchronously without re-resolving.
+                    pre_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                    proxied_pre = proxy.register(f"http://127.0.0.1:{server.server_port}/pre.y4m")
+                    Picture.set_resolved(
+                        engine,
+                        json.dumps({
+                            "url": pre_url,
+                            "edl": "edl://!new_stream;!no_clip;!delay_open,media_type=video,codec=null,w=2,h=2,fps=25;!track_meta,flags=default;" + edl_escape(proxied_pre),
+                            "title": "Pre-pushed",
+                        }),
+                    )
+                    frames.clear()
+                    settled.clear()
+                    player.play(pre_url)
+                    self.assertTrue(settled.wait(8), "pre-pushed yucha_stream.lua load did not finish")
+                    self.assertTrue(frames, "Expected decoded video frames from pre-pushed set_resolved")
+                    self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
+                    self.assertIn("/pre.y4m", media_requests)
                 finally:
                     diag.set_enabled(False)
                     player.terminate()

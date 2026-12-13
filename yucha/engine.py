@@ -4,6 +4,7 @@
 Frames are drawn into this widget the same way mpv's own OpenGL example draws
 them: into the widget's framebuffer."""
 
+import json
 import os
 import re
 import sys
@@ -16,7 +17,7 @@ from PySide6.QtGui import QOpenGLFunctions, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QSizePolicy
 
-from yucha.diagnostics import diag
+from yucha.diagnostics import diag, sanitize_url
 from yucha.i18n import tr_error
 from yucha.system import FILE_TRANSFER_MIME, portal_drop_files
 from yucha.youtube import playback_options, youtube_format
@@ -89,6 +90,17 @@ def _import_mpv():
     return mpv
 
 
+def _set_user_data(player, key, value):
+    player.command("set", key, str(value))
+
+
+def _del_user_data(player, key):
+    try:
+        player.command("del", key)
+    except Exception:
+        pass
+
+
 class Picture(QOpenGLWidget):
     """The video area. Right click and Space pause. The wheel changes volume."""
 
@@ -100,7 +112,7 @@ class Picture(QOpenGLWidget):
     youtubeAuthRequired = Signal()
     youtubeLoadFailed = Signal(str)
 
-    def __init__(self, runtime, proxy_port=0, parent=None):
+    def __init__(self, runtime, proxy_port=0, resolver=None, parent=None):
         super().__init__(parent)
         self.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -116,6 +128,7 @@ class Picture(QOpenGLWidget):
         self.mpv = None
         self._mpv_mod = None
         self._proxy_port = int(proxy_port or 0)
+        self._resolver = resolver
         self._state = {}
         self._state_lock = threading.Lock()
         self.youtube_auth_failed = False
@@ -207,11 +220,61 @@ class Picture(QOpenGLWidget):
             pass
         if proxy_port:
             try:
-                self.mpv["user-data/yucha/proxy-port"] = str(proxy_port)
+                _set_user_data(self.mpv, "user-data/yucha/proxy-port", proxy_port)
             except Exception as exc:
                 diag.log("engine", "set user-data proxy-port failed", err=exc)
+        seq_box = {"latest": ""}
+
+        def _on_need_resolve(_name, value):
+            if not isinstance(value, str) or " " not in value:
+                return
+            seq, _, target_url = value.partition(" ")
+            target_url = target_url.strip()
+            if not target_url.startswith(("http://", "https://")):
+                return
+            seq_box["latest"] = seq
+            resolver = getattr(self, "_resolver", None)
+            player = getattr(self, "mpv", None)
+            if player is None:
+                return
+            if resolver is None:
+                _del_user_data(player, "user-data/yucha/resolved")
+                try:
+                    player.command("script-message-to", "yucha_stream", "yucha-resolved", seq)
+                except Exception:
+                    pass
+                return
+            diag.log("engine", "need-resolve", seq=seq, url=sanitize_url(target_url))
+
+            def _worker():
+                payload = None
+                try:
+                    payload = resolver.resolve_payload(target_url)
+                except Exception as exc:
+                    diag.log("engine", "need-resolve failed", seq=seq, err=exc)
+                if getattr(self, "mpv", None) is not player:
+                    return
+                if seq_box["latest"] == seq:
+                    try:
+                        if payload:
+                            _set_user_data(player, "user-data/yucha/resolved", json.dumps(payload, ensure_ascii=False))
+                        else:
+                            _del_user_data(player, "user-data/yucha/resolved")
+                    except Exception as exc:
+                        diag.log("engine", "set resolved failed", seq=seq, err=exc)
+                try:
+                    player.command("script-message-to", "yucha_stream", "yucha-resolved", seq)
+                    diag.log("engine", "resolved notified", seq=seq, hit=bool(payload))
+                except Exception as exc:
+                    diag.log("engine", "script-message failed", seq=seq, err=exc)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
         stream_loaded = False
+        hook_ready = threading.Event()
         if STREAM_SCRIPT.is_file():
+            self.mpv.observe_property("user-data/yucha/need-resolve", _on_need_resolve)
+            self.mpv.observe_property("user-data/yucha/hook-ready", lambda _n, v: hook_ready.set() if v else None)
             self.mpv.command("load-script", str(STREAM_SCRIPT))
             stream_loaded = True
         # "script" is only a command-line alias. libmpv does not accept it
@@ -219,14 +282,10 @@ class Picture(QOpenGLWidget):
         self.mpv.command("load-script", str(SCRIPT))
         if hasattr(self, "_state_lock"):
             self._observe_properties()
-        hook_ready = False
         for _ in range(50):
-            if stream_loaded and not hook_ready:
-                try:
-                    hook_ready = bool(self.mpv["user-data/yucha/hook-ready"])
-                except Exception:
-                    hook_ready = False
-            if self.ipc_path.exists() and (not stream_loaded or hook_ready):
+            if self.ipc_path.exists() and (not stream_loaded or hook_ready.is_set()):
+                if stream_loaded:
+                    diag.log("engine", "yucha_stream hook ready")
                 return
             time.sleep(0.02)
         if not self.ipc_path.exists():
@@ -446,14 +505,17 @@ class Picture(QOpenGLWidget):
             return False, None
         return True, val
 
+    def set_resolver(self, resolver):
+        self._resolver = resolver
+
     def set_resolved(self, payload_json):
         if self.mpv is None:
             return
         try:
             if payload_json:
-                self.mpv["user-data/yucha/resolved"] = str(payload_json)
+                _set_user_data(self.mpv, "user-data/yucha/resolved", str(payload_json))
             else:
-                self.mpv.command("del", "user-data/yucha/resolved")
+                _del_user_data(self.mpv, "user-data/yucha/resolved")
         except Exception as exc:
             if payload_json:
                 diag.log("engine", "set_resolved failed", err=exc)
@@ -467,7 +529,7 @@ class Picture(QOpenGLWidget):
         except Exception:
             pass
         try:
-            self.mpv["user-data/yucha/proxy-port"] = str(self._proxy_port)
+            _set_user_data(self.mpv, "user-data/yucha/proxy-port", self._proxy_port)
         except Exception as exc:
             diag.log("engine", "set_proxy_port failed", err=exc)
 
