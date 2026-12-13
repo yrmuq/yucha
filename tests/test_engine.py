@@ -183,6 +183,7 @@ class EngineTests(unittest.TestCase):
         from yucha.youtube import edl_escape
 
         video = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes([128]) * 6) * 50
+        pre_video = b"YUV4MPEG2 W4 H2 F25:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes([128]) * 12) * 50
         media_requests = []
 
         class MediaHandler(BaseHTTPRequestHandler):
@@ -191,10 +192,11 @@ class EngineTests(unittest.TestCase):
 
             def do_GET(self):
                 media_requests.append(self.path)
+                payload = pre_video if self.path.startswith("/pre.y4m") else video
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(video)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(video)
+                self.wfile.write(payload)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -231,21 +233,18 @@ class EngineTests(unittest.TestCase):
                 try:
                     player.vo, player.ao, player.hwdec = "null", "null", "no"
                     player.pause = True
-                    settled = threading.Event()
+                    video_ready = threading.Event()
+                    expected_w = [2]
                     frames = []
 
                     @player.property_observer("video-out-params")
                     def on_video(_name, params):
-                        if params:
+                        if params and params.get("w") == expected_w[0]:
                             frames.append(params)
-                            settled.set()
-
-                    @player.event_callback("end-file")
-                    def on_end(_event):
-                        settled.set()
+                            video_ready.set()
 
                     player.play("https://www.youtube.com/watch?v=jNQXAC9IVRw")
-                    self.assertTrue(settled.wait(8), "yucha_stream.lua hook did not finish playback load")
+                    self.assertTrue(video_ready.wait(8), "yucha_stream.lua hook did not finish playback load")
                     self.assertTrue(frames, "Expected decoded video frames through StreamProxyServer")
                     self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
                     self.assertIn("/video.y4m", media_requests)
@@ -257,15 +256,17 @@ class EngineTests(unittest.TestCase):
                         engine,
                         json.dumps({
                             "url": pre_url,
-                            "edl": "edl://!new_stream;!no_clip;!delay_open,media_type=video,codec=null,w=2,h=2,fps=25;!track_meta,flags=default;" + edl_escape(proxied_pre),
+                            "edl": "edl://!new_stream;!no_clip;!delay_open,media_type=video,codec=null,w=4,h=2,fps=25;!track_meta,flags=default;" + edl_escape(proxied_pre),
                             "title": "Pre-pushed",
                         }),
                     )
                     frames.clear()
-                    settled.clear()
+                    expected_w[0] = 4
+                    video_ready.clear()
                     player.play(pre_url)
-                    self.assertTrue(settled.wait(8), "pre-pushed yucha_stream.lua load did not finish")
+                    self.assertTrue(video_ready.wait(8), "pre-pushed yucha_stream.lua load did not finish")
                     self.assertTrue(frames, "Expected decoded video frames from pre-pushed set_resolved")
+                    self.assertEqual(frames[-1].get("w"), 4)
                     self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
                     self.assertIn("/pre.y4m", media_requests)
                 finally:
