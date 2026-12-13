@@ -296,6 +296,7 @@ class _StreamEntry(object):
             chunk_idx = pos // CHUNK_SIZE
             offset = pos - chunk_idx * CHUNK_SIZE
             state = None
+            cached_piece = None
             with self.lock:
                 self.cursor = chunk_idx
                 cached = self.chunks.get(chunk_idx)
@@ -305,18 +306,23 @@ class _StreamEntry(object):
                     take = min(len(cached) - offset, end - pos + 1)
                     if take <= 0:
                         return
-                    yield cached[offset : offset + take]
-                    pos += take
-                    continue
-                total = self.total_size
-                c_start = chunk_idx * CHUNK_SIZE
-                if total is not None and c_start >= total:
-                    return
-                c_end = (min(total - 1, c_start + CHUNK_SIZE - 1) if total is not None
-                         else c_start + CHUNK_SIZE - 1)
-                state = self._ensure_chunk_locked(chunk_idx, c_start, c_end, urgent=True)
-                state.waiters += 1
-                self._schedule_ahead_locked(chunk_idx + 1)
+                    cached_piece = cached[offset : offset + take]
+                else:
+                    total = self.total_size
+                    c_start = chunk_idx * CHUNK_SIZE
+                    if total is not None and c_start >= total:
+                        return
+                    c_end = (min(total - 1, c_start + CHUNK_SIZE - 1) if total is not None
+                             else c_start + CHUNK_SIZE - 1)
+                    state = self._ensure_chunk_locked(chunk_idx, c_start, c_end, urgent=True)
+                    state.waiters += 1
+                    self._schedule_ahead_locked(chunk_idx + 1)
+            if cached_piece is not None:
+                step = STREAM_BLOCK_SIZE * 2
+                for off in range(0, len(cached_piece), step):
+                    yield cached_piece[off : off + step]
+                pos += len(cached_piece)
+                continue
 
             try:
                 while True:
@@ -643,6 +649,7 @@ class StreamProxyServer(object):
         class Server(ThreadingHTTPServer):
             daemon_threads = True
             allow_reuse_address = True
+            request_queue_size = 64
 
         self._server = Server(("127.0.0.1", 0), Handler)
         self.port = int(self._server.server_port)
@@ -687,9 +694,11 @@ class StreamProxyServer(object):
             return self._entries.get(token)
 
     def _handle_resolve(self, handler):
+        handler.close_connection = True
         resolver = self._resolver
         if resolver is None:
             handler.send_response(204)
+            handler.send_header("Connection", "close")
             handler.send_header("Content-Length", "0")
             handler.end_headers()
             return
@@ -710,11 +719,13 @@ class StreamProxyServer(object):
         )
         if not payload:
             handler.send_response(204)
+            handler.send_header("Connection", "close")
             handler.send_header("Content-Length", "0")
             handler.end_headers()
             return
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         handler.send_response(200)
+        handler.send_header("Connection", "close")
         handler.send_header("Content-Type", "application/json; charset=utf-8")
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
@@ -724,6 +735,7 @@ class StreamProxyServer(object):
             pass
 
     def _handle_media(self, handler, head_only):
+        handler.close_connection = True
         entry = self._entry_for(handler.path)
         if entry is None:
             handler.send_error(404)
@@ -745,6 +757,7 @@ class StreamProxyServer(object):
             return
         if start >= total or start > end:
             handler.send_response(416)
+            handler.send_header("Connection", "close")
             handler.send_header("Content-Range", f"bytes */{total}")
             handler.send_header("Content-Length", "0")
             handler.end_headers()
@@ -752,10 +765,13 @@ class StreamProxyServer(object):
 
         # Serve short tail metadata probes (webm Cues / mp4 moov) directly without moving cursor.
         is_tail_probe = (start >= max(0, total - CHUNK_SIZE) and (end - start + 1) <= TAIL_PROBE_LIMIT)
-        if is_tail_probe and (start // CHUNK_SIZE) not in entry.chunks:
-            diag.log("stream_proxy", "tail probe direct", range=f"{start}-{end}", total=total)
-            self._stream_direct(handler, entry, f"bytes={start}-{end}", head_only)
-            return
+        if is_tail_probe:
+            with entry.lock:
+                tail_cached = (start // CHUNK_SIZE) in entry.chunks
+            if not tail_cached:
+                diag.log("stream_proxy", "tail probe direct", range=f"{start}-{end}", total=total)
+                self._stream_direct(handler, entry, f"bytes={start}-{end}", head_only)
+                return
 
         diag.log("stream_proxy", "media GET", range=range_header or f"bytes={start}-{end}", len=end - start + 1, head=head_only)
 
@@ -765,6 +781,7 @@ class StreamProxyServer(object):
             handler.send_header("Content-Range", f"bytes {start}-{end}/{total}")
         else:
             handler.send_response(200)
+        handler.send_header("Connection", "close")
         handler.send_header("Accept-Ranges", "bytes")
         handler.send_header("Content-Type", ctype)
         handler.send_header("Content-Length", str(length))
@@ -781,6 +798,7 @@ class StreamProxyServer(object):
             print(f"stream_proxy error: {exc}", file=sys.stderr)
 
     def _stream_direct(self, handler, entry, range_header, head_only):
+        handler.close_connection = True
         proxy_url = entry.proxy_getter()
         close_fn = None
         try:
@@ -788,6 +806,7 @@ class StreamProxyServer(object):
                 entry.url, entry.headers, range_header=range_header, proxy_url=proxy_url
             )
             handler.send_response(status)
+            handler.send_header("Connection", "close")
             for key in ("content-type", "content-length", "content-range", "accept-ranges"):
                 if key in hdrs:
                     handler.send_header(key.title(), hdrs[key])

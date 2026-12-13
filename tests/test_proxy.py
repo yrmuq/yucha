@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -271,6 +272,74 @@ class ProxyTests(unittest.TestCase):
             self.assertEqual(len(first_bytes) + len(rest), len(payload))
             self.assertEqual(first_bytes + rest, payload)
         finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join()
+
+    def test_paused_reader_on_cached_chunks_does_not_deadlock_seek(self):
+        import time as _time
+        from urllib.parse import urlsplit
+
+        total_len = CHUNK_SIZE * 10
+        payload = (b"SEEKDEADLOCK0123" * ((total_len // 16) + 1))[:total_len]
+
+        class RangeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hdr = self.headers.get("Range") or "bytes=0-"
+                s_str, e_str = hdr.split("=", 1)[1].split("-", 1)
+                start = int(s_str)
+                end = min(int(e_str) if e_str else total_len - 1, total_len - 1)
+                body = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+        proxy = StreamProxyServer()
+        proxy.start()
+        paused_sock = None
+        try:
+            media_url = proxy.register(f"http://127.0.0.1:{upstream.server_port}/audio.webm")
+            proxy.prewarm_urls([media_url], chunks=6)
+            entry = proxy._entry_for(media_url)
+            deadline = _time.monotonic() + 5.0
+            while _time.monotonic() < deadline:
+                with entry.lock:
+                    if len(entry.chunks) >= 4:
+                        break
+                _time.sleep(0.02)
+
+            parsed = urlsplit(media_url)
+            paused_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            paused_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            paused_sock.connect((parsed.hostname, parsed.port))
+            paused_sock.sendall(
+                f"GET {parsed.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n".encode("ascii")
+            )
+            # Read just the response headers + tiny prefix, then leave socket open & full (mimics paused ffmpeg).
+            paused_sock.recv(4096)
+            _time.sleep(0.2)
+
+            seek_req = urllib.request.Request(media_url, headers={"Range": "bytes=5921-10016"})
+            with urllib.request.urlopen(seek_req, timeout=2) as seek_resp:
+                self.assertEqual(seek_resp.status, 206)
+                self.assertEqual(seek_resp.headers.get("Connection"), "close")
+                self.assertEqual(seek_resp.read(), payload[5921:10017])
+        finally:
+            if paused_sock is not None:
+                try:
+                    paused_sock.close()
+                except OSError:
+                    pass
             proxy.stop()
             upstream.shutdown()
             upstream.server_close()
