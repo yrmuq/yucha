@@ -210,18 +210,28 @@ class Picture(QOpenGLWidget):
                 self.mpv["user-data/yucha/proxy-port"] = str(proxy_port)
             except Exception as exc:
                 diag.log("engine", "set user-data proxy-port failed", err=exc)
+        stream_loaded = False
         if STREAM_SCRIPT.is_file():
             self.mpv.command("load-script", str(STREAM_SCRIPT))
+            stream_loaded = True
         # "script" is only a command-line alias. libmpv does not accept it
         # as an option, and the player quit before the window opened.
         self.mpv.command("load-script", str(SCRIPT))
         if hasattr(self, "_state_lock"):
             self._observe_properties()
+        hook_ready = False
         for _ in range(50):
-            if self.ipc_path.exists():
+            if stream_loaded and not hook_ready:
+                try:
+                    hook_ready = bool(self.mpv["user-data/yucha/hook-ready"])
+                except Exception:
+                    hook_ready = False
+            if self.ipc_path.exists() and (not stream_loaded or hook_ready):
                 return
             time.sleep(0.02)
-        raise RuntimeError("mpv did not open its control socket")
+        if not self.ipc_path.exists():
+            raise RuntimeError("mpv did not open its control socket")
+        diag.log("engine", "yucha_stream hook did not signal ready within 1s")
 
     def _addr(self, _ctx, name):
         gl = self.context()

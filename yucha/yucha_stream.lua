@@ -132,3 +132,6 @@ mp.add_hook("on_preloaded", 10, function()
         chapters_pending = nil
     end
 end)
+
+mp.set_property_native("user-data/yucha/hook-ready", true)
+msg.info("yucha_stream: ready port=" .. tostring(resolve_port()))

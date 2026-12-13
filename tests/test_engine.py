@@ -216,15 +216,17 @@ class EngineTests(unittest.TestCase):
         port = proxy.start()
         try:
             with tempfile.TemporaryDirectory() as runtime, patch.dict(os.environ, {"XDG_CONFIG_HOME": runtime}):
+                from yucha.diagnostics import diag
+
                 engine = SimpleNamespace(
                     ipc_path=Path(runtime) / "mpv.sock",
                     _on_log=_player_log,
                     _proxy_port=port,
                 )
+                diag.set_enabled(True)
                 Picture._start_engine(engine)
                 player = engine.mpv
                 try:
-                    Picture.set_debug_mode(engine, True)
                     player.vo, player.ao, player.hwdec = "null", "null", "no"
                     player.pause = True
                     settled = threading.Event()
@@ -246,7 +248,7 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
                     self.assertIn("/video.y4m", media_requests)
                 finally:
-                    Picture.set_debug_mode(engine, False)
+                    diag.set_enabled(False)
                     player.terminate()
         finally:
             proxy.stop()
