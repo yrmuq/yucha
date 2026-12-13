@@ -26,8 +26,8 @@ from syncplay.server import SyncFactory
 from yucha.player_ui import PlayerUI, room_file_notes
 from yucha.session import RoomClient
 from yucha.youtube import (
-    audio_tracks, cookie_file, detected_browsers, extract_youtube_cookies, has_account_cookies,
-    playback_options, quality_label,
+    YouTubeResolver, audio_tracks, build_edl_payload, cookie_file, detected_browsers,
+    extract_youtube_cookies, has_account_cookies, playback_options, quality_label,
     quality_tracks, save_cookies, subtitle_tracks, video_url, youtube_format,
 )
 
@@ -229,3 +229,47 @@ class YouTubeTests(unittest.TestCase):
         self.assertEqual(person["file"], "")
         self.assertIsNone(person["size"])
         self.assertIsNone(person["duration"])
+
+    def test_edl_builder_and_warm_resolver_cache_and_proxy_streams(self):
+        from yucha.ytdl import PlaybackYDL
+
+        url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        info = {
+            "webpage_url": url,
+            "title": "Warm Video",
+            "duration": 42,
+            "formats": [
+                {"format_id": "140", "url": "https://cdn.example.test/audio", "ext": "m4a",
+                 "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128, "asr": 44100},
+                {"format_id": "247", "url": "https://cdn.example.test/720", "ext": "webm",
+                 "vcodec": "vp9", "acodec": "none", "width": 1280, "height": 720, "fps": 30, "vbr": 1200},
+            ],
+            "requested_formats": [{"format_id": "247"}, {"format_id": "140"}],
+            "requested_subtitles": {"en": {"ext": "vtt", "url": "https://cdn.example.test/sub.vtt"}},
+            "chapters": [{"start_time": 0, "title": "Intro"}],
+        }
+        registered = []
+        payload = build_edl_payload(
+            info,
+            register_stream_fn=lambda target, _h: registered.append(target) or f"http://127.0.0.1:9999/{len(registered)}",
+        )
+        self.assertIsNotNone(payload)
+        self.assertTrue(payload["edl"].startswith("edl://"))
+        self.assertIn("http://127.0.0.1:9999/1", payload["edl"])
+        self.assertIn("flags=default", payload["edl"])
+        self.assertEqual(payload["subtitles"][0]["lang"], "en")
+        self.assertEqual(payload["chapters"], [{"time": 0.0, "title": "Intro"}])
+
+        titles = []
+        resolver = YouTubeResolver(register_stream_fn=lambda u, _h: u)
+        try:
+            with patch.object(PlaybackYDL, "extract_info", return_value=info) as extract:
+                fut = resolver.prefetch(url, on_title=lambda u, t: titles.append((u, t)))
+                result = fut.result(timeout=5)
+                self.assertEqual(result["title"], "Warm Video")
+                self.assertEqual(titles, [(url, "Warm Video")])
+                again = resolver.resolve_payload(url, timeout=5)
+                self.assertEqual(again["edl"], result["edl"])
+                extract.assert_called_once()
+        finally:
+            resolver.shutdown()

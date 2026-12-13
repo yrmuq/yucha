@@ -1,0 +1,100 @@
+-- Pre-load hook for yucha: serve pre-resolved / local-Range-proxied YouTube streams
+-- directly from yucha's in-process resolver before ytdl_hook spawns a cold subprocess.
+local utils = require 'mp.utils'
+local msg = require 'mp.msg'
+
+local function is_youtube(url)
+    if not url:find("^https?://") then
+        return false
+    end
+    local host = url:match("^https?://([^/:?#]+)")
+    if not host then
+        return false
+    end
+    host = host:lower()
+    return host == "youtu.be"
+        or host == "youtube.com"
+        or host == "www.youtube.com"
+        or host == "m.youtube.com"
+        or host == "music.youtube.com"
+end
+
+local function fetch_resolved(url)
+    local raw = mp.get_property("user-data/yucha/resolved", "")
+    if raw ~= "" then
+        local data = utils.parse_json(raw)
+        if type(data) == "table" and data.url == url then
+            mp.del_property("user-data/yucha/resolved")
+            return data
+        end
+    end
+
+    local port = mp.get_property("user-data/yucha/proxy-port", "")
+    if port == "" then
+        return nil
+    end
+
+    local endpoint = "http://127.0.0.1:" .. port .. "/resolve?url="
+    local encoded = url:gsub("([^%w%-_%.~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end)
+    local res = mp.command_native({
+        _name = "subprocess",
+        args = {"curl", "-fsS", "--max-time", "25", endpoint .. encoded},
+        capture_stdout = true,
+        capture_stderr = true,
+    })
+    if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
+        return nil
+    end
+    local data = utils.parse_json(res.stdout)
+    if type(data) ~= "table" then
+        return nil
+    end
+    return data
+end
+
+local chapters_pending = nil
+
+mp.add_hook("on_load", 5, function()
+    chapters_pending = nil
+    local url = mp.get_property("stream-open-filename", "")
+    if not is_youtube(url) then
+        return
+    end
+    local data = fetch_resolved(url)
+    if not data then
+        return
+    end
+    if data.abort then
+        msg.error(data.error or "YouTube load failed")
+        mp.set_property("stream-open-filename", "memory://")
+        return
+    end
+    if not data.edl or data.edl == "" then
+        return
+    end
+
+    msg.verbose("yucha: using pre-resolved stream")
+    mp.set_property("stream-open-filename", data.edl)
+    if data.title and data.title ~= "" and mp.get_property("force-media-title", "") == "" then
+        mp.set_property("file-local-options/force-media-title", data.title)
+    end
+    if type(data.subtitles) == "table" then
+        for _, sub in ipairs(data.subtitles) do
+            if sub.edl and sub.edl ~= "" then
+                mp.commandv("sub-add", sub.edl, "auto", sub.title or "", sub.lang or "-")
+            end
+        end
+    end
+    if type(data.chapters) == "table" and #data.chapters > 0 then
+        chapters_pending = data.chapters
+    end
+end)
+
+mp.add_hook("on_preloaded", 10, function()
+    if chapters_pending ~= nil then
+        mp.set_property_native("chapter-list", chapters_pending)
+        chapters_pending = nil
+    end
+end)

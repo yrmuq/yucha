@@ -20,6 +20,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSiz
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QConicalGradient,
     QCursor,
     QDesktopServices,
     QFont,
@@ -33,6 +34,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QRadialGradient,
     QShortcut,
 )
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -76,6 +78,10 @@ from yucha.configstore import DEFAULTS, YOUTUBE_QUALITIES, dev_settings, font_na
 from yucha.engine import Picture
 from yucha.i18n import languages, tr, tr_error, trf
 from yucha.player_ui import replace_seek_toast, room_file_notes
+from yucha.proxy import (
+    PROXY_MODES, default_proxy_settings, download_core, find_core,
+    load_proxy_settings, parse_proxy_link,
+)
 from yucha.system import Notifier, SleepInhibit, join_line, people_joined, show_window_menu
 from yucha.youtube import (
     audio_tracks, cookie_file, detected_browsers, extract_youtube_cookies, has_account_cookies,
@@ -2120,24 +2126,30 @@ class ColorDisc(QWidget):
         scale = 2
         image = QImage(size * scale, size * scale, QImage.Format.Format_ARGB32_Premultiplied)
         image.fill(Qt.GlobalColor.transparent)
-        center = size * scale / 2
+        center = size * scale / 2.0
         radius = self._radius * scale
-        for y in range(size * scale):
-            for x in range(size * scale):
-                dx = x - center
-                dy = y - center
-                dist = math.hypot(dx, dy)
-                if dist > radius + 0.5:
-                    continue
-                used = min(dist, radius)
-                factor = used / dist if dist else 0
-                rgb = wheel_rgb(dx * factor, dy * factor, radius)
-                if rgb is None:
-                    continue
-                color = QColor(*rgb)
-                if dist > radius - 1.5:
-                    color.setAlphaF(max(0.0, (radius + 0.5 - dist) / 2.0))
-                image.setPixelColor(x, y, color)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        clip = QPainterPath()
+        clip.addEllipse(QPointF(center, center), radius, radius)
+        painter.setClipPath(clip)
+        hue_grad = QConicalGradient(QPointF(center, center), 0.0)
+        for stop, rgb in (
+            (0.0, (255, 0, 0)),
+            (1.0 / 6.0, (255, 0, 255)),
+            (2.0 / 6.0, (0, 0, 255)),
+            (3.0 / 6.0, (0, 255, 255)),
+            (4.0 / 6.0, (0, 255, 0)),
+            (5.0 / 6.0, (255, 255, 0)),
+            (1.0, (255, 0, 0)),
+        ):
+            hue_grad.setColorAt(stop, QColor(*rgb))
+        painter.fillRect(image.rect(), hue_grad)
+        sat_grad = QRadialGradient(QPointF(center, center), radius)
+        sat_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
+        sat_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(image.rect(), sat_grad)
+        painter.end()
         self._image = image
         return image
 
@@ -2483,6 +2495,190 @@ class YouTubeConnect(QDialog):
         self.status.setText(tr(135))
 
 
+class ProxyConnect(QDialog):
+    core_done = Signal(str, str)
+    saved = Signal(dict)
+
+    def __init__(self, proxy_manager=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr(178))
+        self._manager = proxy_manager
+        current = dict(proxy_manager.settings) if proxy_manager is not None else load_proxy_settings()
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.enabled_box = BoxCheck()
+        self.enabled_box.setChecked(bool(current.get("enabled")))
+        look_theme = "dark"
+        accent = "#9A3A52"
+        if parent is not None and hasattr(parent, "app"):
+            app_cfg = parent.app.store.data["appearance"]
+            look_theme = _shown_theme(app_cfg.get("theme"))
+            accent = app_cfg.get("accentColor") or accent
+        pal = _palette(look_theme, accent)
+        self.enabled_box.set_colors(pal["field"], pal["border"], pal["on_fg"], pal["accent"])
+        form.addRow(tr(180), self.enabled_box)
+
+        self.mode = QComboBox()
+        self.mode.addItem("Xray (VLESS Reality / XHTTP / VMess / Trojan / SS)", "xray")
+        self.mode.addItem("sing-box (VLESS / Hysteria2 / TUIC / Reality)", "singbox")
+        self.mode.addItem(tr(194), "manual")
+        mode_idx = self.mode.findData(current.get("mode") if current.get("mode") in PROXY_MODES else "xray")
+        self.mode.setCurrentIndex(max(0, mode_idx))
+        form.addRow(tr(181), self.mode)
+
+        self.link = QLineEdit(str(current.get("link") or ""))
+        self.link.setPlaceholderText("vless://... | vmess://... | trojan://... | ss://... | hy2://... | tuic://...")
+        form.addRow(tr(182), self.link)
+
+        self.detected = QLabel("")
+        self.detected.setObjectName("muted")
+        self.detected.setWordWrap(True)
+        form.addRow("", self.detected)
+
+        self.raw_config = QTextEdit()
+        self.raw_config.setPlainText(str(current.get("rawConfig") or ""))
+        self.raw_config.setPlaceholderText("{ ... }")
+        self.raw_config.setFixedHeight(96)
+        form.addRow(tr(183), self.raw_config)
+
+        self.manual_url = QLineEdit(str(current.get("manualUrl") or ""))
+        self.manual_url.setPlaceholderText("socks5://127.0.0.1:1080")
+        form.addRow(tr(184), self.manual_url)
+
+        core_row = QHBoxLayout()
+        self.binary_path = QLineEdit(str(current.get("binaryPath") or ""))
+        self.binary_path.setPlaceholderText(tr(127))
+        self.browse_core = QPushButton("…")
+        self.browse_core.setAutoDefault(False)
+        self.browse_core.clicked.connect(self._choose_core)
+        self.download_btn = QPushButton(tr(186))
+        self.download_btn.setAutoDefault(False)
+        self.download_btn.clicked.connect(self._download_core)
+        core_row.addWidget(self.binary_path, 1)
+        core_row.addWidget(self.browse_core)
+        core_row.addWidget(self.download_btn)
+        self._core_host = QWidget()
+        self._core_host.setLayout(core_row)
+        core_row.setContentsMargins(0, 0, 0, 0)
+        form.addRow(tr(185), self._core_host)
+
+        self.syncplay_box = BoxCheck()
+        self.syncplay_box.setChecked(bool(current.get("routeSyncplay")))
+        self.syncplay_box.set_colors(pal["field"], pal["border"], pal["on_fg"], pal["accent"])
+        form.addRow(tr(189), self.syncplay_box)
+
+        layout.addLayout(form)
+        self._form = form
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        self.apply_btn = QPushButton(tr(21))
+        self.apply_btn.setDefault(True)
+        self.apply_btn.clicked.connect(self._save)
+        close = QPushButton(tr(140))
+        close.setAutoDefault(False)
+        close.clicked.connect(self.reject)
+        buttons.addWidget(self.apply_btn, 1)
+        buttons.addWidget(close, 1)
+        layout.addLayout(buttons)
+
+        self.mode.currentIndexChanged.connect(lambda _i: self._sync_fields())
+        self.link.textChanged.connect(lambda _t: self._update_detected())
+        self.core_done.connect(self._on_core_downloaded)
+        self._sync_fields()
+        self._update_detected()
+        self._show_initial_status()
+        self.resize(520, self.sizeHint().height())
+
+    def _show_initial_status(self):
+        if self._manager is None:
+            return
+        state, text, _url = self._manager.status()
+        if state == "off":
+            self.status.setText(tr(192))
+        else:
+            self.status.setText(text)
+
+    def _sync_fields(self):
+        kind = self.mode.currentData()
+        is_manual = kind == "manual"
+        for widget in (self.link, self.raw_config, self._core_host):
+            widget.setEnabled(not is_manual)
+        self.manual_url.setEnabled(is_manual)
+        if not is_manual and not self.binary_path.text().strip():
+            found = find_core(kind)
+            if found:
+                self.binary_path.setPlaceholderText(found)
+            else:
+                self.binary_path.setPlaceholderText(tr(127))
+
+    def _update_detected(self):
+        text = self.link.text().strip()
+        if not text:
+            self.detected.setText("")
+            return
+        try:
+            info = parse_proxy_link(text)
+            self.detected.setText(trf(195, info["summary"]))
+        except ValueError:
+            self.detected.setText(tr_error(175))
+
+    def _choose_core(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr(193))
+        if path:
+            self.binary_path.setText(path)
+
+    def _download_core(self):
+        kind = self.mode.currentData()
+        if kind not in ("xray", "singbox"):
+            return
+        self.status.setText(tr(187))
+        self.download_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        threading.Thread(target=self._download_worker, args=(kind,), daemon=True).start()
+
+    def _download_worker(self, kind):
+        try:
+            path = download_core(kind)
+            err = ""
+        except Exception as exc:
+            path = ""
+            err = str(exc)
+        try:
+            self.core_done.emit(path, err)
+        except RuntimeError:
+            pass
+
+    def _on_core_downloaded(self, path, err):
+        self.download_btn.setEnabled(True)
+        self.apply_btn.setEnabled(True)
+        if err:
+            self.status.setText(tr_error(176, err))
+            return
+        self.binary_path.setText(path)
+        self.status.setText(trf(188, path))
+
+    def settings_dict(self):
+        return {
+            "enabled": self.enabled_box.isChecked(),
+            "mode": self.mode.currentData() or "xray",
+            "link": self.link.text().strip(),
+            "rawConfig": self.raw_config.toPlainText().strip(),
+            "manualUrl": self.manual_url.text().strip(),
+            "binaryPath": self.binary_path.text().strip(),
+            "routeSyncplay": self.syncplay_box.isChecked(),
+        }
+
+    def _save(self):
+        self.saved.emit(self.settings_dict())
+        self.accept()
+
+
 class SettingsDialog(QDialog):
     release_text = Signal(str)
 
@@ -2660,6 +2856,9 @@ class SettingsDialog(QDialog):
         self.youtube_connect = QPushButton(tr(124))
         self.youtube_connect.clicked.connect(self._connect_youtube)
         room_box.addWidget(self.youtube_connect)
+        self.proxy_connect = QPushButton(tr(178))
+        self.proxy_connect.clicked.connect(self._connect_proxy)
+        room_box.addWidget(self.proxy_connect)
         self._room_fields = (self.host, self.port, self.name, self.password, self.room_name)
         self._room_editing = False
         self._apply_room_lock()
@@ -3707,11 +3906,27 @@ class SettingsDialog(QDialog):
 
     def _connect_youtube(self):
         dialog = YouTubeConnect(self)
-        dialog.changed.connect(lambda: self.parent()._set("ytdl-raw-options", playback_options()))
+        proxy_mgr = getattr(self.parent().app, "proxy", None) if self.parent() is not None else None
+        proxy_url = proxy_mgr.active_url() if proxy_mgr is not None else ""
+        dialog.changed.connect(lambda: self._on_youtube_cookies_changed(proxy_url))
         try:
             dialog.exec()
         finally:
             dialog.deleteLater()
+
+    def _on_youtube_cookies_changed(self, proxy_url):
+        window = self.parent()
+        if window is None:
+            return
+        window._set("ytdl-raw-options", playback_options(proxy_url))
+        resolver = getattr(window.app, "resolver", None)
+        if resolver is not None:
+            resolver.invalidate()
+
+    def _connect_proxy(self):
+        window = self.parent()
+        if window is not None and hasattr(window, "_open_proxy"):
+            window._open_proxy(self)
 
     def _edit_room(self):
         window = self.parent()
@@ -3905,6 +4120,7 @@ class SettingsDialog(QDialog):
         self._cancel_button.setText(tr(44))
         self._connect.setText(tr(21))
         self.youtube_connect.setText(tr(124))
+        self.proxy_connect.setText(tr(178))
         self.reset_other.setText(tr(70))
         self.update_button.setText(tr(62))
         self.download_button.setText(tr(68))
@@ -4184,6 +4400,7 @@ class PipWindow(QWidget):
 
 class MainWindow(QMainWindow):
     release_ready = Signal()
+    youtubeTitleReady = Signal(str, str)
 
     def __init__(self, app):
         super().__init__()
@@ -4226,6 +4443,12 @@ class MainWindow(QMainWindow):
         self._quality_open = False
         self._stream = ("", "", 0)
         self._title_requests = {}
+        self._proxy_state = "off"
+        self._proxy_text = ""
+        proxy_mgr = getattr(app, "proxy", None)
+        if proxy_mgr is not None:
+            self._proxy_state, self._proxy_text, _ = proxy_mgr.status()
+        self.youtubeTitleReady.connect(self._rename_youtube)
         self._room_names = set()
         self._room_was_ready = False
         self._volume_flash = False
@@ -4271,8 +4494,10 @@ class MainWindow(QMainWindow):
         threading.Thread(target=self._release_worker, daemon=True).start()
 
     def _release_worker(self):
+        proxy_mgr = getattr(self.app, "proxy", None)
+        proxy_url = proxy_mgr.active_url() if proxy_mgr is not None else ""
         try:
-            found = fetch_newer_stable(__version__)
+            found = fetch_newer_stable(__version__, proxy_url=proxy_url)
             self._release = {"done": True, "version": found, "error": False}
         except Exception:
             self._release = {"done": True, "version": None, "error": True}
@@ -4297,7 +4522,12 @@ class MainWindow(QMainWindow):
         col = QVBoxLayout(column)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
-        self.video = Picture(self.app.runtime)
+        stream_proxy = getattr(self.app, "stream_proxy", None)
+        proxy_port = getattr(stream_proxy, "port", 0) if stream_proxy is not None else 0
+        try:
+            self.video = Picture(self.app.runtime, proxy_port=proxy_port)
+        except TypeError:
+            self.video = Picture(self.app.runtime)
         self.video.fullscreenRequested.connect(self._toggle_full)
         self.video.volumeChanged.connect(self._show_volume)
         self.video.arrowPressed.connect(self._on_arrow)
@@ -4472,6 +4702,24 @@ class MainWindow(QMainWindow):
         inside.addWidget(self.banner_text)
         inside.addStretch(1)
         inside.addWidget(self.banner_dot)
+        self.proxy_banner = ClickBox()
+        self.proxy_banner.setObjectName("banner")
+        self.proxy_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.proxy_banner.setAutoFillBackground(True)
+        self.proxy_banner.setFixedHeight(44)
+        self.proxy_banner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.proxy_banner.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation, True)
+        self.proxy_banner.clicked.connect(self._open_proxy)
+        proxy_inside = QHBoxLayout(self.proxy_banner)
+        proxy_inside.setContentsMargins(12, 0, 12, 0)
+        proxy_inside.setSpacing(6)
+        self.proxy_banner_text = QLabel(tr(179))
+        self.proxy_banner_dot = QLabel("●")
+        self.proxy_banner_text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.proxy_banner_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        proxy_inside.addWidget(self.proxy_banner_text)
+        proxy_inside.addWidget(self.proxy_banner_dot)
+        self.proxy_banner.hide()
         self.gear = IconButton("gear")
         self.gear.setObjectName("panelicon")
         self.gear.clicked.connect(lambda: self._open_settings(1))
@@ -4482,6 +4730,7 @@ class MainWindow(QMainWindow):
         self.panel_home.clicked.connect(self._reset_panel_position)
         self.panel_home.hide()
         banner_row.addWidget(self.banner, 1)
+        banner_row.addWidget(self.proxy_banner)
         banner_row.addWidget(self.gear)
         banner_row.addWidget(self.panel_home)
         side.addLayout(banner_row)
@@ -4990,9 +5239,10 @@ class MainWindow(QMainWindow):
         self.panel_home.set_kind("arrow_left" if self._panel_left() else "arrow_right")
         if not self._dev.get("panel_drag", True):
             self._panel_pos = None
-        for widget in (self.banner, self.users_title, self.playlist_title, self.chat_title):
+        for widget in (self.banner, self.proxy_banner, self.users_title, self.playlist_title, self.chat_title):
             widget.setMouseTracking(True)
-            widget.setCursor(Qt.CursorShape.PointingHandCursor if widget is self.banner else Qt.CursorShape.ArrowCursor)
+            widget.setCursor(Qt.CursorShape.PointingHandCursor if widget in (self.banner, self.proxy_banner)
+                             else Qt.CursorShape.ArrowCursor)
         accent = appearance.get("accentColor")
         self.setStyleSheet(_stylesheet(theme, accent, self._face_paint(theme)) + self._chrome_css(theme))
         dev = _dev_values(appearance, self._dev)
@@ -5218,11 +5468,18 @@ class MainWindow(QMainWindow):
         self._apply_youtube_quality()
 
     def _apply_youtube_quality(self):
-        selected = youtube_format(self.app.store.data["appearance"].get("youtubeQuality"))
+        height = self.app.store.data["appearance"].get("youtubeQuality")
+        selected = youtube_format(height)
+        resolver = getattr(self.app, "resolver", None)
+        if resolver is not None:
+            resolver.set_quality(height)
         if self.ctl is not None:
             self._set("ytdl-format", selected)
         elif self.video.mpv is not None:
             self.video.mpv.ytdl_format = selected
+        proxy_mgr = getattr(self.app, "proxy", None)
+        if proxy_mgr is not None and self.ctl is not None:
+            self._set("ytdl-raw-options", playback_options(proxy_mgr.active_url()))
 
     def _apply_subtitles(self):
         if self.ctl is None:
@@ -5325,7 +5582,9 @@ class MainWindow(QMainWindow):
             self._grip = ("height", origin, self.chat.height())
         elif watched is self.panel and self._width_grip(local):
             self._grip = ("width", origin, self._panel_width)
-        elif self._dev.get("panel_drag", True) and watched in (self.panel, self.banner, self.users_title, self.playlist_title, self.chat_title):
+        elif self._dev.get("panel_drag", True) and watched in (
+                self.panel, self.banner, getattr(self, "proxy_banner", None),
+                self.users_title, self.playlist_title, self.chat_title):
             self._grip = ("move", origin, self.panel.pos(), watched)
         else:
             return False
@@ -5364,8 +5623,8 @@ class MainWindow(QMainWindow):
             elif grip[0] == "height":
                 self.app.store.data["appearance"]["dev"] = deepcopy(self._dev)
                 self.app.store.save()
-        elif click_banner and grip[0] == "move" and grip[3] is self.banner:
-            self.banner.clicked.emit()
+        elif click_banner and grip[0] == "move" and grip[3] in (self.banner, getattr(self, "proxy_banner", None)):
+            grip[3].clicked.emit()
 
     def _reset_panel_position(self):
         self._panel_pos = None
@@ -5795,6 +6054,10 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def _fetch_youtube_title(self, url):
+        resolver = getattr(self.app, "resolver", None)
+        if resolver is not None:
+            resolver.prefetch(url, on_title=self.youtubeTitleReady.emit)
+            return
         if url in self._title_requests:
             return
         query = urlencode({"url": url, "format": "json"})
@@ -5863,6 +6126,10 @@ class MainWindow(QMainWindow):
         self._pos_when = time.monotonic()
         self._arm_play = path if start else None
         self._hold_pause = None if start else path
+        resolver = getattr(self.app, "resolver", None)
+        if resolver is not None and video_url(path) and hasattr(self.video, "set_resolved"):
+            payload = resolver.get_cached_payload(path)
+            self.video.set_resolved(json.dumps(payload, ensure_ascii=False) if payload else "")
         client = getattr(self.app, "client", None)
         player = getattr(client, "_player", None) if client is not None else None
         if player is not None:
@@ -6151,7 +6418,20 @@ class MainWindow(QMainWindow):
         })
         self._refresh_banner()
 
+    def _open_proxy(self, parent=None):
+        proxy_mgr = getattr(self.app, "proxy", None)
+        dialog = ProxyConnect(proxy_mgr, parent or self)
+        dialog.saved.connect(lambda settings: self.app.on_command({"c": "proxy", "settings": settings}))
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _get(self, name):
+        if hasattr(self.video, "cached"):
+            hit, value = self.video.cached(name)
+            if hit:
+                return value
         if not self.ctl:
             return None
         try:
@@ -6215,6 +6495,21 @@ class MainWindow(QMainWindow):
                 self._add_chat("", event.get("text") or "")
             elif kind == "users":
                 self._on_users(event)
+            elif kind == "proxy":
+                self._on_proxy(event)
+            elif kind == "youtube-error":
+                if event.get("auth"):
+                    self._youtube_auth_required()
+                elif event.get("detail"):
+                    self._youtube_load_failed(event["detail"])
+
+    def _on_proxy(self, event):
+        self._proxy_state = event.get("state") or "off"
+        self._proxy_text = event.get("text") or ""
+        proxy_mgr = getattr(self.app, "proxy", None)
+        if proxy_mgr is not None and self.ctl is not None:
+            self._set("ytdl-raw-options", playback_options(proxy_mgr.active_url()))
+        self._refresh_banner()
 
     def _on_conn(self, event):
         state = event.get("state") or ""
@@ -6272,8 +6567,25 @@ class MainWindow(QMainWindow):
             color, max(1, size)
         ))
         self.banner_dot.setStyleSheet("color: {}; background: transparent;".format(color))
+        self._refresh_proxy_banner()
         self.reconnect.setVisible(bool(self._failed and self._configured()))
         self._fit_playlist()
+
+    def _refresh_proxy_banner(self):
+        if not hasattr(self, "proxy_banner"):
+            return
+        state = getattr(self, "_proxy_state", "off")
+        if state == "off":
+            self.proxy_banner.hide()
+            return
+        color = "#3EAD62" if state == "connected" else "#D6B23A" if state == "connecting" else "#C4453C"
+        self.proxy_banner_text.setText(tr(179))
+        self.proxy_banner_text.setStyleSheet("color: {}; font-size: {}pt; background: transparent;".format(
+            color, max(1, self.font().pointSize() - 1)
+        ))
+        self.proxy_banner_dot.setStyleSheet("color: {}; background: transparent;".format(color))
+        self.proxy_banner.setToolTip(self._proxy_text or tr(179))
+        self.proxy_banner.show()
 
     def _on_users(self, event):
         now = time.monotonic()

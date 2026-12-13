@@ -15,7 +15,10 @@ from yucha.bridge import Bridge
 from yucha.configstore import ConfigStore, bounded_int, dev_settings, font_name, hex_color, port_number, runtime_dir, youtube_quality
 from yucha.i18n import languages, tr_error, use
 from yucha.player_ui import PlayerUI
+from yucha.proxy import ProxyManager
 from yucha.session import launch_player, make_client, submit_login
+from yucha.stream_proxy import StreamProxyServer
+from yucha.youtube import YouTubeResolver
 
 
 class App(object):
@@ -27,6 +30,35 @@ class App(object):
         self.ui = PlayerUI(self.bridge)
         self.client = make_client(self.ui, self.store)
         self.ui.addClient(self.client)
+        self.proxy = ProxyManager(on_change=self._on_proxy_status)
+        self.stream_proxy = StreamProxyServer(proxy_getter=self.proxy.active_url)
+        self.resolver = YouTubeResolver(
+            register_stream_fn=self.stream_proxy.register,
+            proxy_getter=self.proxy.active_url,
+            on_error=self._on_youtube_error,
+        )
+        self.resolver.set_quality(self.store.data["appearance"].get("youtubeQuality"))
+        self.stream_proxy.set_resolver(self.resolver)
+        self.stream_proxy.start()
+        self.proxy.start_if_enabled()
+        self.client._proxy_spec = self.proxy.syncplay_proxy()
+
+    def _on_proxy_status(self, state, text):
+        self.client._proxy_spec = self.proxy.syncplay_proxy()
+        self.bridge.emit({"e": "proxy", "state": state, "text": text})
+
+    def _on_youtube_error(self, url, detail, auth_required):
+        self.bridge.emit({
+            "e": "youtube-error",
+            "url": url,
+            "detail": detail,
+            "auth": bool(auth_required),
+        })
+
+    def shutdown(self):
+        self.resolver.shutdown()
+        self.stream_proxy.stop()
+        self.proxy.stop()
 
     def boot(self):
         if self.store.has_connection():
@@ -147,7 +179,22 @@ class App(object):
             self.client._config["pauseOnLeave"] = True
             self.client._config["fastforwardOnDesync"] = appearance["fastforwardOnDesync"]
             self.client._config["slowOnDesync"] = appearance["slowOnDesync"]
+            self.resolver.set_quality(appearance["youtubeQuality"])
             self.store.save()
+        elif kind == "proxy":
+            previous_sync = self.proxy.syncplay_proxy()
+            self.proxy.apply(command.get("settings") or {})
+            self.resolver.invalidate()
+            self.stream_proxy.clear_streams()
+            new_sync = self.proxy.syncplay_proxy()
+            self.client._proxy_spec = new_sync
+            if new_sync != previous_sync and self.client._running and self.store.has_connection():
+                reactor.callFromThread(self._reconnect_for_proxy)
+
+    def _reconnect_for_proxy(self):
+        if self.client._running:
+            self.client.stop(True)
+        self._connect_saved()
 
 def main():
     from pathlib import Path
@@ -218,6 +265,8 @@ def main():
     finally:
         timer.stop()
         bridge.stop()
+        if hasattr(app, "shutdown"):
+            app.shutdown()
         if reactor.running:
             reactor.stop()
             # Process shutdown after Qt's timer stops so Twisted joins its DNS workers.

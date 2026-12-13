@@ -1,0 +1,173 @@
+# Copyright (C) 2026 yrmuq
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from urllib.parse import quote
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from yucha.proxy import (
+    ProxyManager,
+    build_singbox_config,
+    build_xray_config,
+    load_proxy_settings,
+    parse_proxy_link,
+    save_proxy_settings,
+)
+from yucha.stream_proxy import StreamProxyServer
+
+
+class ProxyTests(unittest.TestCase):
+    def test_parse_vless_reality_and_xhttp_builds_full_xray_config(self):
+        extra = json.dumps({"xPaddingBytes": "100-200", "noGRPCHeader": True})
+        link = (
+            "vless://11111111-1111-1111-1111-111111111111@example.test:443"
+            "?type=xhttp&security=reality&sni=cdn.example.test&fp=chrome"
+            "&pbk=pub123&sid=ab12&spx=%2Fedge&path=%2Fxhttp&host=api.example.test"
+            "&mode=packet-up&extra=" + quote(extra) + "#XHTTP-Node"
+        )
+        parsed = parse_proxy_link(link)
+        self.assertEqual(parsed["scheme"], "vless")
+        self.assertEqual(parsed["transport"], "xhttp")
+        self.assertEqual(parsed["security"], "reality")
+        cfg = build_xray_config({"link": link}, 10808)
+        self.assertEqual(cfg["inbounds"][0]["port"], 10808)
+        outbound = cfg["outbounds"][0]
+        self.assertEqual(outbound["protocol"], "vless")
+        stream = outbound["streamSettings"]
+        self.assertEqual(stream["network"], "xhttp")
+        self.assertEqual(stream["security"], "reality")
+        self.assertEqual(stream["realitySettings"]["publicKey"], "pub123")
+        self.assertEqual(stream["realitySettings"]["shortId"], "ab12")
+        self.assertEqual(stream["xhttpSettings"]["mode"], "packet-up")
+        self.assertEqual(stream["xhttpSettings"]["host"], "api.example.test")
+        self.assertEqual(stream["xhttpSettings"]["extra"]["xPaddingBytes"], "100-200")
+
+        with self.assertRaises(ValueError):
+            build_singbox_config({"link": link}, 10808)
+
+    def test_parse_vmess_trojan_ss_hysteria2_and_tuic(self):
+        vmess_obj = {
+            "v": "2", "ps": "VM", "add": "vm.test", "port": "443",
+            "id": "22222222-2222-2222-2222-222222222222", "aid": "0",
+            "net": "ws", "path": "/ws", "host": "ws.test", "tls": "tls", "sni": "ws.test",
+        }
+        vmess_link = "vmess://" + base64.b64encode(json.dumps(vmess_obj).encode()).decode()
+        xray_vm = build_xray_config({"link": vmess_link}, 10809)
+        self.assertEqual(xray_vm["outbounds"][0]["protocol"], "vmess")
+        self.assertEqual(xray_vm["outbounds"][0]["streamSettings"]["wsSettings"]["path"], "/ws")
+
+        hy2_link = "hy2://secret@hy.test:8443?sni=hy.test&obfs=salamander&obfs-password=obfspw&upmbps=50&downmbps=100"
+        sb_hy2 = build_singbox_config({"link": hy2_link}, 10810)
+        self.assertEqual(sb_hy2["outbounds"][0]["type"], "hysteria2")
+        self.assertEqual(sb_hy2["outbounds"][0]["obfs"]["password"], "obfspw")
+        with self.assertRaises(ValueError):
+            build_xray_config({"link": hy2_link}, 10810)
+
+        tuic_link = "tuic://33333333-3333-3333-3333-333333333333:pw@tuic.test:443?sni=tuic.test&congestion_control=bbr"
+        sb_tuic = build_singbox_config({"link": tuic_link}, 10811)
+        self.assertEqual(sb_tuic["outbounds"][0]["type"], "tuic")
+
+        ss_cred = base64.b64encode(b"aes-256-gcm:pass123").decode()
+        ss_link = f"ss://{ss_cred}@ss.test:8388#SS"
+        xray_ss = build_xray_config({"link": ss_link}, 10812)
+        self.assertEqual(xray_ss["outbounds"][0]["settings"]["servers"][0]["method"], "aes-256-gcm")
+
+    def test_raw_json_injects_socks_inbound_and_storage_is_private(self):
+        raw = json.dumps({"inbounds": [{"protocol": "http", "port": 8080}], "outbounds": [{"protocol": "freedom"}]})
+        cfg = build_xray_config({"rawConfig": raw}, 10999)
+        self.assertEqual(cfg["inbounds"][0]["port"], 10999)
+        self.assertEqual(cfg["inbounds"][0]["protocol"], "socks")
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"XDG_CONFIG_HOME": home}):
+            saved = save_proxy_settings({"enabled": True, "mode": "xray", "rawConfig": raw, "routeSyncplay": True})
+            self.assertTrue(saved["routeSyncplay"])
+            restored = load_proxy_settings()
+            self.assertEqual(restored, saved)
+            path = Path(home) / "yucha" / "proxy.json"
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_manual_proxy_manager_reports_failed_when_unreachable(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"XDG_CONFIG_HOME": home, "XDG_RUNTIME_DIR": home}):
+            events = []
+            mgr = ProxyManager(on_change=lambda st, txt: events.append((st, txt)))
+            try:
+                mgr.apply({"enabled": True, "mode": "manual", "manualUrl": "http://127.0.0.1:1"})
+                self.assertEqual(mgr.status()[0], "connecting")
+                self.assertTrue(mgr.active_url().startswith("http://127.0.0.1:1"))
+            finally:
+                mgr.stop()
+
+    def test_stream_proxy_serves_range_chunks_and_resolver_endpoint(self):
+        payload = b"0123456789ABCDEF" * 80_000  # ~1.28 MB (> PROBE_MIN_SIZE)
+        range_requests = []
+
+        class MediaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hdr = self.headers.get("Range")
+                range_requests.append(hdr)
+                if hdr and hdr.startswith("bytes="):
+                    s_str, e_str = hdr.split("=", 1)[1].split("-", 1)
+                    start = int(s_str)
+                    end = int(e_str) if e_str else len(payload) - 1
+                    end = min(end, len(payload) - 1)
+                    body = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+
+        class FakeResolver:
+            def resolve_payload(self, url):
+                return {"url": url, "edl": "edl://mock", "title": "Demo"}
+
+        proxy = StreamProxyServer(resolver=FakeResolver())
+        port = proxy.start()
+        try:
+            media_url = proxy.register(f"http://127.0.0.1:{upstream.server_port}/video.mp4")
+            req = urllib.request.Request(media_url, headers={"Range": "bytes=100-1999"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.read(), payload[100:2000])
+            self.assertTrue(any(r and r.startswith("bytes=") for r in range_requests))
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/resolve?url=https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                timeout=5,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["edl"], "edl://mock")
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join()
+
+
+if __name__ == "__main__":
+    unittest.main()

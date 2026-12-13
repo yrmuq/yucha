@@ -33,7 +33,7 @@ from yucha.bridge import Bridge
 from yucha.player_ui import PlayerUI
 from yucha.configstore import DEFAULTS, ConfigStore
 from yucha import __version__, i18n
-from yucha.window import EdgeScroll, MainWindow, SettingsDialog, StarPassword, YouTubeConnect, _palette
+from yucha.window import ColorDisc, EdgeScroll, MainWindow, ProxyConnect, SettingsDialog, StarPassword, YouTubeConnect, _palette
 from yucha.youtube import cookie_file
 
 
@@ -2178,6 +2178,45 @@ class WindowTests(unittest.TestCase):
                                    {"name": "other", "ready": False, "file": ""}]})
         self.assertEqual(window._me(), "me2")
         self.assertTrue(window.ready.isChecked())
+
+    def test_proxy_banner_shows_status_colors_and_connect_proxy_button_sits_under_youtube(self):
+        window = self.window
+        window.show()
+        window.set_panel(True)
+        self.assertTrue(window.proxy_banner.isHidden())
+        for state, expected_color in (("connecting", "#D6B23A"), ("connected", "#3EAD62"), ("failed", "#C4453C")):
+            window._on_proxy({"state": state, "text": state})
+            self.assertFalse(window.proxy_banner.isHidden())
+            self.assertIn(expected_color, window.proxy_banner_dot.styleSheet())
+        window._on_proxy({"state": "off", "text": ""})
+        self.assertTrue(window.proxy_banner.isHidden())
+
+        dialog = self.dialog()
+        self.assertLess(dialog.youtube_connect.y(), dialog.proxy_connect.y())
+        dialog.reject()
+
+        proxy_dlg = ProxyConnect(None, window)
+        proxy_dlg.enabled_box.setChecked(True)
+        proxy_dlg.mode.setCurrentIndex(proxy_dlg.mode.findData("xray"))
+        proxy_dlg.link.setText(
+            "vless://11111111-1111-1111-1111-111111111111@example.test:443"
+            "?type=xhttp&security=reality&pbk=pub&sid=12#Demo"
+        )
+        self.assertIn("VLESS · XHTTP · Reality", proxy_dlg.detected.text())
+        saved = []
+        proxy_dlg.saved.connect(saved.append)
+        proxy_dlg._save()
+        self.assertTrue(saved[0]["enabled"])
+        self.assertEqual(saved[0]["mode"], "xray")
+        proxy_dlg.deleteLater()
+
+    def test_color_disc_and_observed_property_cache(self):
+        disc = ColorDisc("#FFFFFF")
+        bitmap = disc._bitmap()
+        self.assertEqual(bitmap.width(), 440)
+        window = self.window
+        window.video.cached = lambda name: (True, "cached-val") if name == "media-title" else (False, None)
+        self.assertEqual(window._get("media-title"), "cached-val")
 
 
 if __name__ == "__main__":

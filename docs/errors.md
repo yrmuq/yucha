@@ -20,4 +20,8 @@
 | YUCHA-171 | The desktop file transfer portal returned no accessible paths for the drop. |
 | YUCHA-172 | A video selected to complete a drop is missing or unreadable. |
 | YUCHA-173 | The YouTube stream extractor failed to resolve the video. |
+| YUCHA-174 | The selected proxy core binary could not be found or executed. |
+| YUCHA-175 | The proxy share link or JSON configuration is invalid or unsupported. |
+| YUCHA-176 | Downloading the proxy core release failed or failed checksum verification. |
+| YUCHA-177 | The proxy failed to start or accept local connections. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

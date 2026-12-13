@@ -7,6 +7,7 @@ them: into the widget's framebuffer."""
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,6 +22,13 @@ from yucha.youtube import playback_options, youtube_format
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "third_party" / "syncplay" / "syncplay" / "resources" / "syncplayintf.lua"
+STREAM_SCRIPT = Path(__file__).resolve().parent / "yucha_stream.lua"
+_MISSING = object()
+_OBSERVED_PROPS = (
+    "pause", "speed", "duration", "time-pos", "eof-reached", "path",
+    "track-list", "chapter-list", "video-params/h", "media-title",
+    "demuxer-cache-state", "volume", "volume-max", "mute",
+)
 # Syncplay reads this line from mpv to learn the filename and duration.
 PLAYING_MSG = (
     "<SyncplayUpdateFile>\n"
@@ -87,7 +95,7 @@ class Picture(QOpenGLWidget):
     youtubeAuthRequired = Signal()
     youtubeLoadFailed = Signal(str)
 
-    def __init__(self, runtime, parent=None):
+    def __init__(self, runtime, proxy_port=0, parent=None):
         super().__init__(parent)
         self.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -102,6 +110,9 @@ class Picture(QOpenGLWidget):
         self._present = False
         self.mpv = None
         self._mpv_mod = None
+        self._proxy_port = int(proxy_port or 0)
+        self._state = {}
+        self._state_lock = threading.Lock()
         self.youtube_auth_failed = False
         self.youtube_load_failed = False
         self.ipc_path = Path(runtime) / "mpv.sock"
@@ -147,6 +158,10 @@ class Picture(QOpenGLWidget):
             osc="no",
             config="no",
             demuxer_max_bytes="512MiB",
+            demuxer_max_back_bytes="128MiB",
+            demuxer_readahead_secs=30,
+            stream_buffer_size="1MiB",
+            network_timeout=15,
             ytdl="yes",
             # libmpv merges streams itself; yt-dlp otherwise prefers 360p without ffmpeg.
             ytdl_format=youtube_format(),
@@ -162,8 +177,14 @@ class Picture(QOpenGLWidget):
             self.youtube_auth_failed = False
             self.youtube_load_failed = False
 
-        # Retry a transient CDN denial twice (immediately, then after one second).
-        self.mpv.stream_lavf_o = {"reconnect_on_http_error": "403", "reconnect_delay_max": "1"}
+        # Retry transient CDN denials and network/DPI drops cleanly.
+        self.mpv.stream_lavf_o = {
+            "reconnect": "1",
+            "reconnect_streamed": "1",
+            "reconnect_on_network_error": "1",
+            "reconnect_on_http_error": "403,429,500,502,503,504",
+            "reconnect_delay_max": "1",
+        }
         self.mpv.ytdl_raw_options = playback_options()
         found = _library_version(self.mpv)
         if found is None or (found[0] == 0 and found[1] < 23):
@@ -172,9 +193,19 @@ class Picture(QOpenGLWidget):
             self.mpv.audio_client_name = "yucha"
         except Exception:
             pass
+        proxy_port = getattr(self, "_proxy_port", 0)
+        if proxy_port:
+            try:
+                self.mpv["user-data/yucha/proxy-port"] = str(proxy_port)
+            except Exception:
+                pass
+        if STREAM_SCRIPT.is_file():
+            self.mpv.command("load-script", str(STREAM_SCRIPT))
         # "script" is only a command-line alias. libmpv does not accept it
         # as an option, and the player quit before the window opened.
         self.mpv.command("load-script", str(SCRIPT))
+        if hasattr(self, "_state_lock"):
+            self._observe_properties()
         for _ in range(50):
             if self.ipc_path.exists():
                 return
@@ -346,6 +377,44 @@ class Picture(QOpenGLWidget):
             return
         try:
             self.mpv.command("cycle", "pause")
+        except Exception:
+            pass
+
+    def _observe_properties(self):
+        player = self.mpv
+        if player is None:
+            return
+        for prop in _OBSERVED_PROPS:
+            def _on_prop(name, value):
+                with self._state_lock:
+                    self._state[name] = value
+
+            try:
+                player.observe_property(prop, _on_prop)
+            except Exception:
+                pass
+
+    def cached(self, name):
+        with self._state_lock:
+            val = self._state.get(name, _MISSING)
+        if val is _MISSING:
+            return False, None
+        return True, val
+
+    def set_resolved(self, payload_json):
+        if self.mpv is None:
+            return
+        try:
+            self.mpv["user-data/yucha/resolved"] = str(payload_json or "")
+        except Exception:
+            pass
+
+    def set_proxy_port(self, port):
+        self._proxy_port = int(port or 0)
+        if self.mpv is None:
+            return
+        try:
+            self.mpv["user-data/yucha/proxy-port"] = str(self._proxy_port)
         except Exception:
             pass
 

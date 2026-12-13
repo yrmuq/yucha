@@ -10,12 +10,16 @@ the window.
 import hashlib
 import os
 import shutil
+import struct
 from pathlib import Path
 
 from twisted.application.internet import ClientService
 from twisted.internet import reactor
-from twisted.internet.defer import CancelledError
+from twisted.internet.defer import CancelledError, Deferred
 from twisted.internet.endpoints import HostnameEndpoint
+from twisted.internet.interfaces import IStreamClientEndpoint
+from twisted.internet.protocol import Factory, Protocol
+from zope.interface import implementer
 
 from syncplay import constants
 from syncplay.client import SSL_CERT_FILE, SyncClientFactory, SyncplayClient
@@ -261,6 +265,131 @@ def submit_login(client, host, port, name, room, password):
     connect_network(client, host, port)
 
 
+@implementer(IStreamClientEndpoint)
+class ProxyEndpoint(object):
+    """Twisted stream endpoint tunneling TCP (and subsequent STARTTLS) over SOCKS5 or HTTP CONNECT."""
+
+    def __init__(self, reactor_obj, scheme, proxy_host, proxy_port, target_host, target_port):
+        self._reactor = reactor_obj
+        self._scheme = scheme
+        self._proxy_host = proxy_host
+        self._proxy_port = int(proxy_port)
+        self._target_host = target_host
+        self._target_port = int(target_port)
+
+    def connect(self, protocolFactory):
+        result = Deferred()
+        outer = self
+
+        class TunnelProtocol(Protocol):
+            def __init__(self):
+                self._buf = b""
+                self._stage = "init"
+                self._inner = None
+
+            def connectionMade(self):
+                if outer._scheme == "socks5":
+                    self._stage = "socks_auth"
+                    self.transport.write(b"\x05\x01\x00")
+                else:
+                    self._stage = "http"
+                    target = f"{outer._target_host}:{outer._target_port}".encode("ascii")
+                    self.transport.write(b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+
+            def _complete(self, leftover=b""):
+                proto = protocolFactory.buildProtocol(self.transport.getPeer())
+                if proto is None:
+                    self.transport.loseConnection()
+                    if not result.called:
+                        result.errback(RuntimeError("Protocol factory refused connection"))
+                    return
+                self._inner = proto
+                self.transport.protocol = proto
+                proto.makeConnection(self.transport)
+                if not result.called:
+                    result.callback(proto)
+                if leftover:
+                    proto.dataReceived(leftover)
+
+            def _fail(self, reason):
+                self.transport.loseConnection()
+                if not result.called:
+                    result.errback(RuntimeError(reason))
+
+            def dataReceived(self, data):
+                if self._inner is not None:
+                    self._inner.dataReceived(data)
+                    return
+                self._buf += data
+                if self._stage == "socks_auth":
+                    if len(self._buf) < 2:
+                        return
+                    ver, method = self._buf[0], self._buf[1]
+                    self._buf = self._buf[2:]
+                    if ver != 5 or method != 0:
+                        self._fail("SOCKS5 auth failed")
+                        return
+                    host_bytes = outer._target_host.encode("idna")
+                    if len(host_bytes) > 255:
+                        self._fail("Target hostname too long")
+                        return
+                    self._stage = "socks_conn"
+                    req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + struct.pack("!H", outer._target_port)
+                    self.transport.write(req)
+                    if self._buf:
+                        self._handle_socks_reply()
+                elif self._stage == "socks_conn":
+                    self._handle_socks_reply()
+                elif self._stage == "http":
+                    idx = self._buf.find(b"\r\n\r\n")
+                    if idx < 0:
+                        return
+                    head = self._buf[:idx].decode("latin1", "replace")
+                    leftover = self._buf[idx + 4:]
+                    self._buf = b""
+                    status_line = head.splitlines()[0] if head else ""
+                    if " 200 " not in status_line and not status_line.endswith(" 200"):
+                        self._fail("HTTP proxy CONNECT failed: " + status_line)
+                        return
+                    self._complete(leftover)
+
+            def _handle_socks_reply(self):
+                if len(self._buf) < 4:
+                    return
+                ver, rep, _rsv, atyp = self._buf[:4]
+                if ver != 5 or rep != 0:
+                    self._fail(f"SOCKS5 connect rejected ({rep})")
+                    return
+                if atyp == 1:
+                    need = 4 + 4 + 2
+                elif atyp == 3:
+                    if len(self._buf) < 5:
+                        return
+                    need = 4 + 1 + self._buf[4] + 2
+                elif atyp == 4:
+                    need = 4 + 16 + 2
+                else:
+                    self._fail("Invalid SOCKS5 address type")
+                    return
+                if len(self._buf) < need:
+                    return
+                leftover = self._buf[need:]
+                self._buf = b""
+                self._complete(leftover)
+
+            def connectionLost(self, reason):
+                if self._inner is not None:
+                    self._inner.connectionLost(reason)
+                elif not result.called:
+                    result.errback(reason)
+
+        factory = Factory.forProtocol(TunnelProtocol)
+        endpoint = HostnameEndpoint(self._reactor, self._proxy_host, self._proxy_port)
+        d = endpoint.connect(factory)
+        d.addErrback(lambda f: result.errback(f) if not result.called else None)
+        return result
+
+
 def connect_network(client, host, port):
     if client._running:
         client.setRoom(client._config["room"])
@@ -271,7 +400,12 @@ def connect_network(client, host, port):
     if "[" in host:
         host = host.strip("[]")
     port = int(port)
-    client._endpoint = HostnameEndpoint(reactor, host, port)
+    proxy = getattr(client, "_proxy_spec", None)
+    if proxy:
+        p_scheme, p_host, p_port = proxy
+        client._endpoint = ProxyEndpoint(reactor, p_scheme, p_host, p_port, host, port)
+    else:
+        client._endpoint = HostnameEndpoint(reactor, host, port)
     options = load_client_tls(host, SSL_CERT_FILE)
     if options is None:
         client.protocolFactory.options = None
