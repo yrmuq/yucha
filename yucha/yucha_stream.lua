@@ -2,6 +2,12 @@
 -- directly from yucha's in-process resolver before ytdl_hook spawns a cold subprocess.
 local utils = require 'mp.utils'
 local msg = require 'mp.msg'
+local options = require 'mp.options'
+
+local opts = {
+    port = "",
+}
+options.read_options(opts, "yucha_stream")
 
 local function is_youtube(url)
     if not url:find("^https?://") then
@@ -19,6 +25,18 @@ local function is_youtube(url)
         or host == "music.youtube.com"
 end
 
+local function resolve_port()
+    options.read_options(opts, "yucha_stream")
+    if opts.port ~= nil and tostring(opts.port) ~= "" and tostring(opts.port) ~= "0" then
+        return tostring(opts.port)
+    end
+    local prop = mp.get_property("user-data/yucha/proxy-port", "")
+    if prop ~= "" and prop ~= "0" then
+        return prop
+    end
+    return ""
+end
+
 local function fetch_resolved(url)
     local raw = mp.get_property("user-data/yucha/resolved", "")
     if raw ~= "" then
@@ -30,9 +48,9 @@ local function fetch_resolved(url)
         end
     end
 
-    local port = mp.get_property("user-data/yucha/proxy-port", "")
+    local port = resolve_port()
     if port == "" then
-        msg.info("yucha_stream: no proxy-port property")
+        msg.warn("yucha_stream: no proxy-port configured, falling back to ytdl_hook")
         return nil
     end
 
@@ -49,7 +67,7 @@ local function fetch_resolved(url)
         capture_stderr = true,
     })
     if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
-        msg.info("yucha_stream: curl failed status=" .. tostring(res and res.status) .. " err=" .. tostring(res and res.stderr))
+        msg.warn("yucha_stream: curl failed status=" .. tostring(res and res.status) .. " err=" .. tostring(res and res.stderr))
         res = mp.command_native({
             _name = "subprocess",
             args = {"wget", "--no-proxy", "-qO-", "-T", "45", target},
@@ -57,12 +75,13 @@ local function fetch_resolved(url)
             capture_stderr = true,
         })
         if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
-            msg.info("yucha_stream: wget failed status=" .. tostring(res and res.status) .. " falling back to ytdl_hook")
+            msg.warn("yucha_stream: wget failed status=" .. tostring(res and res.status) .. " falling back to ytdl_hook")
             return nil
         end
     end
     local data = utils.parse_json(res.stdout)
     if type(data) ~= "table" then
+        msg.warn("yucha_stream: invalid JSON from /resolve, falling back to ytdl_hook")
         return nil
     end
     return data
@@ -86,10 +105,11 @@ mp.add_hook("on_load", 5, function()
         return
     end
     if not data.edl or data.edl == "" then
+        msg.warn("yucha_stream: empty EDL payload, falling back to ytdl_hook")
         return
     end
 
-    msg.verbose("yucha: using pre-resolved stream")
+    msg.info("yucha_stream: using pre-resolved stream via stream_proxy")
     mp.set_property("stream-open-filename", data.edl)
     if data.title and data.title ~= "" and mp.get_property("force-media-title", "") == "" then
         mp.set_property("file-local-options/force-media-title", data.title)

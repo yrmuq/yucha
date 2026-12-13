@@ -277,7 +277,22 @@ class ProxyTests(unittest.TestCase):
             up_thread.join()
 
     def test_detect_system_proxy_normalizes_socks5_dns(self):
+        from yucha.proxy import _SYS_PROXY_CACHE
+
         with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:10808"}, clear=False):
+            self.assertEqual(detect_system_proxy(), "socks5h://127.0.0.1:10808")
+
+        _SYS_PROXY_CACHE["ts"] = 0.0
+        _SYS_PROXY_CACHE["url"] = ""
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ,
+            {"XDG_CONFIG_HOME": home, "ALL_PROXY": "", "all_proxy": "", "HTTPS_PROXY": "", "https_proxy": "", "HTTP_PROXY": "", "http_proxy": ""},
+            clear=False,
+        ), patch("yucha.proxy._gnome_proxy", return_value=""):
+            (Path(home) / "kioslaverc").write_text(
+                "[Proxy Settings]\nProxyType=1\nsocksProxy=socks://127.0.0.1 10808\n",
+                encoding="utf-8",
+            )
             self.assertEqual(detect_system_proxy(), "socks5h://127.0.0.1:10808")
 
     def test_diagnostics_scrubs_secrets_and_exports_report_to_folder(self):

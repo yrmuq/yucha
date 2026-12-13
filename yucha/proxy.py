@@ -182,6 +182,43 @@ def _gnome_proxy():
     return ""
 
 
+def _kde_proxy():
+    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    kio = cfg_dir / "kioslaverc"
+    if not kio.is_file():
+        return ""
+    try:
+        in_proxy = False
+        values = {}
+        for line in kio.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_proxy = stripped.startswith("[Proxy Settings]")
+                continue
+            if in_proxy and "=" in stripped:
+                key, val = stripped.split("=", 1)
+                values[key.strip()] = val.strip()
+        if values.get("ProxyType") != "1":
+            return ""
+        for key, scheme in (("socksProxy", "socks5h"), ("httpsProxy", "https"), ("httpProxy", "http")):
+            raw = values.get(key) or ""
+            if not raw:
+                continue
+            parts = raw.replace(" ", ":").rsplit(":", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                host_part = parts[0]
+                if "://" not in host_part:
+                    host_part = f"{scheme}://{host_part}"
+                return _normalize_manual_url(f"{host_part}:{parts[1]}")
+            try:
+                return _normalize_manual_url(raw)
+            except ValueError:
+                pass
+    except Exception:
+        pass
+    return ""
+
+
 def detect_system_proxy():
     """Return active OS/environment proxy normalized with remote DNS (socks5h), if any."""
     for key in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
@@ -194,7 +231,7 @@ def detect_system_proxy():
     now = time.monotonic()
     if now - _SYS_PROXY_CACHE["ts"] < 15.0:
         return _SYS_PROXY_CACHE["url"]
-    found = _gnome_proxy()
+    found = _gnome_proxy() or _kde_proxy()
     _SYS_PROXY_CACHE["ts"] = now
     _SYS_PROXY_CACHE["url"] = found
     return found

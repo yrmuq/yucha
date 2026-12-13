@@ -186,7 +186,7 @@ class _HttpPool(object):
                 pass
         sessions.clear()
 
-    def open_stream(self, url, headers, range_header=None, proxy_url="", timeout=12.0):
+    def open_stream(self, url, headers, range_header=None, proxy_url="", timeout=90.0):
         req_headers = dict(headers or {})
         if range_header:
             req_headers["Range"] = range_header
@@ -446,7 +446,7 @@ class _StreamEntry(object):
                         self.headers,
                         range_header=f"bytes={req_start}-{eff_end}",
                         proxy_url=proxy_url,
-                        timeout=12.0,
+                        timeout=90.0,
                     )
                     if status not in (200, 206):
                         diag.log("stream_proxy", "chunk bad HTTP", chunk=index, status=status, host=sanitize_url(self.url))

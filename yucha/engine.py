@@ -151,6 +151,10 @@ class Picture(QOpenGLWidget):
         self.youtube_load_failed = False
         mpv = _import_mpv()
         self._mpv_mod = mpv
+        proxy_port = getattr(self, "_proxy_port", 0)
+        script_opts = "ytdl_hook-all_formats=yes"
+        if proxy_port:
+            script_opts = f"{script_opts},yucha_stream-port={proxy_port}"
         self.mpv = mpv.MPV(
             log_handler=self._on_log,
             loglevel="v" if diag.is_enabled() else "warn",
@@ -173,7 +177,7 @@ class Picture(QOpenGLWidget):
             ytdl="yes",
             # libmpv merges streams itself; yt-dlp otherwise prefers 360p without ffmpeg.
             ytdl_format=youtube_format(),
-            script_opts="ytdl_hook-all_formats=yes",
+            script_opts=script_opts,
             input_terminal="no",
             terminal="no",
             hwdec="auto-safe",
@@ -201,12 +205,11 @@ class Picture(QOpenGLWidget):
             self.mpv.audio_client_name = "yucha"
         except Exception:
             pass
-        proxy_port = getattr(self, "_proxy_port", 0)
         if proxy_port:
             try:
                 self.mpv["user-data/yucha/proxy-port"] = str(proxy_port)
-            except Exception:
-                pass
+            except Exception as exc:
+                diag.log("engine", "set user-data proxy-port failed", err=exc)
         if STREAM_SCRIPT.is_file():
             self.mpv.command("load-script", str(STREAM_SCRIPT))
         # "script" is only a command-line alias. libmpv does not accept it
@@ -417,10 +420,14 @@ class Picture(QOpenGLWidget):
     def set_debug_mode(self, enabled):
         if self.mpv is None:
             return
+        level = "v" if enabled else "warn"
         try:
-            self.mpv.loglevel = "v" if enabled else "warn"
-        except Exception:
-            pass
+            if hasattr(self.mpv, "set_loglevel"):
+                self.mpv.set_loglevel(level)
+            else:
+                self.mpv.loglevel = level
+        except Exception as exc:
+            diag.log("engine", "set_debug_mode failed", err=exc)
 
     def cached(self, name):
         with self._state_lock:
@@ -433,18 +440,26 @@ class Picture(QOpenGLWidget):
         if self.mpv is None:
             return
         try:
-            self.mpv["user-data/yucha/resolved"] = str(payload_json or "")
-        except Exception:
-            pass
+            if payload_json:
+                self.mpv["user-data/yucha/resolved"] = str(payload_json)
+            else:
+                self.mpv.command("del", "user-data/yucha/resolved")
+        except Exception as exc:
+            if payload_json:
+                diag.log("engine", "set_resolved failed", err=exc)
 
     def set_proxy_port(self, port):
         self._proxy_port = int(port or 0)
         if self.mpv is None:
             return
         try:
-            self.mpv["user-data/yucha/proxy-port"] = str(self._proxy_port)
+            self.mpv.command("change-list", "script-opts", "append", f"yucha_stream-port={self._proxy_port}")
         except Exception:
             pass
+        try:
+            self.mpv["user-data/yucha/proxy-port"] = str(self._proxy_port)
+        except Exception as exc:
+            diag.log("engine", "set_proxy_port failed", err=exc)
 
     def shutdown(self):
         ctx, self.ctx = self.ctx, None
