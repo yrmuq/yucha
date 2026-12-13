@@ -2172,8 +2172,10 @@ class WindowTests(unittest.TestCase):
 
     def test_renamed_room_user_matches_me_in_window(self):
         window = self.window
+        self.app.client.setPaused = Mock()
         self.app.client.userlist = SimpleNamespace(currentUser=SimpleNamespace(username="me2"))
-        window._on_users({"list": [{"name": "me2", "ready": True, "file": ""}]})
+        window._on_users({"list": [{"name": "me2", "ready": True, "file": ""},
+                                   {"name": "other", "ready": False, "file": ""}]})
         self.assertEqual(window._me(), "me2")
         self.assertTrue(window.ready.isChecked())
 
