@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """YouTube identity, stream metadata, and locally imported browser cookies."""
 
+import math
 import os
 import re
 import shutil
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -13,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from PySide6.QtCore import QLocale
 
 from yucha.configstore import config_dir, youtube_quality
+from yucha.diagnostics import diag, sanitize_url
 
 
 def youtube_format(height=720):
@@ -62,12 +67,17 @@ def has_account_cookies(cookies):
     return "LOGIN_INFO" in names and bool(names & {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"})
 
 
-def playback_options():
+def playback_options(proxy_url=""):
     options = {
         "ignore-config": "",
+        "socket-timeout": "10",
         "write-auto-subs": "",
         "sub-langs": "en.*,{0}.*,-live_chat".format(QLocale.languageToCode(QLocale.system().language())),
     }
+    if proxy_url:
+        options["proxy"] = str(proxy_url)
+    else:
+        options["force-ipv4"] = ""
     path = cookie_file()
     if path.is_file():
         options["cookies"] = str(path)
@@ -196,3 +206,383 @@ def audio_tracks(tracks):
             by_language[language] = track
     return [(QLocale.languageToString(language) if language != QLocale.Language.AnyLanguage else "Audio", track)
             for language, track in by_language.items()]
+
+
+_CODEC_MAP = (
+    ("ass", "ass"),
+    ("srt", "subrip"),
+    ("vtt", "webvtt"),
+    ("opus", "opus"),
+    ("vp9", "vp9"),
+    ("avc1.", "h264"),
+    ("av01.", "av1"),
+    ("mp4a.", "aac"),
+    ("hev1.", "hevc"),
+)
+
+
+def _map_codec(codec):
+    if not codec:
+        return None
+    text = str(codec)
+    for prefix, mapped in _CODEC_MAP:
+        if text == prefix or (prefix.endswith(".") and text.startswith(prefix)):
+            return mapped
+    return None
+
+
+def edl_escape(text):
+    raw = str(text or "")
+    return "%{}%{}".format(len(raw.encode("utf-8")), raw)
+
+
+def _safe_int(value):
+    try:
+        number = int(math.floor(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    return number if -10**12 < number < 10**12 else 0
+
+
+def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
+    """Build an mpv edl:// payload from yt-dlp info, proxying media URLs if given."""
+    if not isinstance(info, dict) or info.get("is_live"):
+        return None
+    formats = info.get("formats") or []
+    if not formats:
+        return None
+
+    requested = info.get("requested_formats") or info.get("requested_downloads") or []
+    default_ids = {track.get("format_id") for track in requested if track.get("format_id")}
+    duration = _safe_int(info.get("duration"))
+    tbr_only = all(
+        track.get("tbr") and not track.get("abr") and not track.get("vbr")
+        for track in formats
+    )
+    has_video_only = any(
+        track.get("vcodec") and track.get("vcodec") != "none"
+        and (not track.get("acodec") or track.get("acodec") == "none")
+        for track in formats
+    )
+
+    streams = []
+    next_program_id = 0
+    for index in range(len(formats) - 1, -1, -1):
+        track = formats[index]
+        raw_url = track.get("url")
+        if track.get("fragments") or not isinstance(raw_url, str) or not raw_url.startswith(("http://", "https://")):
+            continue
+        vcodec = track.get("vcodec")
+        acodec = track.get("acodec")
+        tracks = []
+        if vcodec and vcodec != "none":
+            tracks.append(("video", _map_codec(vcodec)))
+        if acodec and acodec != "none":
+            ext_codec = {"mp3": "mp3", "opus": "opus"}.get(track.get("ext"))
+            tracks.append(("audio", _map_codec(acodec) or ext_codec))
+        if not tracks:
+            continue
+        # Delay-opened EDL requires separate audio/video streams; skip muxed fallback.
+        if len(tracks) > 1 and has_video_only:
+            continue
+
+        headers = track.get("http_headers") or info.get("http_headers") or {}
+        target_url = register_stream_fn(raw_url, headers) if register_stream_fn is not None else raw_url
+        is_default = track.get("format_id") in default_ids
+        if is_default and default_urls_out is not None:
+            default_urls_out.append(target_url)
+        dominated = bool(vcodec and vcodec != "none") or not has_video_only
+        hdr = ["!new_stream", "!no_clip", "!no_chapters"]
+        for media_type, codec in tracks:
+            props = ""
+            if media_type == "video":
+                props = ",w={},h={},fps={}".format(
+                    _safe_int(track.get("width")),
+                    _safe_int(track.get("height")),
+                    _safe_int(track.get("fps")),
+                )
+            elif media_type == "audio":
+                props = ",samplerate={}".format(_safe_int(track.get("asr")))
+            hdr.append("!delay_open,media_type={},codec={}{}".format(media_type, codec or "null", props))
+            byterate = 0
+            rates = ("tbr",) if tbr_only else (("vbr",) if media_type == "video" else ("abr",)) if len(tracks) > 1 else ("tbr", "vbr", "abr")
+            for key in rates:
+                rate = _safe_int(track.get(key))
+                if rate > 0:
+                    byterate = rate * 1000 // 8
+                    break
+            title = str(track.get("format") or track.get("format_note") or "")
+            if len(tracks) > 1:
+                title = (title + " " if title else "") + f"muxed-{index + 1}"
+            meta = "!track_meta,title={},byterate={}".format(edl_escape(title), byterate)
+            if dominated:
+                meta += ",program_id={}".format(next_program_id)
+            if is_default:
+                meta += ",flags=default"
+            hdr.append(meta)
+        if dominated:
+            next_program_id += 1
+        params = ",length={}".format(duration) if duration > 0 else ""
+        hdr.append(edl_escape(target_url) + params)
+        streams.append(";".join(hdr))
+
+    if not streams:
+        return None
+
+    tags = []
+    for key, tag in (("title", "title"), ("uploader", "uploader"), ("channel_url", "channel_url")):
+        val = info.get(key)
+        if val:
+            tags.append(f"{tag}={edl_escape(val)}")
+    if tags:
+        streams.append("!global_tags," + ",".join(tags))
+    edl = "edl://" + ";".join(streams)
+
+    subtitles = []
+    for lang, sub_info in sorted((info.get("requested_subtitles") or {}).items()):
+        if not isinstance(sub_info, dict):
+            continue
+        sub_url = sub_info.get("url")
+        if sub_info.get("data") is not None:
+            sub_src = "memory://" + str(sub_info["data"])
+        elif isinstance(sub_url, str) and sub_url.startswith(("http://", "https://")):
+            sub_src = register_stream_fn(sub_url, info.get("http_headers") or {}) if register_stream_fn is not None else sub_url
+        else:
+            continue
+        sub_edl = "edl://!no_clip;!delay_open,media_type=sub"
+        sub_codec = _map_codec(sub_info.get("ext"))
+        if sub_codec:
+            sub_edl += ",codec=" + sub_codec
+        sub_edl += ";" + edl_escape(sub_src)
+        subtitles.append({
+            "edl": sub_edl,
+            "title": str(sub_info.get("name") or sub_info.get("ext") or lang),
+            "lang": str(lang or "-"),
+        })
+
+    chapters = []
+    for idx, ch in enumerate(info.get("chapters") or [], start=1):
+        if isinstance(ch, dict) and ch.get("start_time") is not None:
+            chapters.append({
+                "time": float(ch["start_time"]),
+                "title": str(ch.get("title") or f"Chapter {idx:02d}"),
+            })
+
+    canonical = video_url(info.get("webpage_url") or "") or str(info.get("webpage_url") or "")
+    return {
+        "url": canonical,
+        "edl": edl,
+        "title": stream_title(info.get("title")),
+        "duration": duration,
+        "subtitles": subtitles,
+        "chapters": chapters,
+    }
+
+
+class _YtdlLogger:
+    def debug(self, msg):
+        if diag.is_enabled():
+            diag.log("ytdl", str(msg))
+
+    def info(self, msg):
+        diag.log("ytdl", str(msg))
+
+    def warning(self, msg):
+        diag.log("ytdl", "warn: " + str(msg))
+
+    def error(self, msg):
+        diag.log("ytdl", "error: " + str(msg))
+
+
+class YouTubeResolver(object):
+    """In-process PlaybackYDL cache and background pre-resolver for YouTube links."""
+
+    TTL = 1800.0
+
+    def __init__(self, register_stream_fn=None, proxy_getter=None, on_error=None, prewarm_fn=None):
+        self._register_stream = register_stream_fn
+        self._proxy_getter = proxy_getter or (lambda: "")
+        self._on_error = on_error
+        self._prewarm = prewarm_fn
+        self._height = 720
+        self._lock = threading.Lock()
+        self._cache = {}
+        self._futures = {}
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="yucha-ytdl")
+
+    def set_quality(self, height):
+        value = youtube_quality(height)
+        with self._lock:
+            if value != self._height:
+                self._height = value
+                self._cache.clear()
+
+    def invalidate(self):
+        with self._lock:
+            self._cache.clear()
+            self._futures.clear()
+
+    def invalidate_url(self, url):
+        canonical = video_url(url)
+        if not canonical:
+            return
+        with self._lock:
+            for key in [k for k in self._cache if k[0] == canonical]:
+                self._cache.pop(key, None)
+            for key in [k for k in self._futures if k[0] == canonical]:
+                self._futures.pop(key, None)
+
+    def _cookie_stamp(self):
+        path = cookie_file()
+        try:
+            return path.stat().st_mtime_ns if path.is_file() else 0
+        except OSError:
+            return 0
+
+    def _key(self, url):
+        return (url, self._height, self._proxy_getter(), self._cookie_stamp())
+
+    def prefetch(self, url, on_title=None):
+        canonical = video_url(url)
+        if not canonical:
+            return None
+        key = self._key(canonical)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached and (time.monotonic() - cached["ts"]) < self.TTL:
+                if on_title and cached["payload"].get("title"):
+                    on_title(canonical, cached["payload"]["title"])
+                return None
+            fut = self._futures.get(key)
+            if fut is None:
+                fut = self._executor.submit(self._extract, canonical, key, on_title)
+                self._futures[key] = fut
+            return fut
+
+    def get_cached_payload(self, url):
+        canonical = video_url(url)
+        if not canonical:
+            return None
+        key = self._key(canonical)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached and (time.monotonic() - cached["ts"]) < self.TTL:
+                return cached["payload"]
+        return None
+
+    def resolve_payload(self, url, timeout=40.0):
+        canonical = video_url(url)
+        if not canonical:
+            return None
+        key = self._key(canonical)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached and (time.monotonic() - cached["ts"]) < self.TTL:
+                return cached["payload"]
+            fut = self._futures.get(key)
+            if fut is None:
+                fut = self._executor.submit(self._extract, canonical, key, None)
+                self._futures[key] = fut
+        try:
+            return fut.result(timeout=timeout)
+        except Exception:
+            return None
+
+    def _extract(self, canonical, key, on_title):
+        from yucha.ytdl import PlaybackYDL
+
+        _url, height, proxy_url, _stamp = key
+        sys_lang = QLocale.languageToCode(QLocale.system().language())
+        opts = {
+            "quiet": not diag.is_enabled(),
+            "no_warnings": not diag.is_enabled(),
+            "logger": _YtdlLogger(),
+            "skip_download": True,
+            "ignoreconfig": True,
+            "noplaylist": True,
+            "socket_timeout": 10,
+            "retries": 2,
+            "extractor_retries": 2,
+            "concurrent_fragment_downloads": 4,
+            "format": youtube_format(height),
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["en.*", f"{sys_lang}.*", "-live_chat"],
+            "subtitlesformat": "ass/srt/best",
+        }
+        if proxy_url:
+            opts["proxy"] = proxy_url
+        else:
+            opts["source_address"] = "0.0.0.0"
+        cfile = cookie_file()
+        if cfile.is_file():
+            opts["cookiefile"] = str(cfile)
+        node = shutil.which("node")
+        if node:
+            opts["js_runtimes"] = {"node": {"path": node}}
+        t0 = time.monotonic()
+        diag.log(
+            "ytdl",
+            "extract start",
+            url=canonical,
+            height=height,
+            proxy=sanitize_url(proxy_url) or "direct",
+            cookies=cfile.is_file(),
+            node=bool(node),
+        )
+        try:
+            with PlaybackYDL(opts) as ydl:
+                info = ydl.extract_info(canonical, download=False)
+        except Exception as exc:
+            msg = " ".join(str(exc or "").split())
+            diag.log("ytdl", "extract failed", url=canonical, ms=int((time.monotonic() - t0) * 1000), err=msg)
+            lower = msg.casefold()
+            if self._on_error is not None:
+                self._on_error(canonical, msg, "sign in to confirm" in lower and "not a bot" in lower)
+            with self._lock:
+                self._futures.pop(key, None)
+            if "sign in to confirm" in lower and "not a bot" in lower:
+                return {"url": canonical, "abort": True, "error": msg}
+            return None
+
+        default_urls = []
+        payload = build_edl_payload(info, self._register_stream, default_urls_out=default_urls)
+        if payload is None:
+            diag.log("ytdl", "extract returned no EDL", url=canonical, ms=int((time.monotonic() - t0) * 1000))
+            with self._lock:
+                self._futures.pop(key, None)
+            return None
+        req = (info.get("requested_formats") or []) if isinstance(info, dict) else []
+        req_desc = ",".join(
+            f"{t.get('format_id')}:{t.get('vcodec') or t.get('acodec')}@{t.get('height') or t.get('abr')}"
+            for t in req
+        )
+        diag.log(
+            "ytdl",
+            "extract ok",
+            url=canonical,
+            ms=int((time.monotonic() - t0) * 1000),
+            selected=req_desc or "none",
+            prewarm=len(default_urls),
+        )
+        payload["url"] = canonical
+        if self._prewarm is not None and default_urls:
+            try:
+                self._prewarm(default_urls)
+            except Exception:
+                pass
+        if on_title and payload.get("title"):
+            try:
+                on_title(canonical, payload["title"])
+            except Exception:
+                pass
+        with self._lock:
+            self._futures.pop(key, None)
+            self._cache[key] = {"ts": time.monotonic(), "payload": payload}
+        return payload
+
+    def shutdown(self):
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass

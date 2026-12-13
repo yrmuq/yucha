@@ -200,6 +200,7 @@ DEFAULTS = {
         "subColor": "#FFFFFF",
         "panelWidth": 380,
         "devTab": False,
+        "debugMode": False,
         "dev": {},
         "style": "modern",
     },
@@ -232,6 +233,7 @@ class ConfigStore(object):
         look["subFont"] = font_name(look.get("subFont"))
         look["panelWidth"] = bounded_int(look.get("panelWidth"), 380, 240, 900)
         look["devTab"] = bool(look.get("devTab", False))
+        look["debugMode"] = bool(look.get("debugMode", False))
         look["dev"] = dev_settings(look.get("dev"))
         if look.get("mainPanel") not in ("right", "left"):
             look["mainPanel"] = "right"

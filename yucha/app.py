@@ -13,13 +13,33 @@ from twisted.internet import reactor
 
 from yucha.bridge import Bridge
 from yucha.configstore import ConfigStore, bounded_int, dev_settings, font_name, hex_color, port_number, runtime_dir, youtube_quality
+from yucha.diagnostics import diag, sanitize_url
 from yucha.i18n import languages, tr_error, use
 from yucha.player_ui import PlayerUI
+from yucha.proxy import ProxyManager
 from yucha.session import launch_player, make_client, submit_login
+from yucha.stream_proxy import StreamProxyServer
+from yucha.youtube import YouTubeResolver
+
+
+def _ensure_local_no_proxy():
+    if not any(os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+        return
+    for key in ("NO_PROXY", "no_proxy"):
+        cur = os.environ.get(key, "").strip()
+        items = [x.strip() for x in cur.split(",") if x.strip()] if cur else []
+        changed = False
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in items:
+                items.append(host)
+                changed = True
+        if changed or not cur:
+            os.environ[key] = ",".join(items)
 
 
 class App(object):
     def __init__(self):
+        _ensure_local_no_proxy()
         self.store = ConfigStore()
         use(self.store.data["appearance"].get("language"))
         self.runtime = runtime_dir()
@@ -27,6 +47,38 @@ class App(object):
         self.ui = PlayerUI(self.bridge)
         self.client = make_client(self.ui, self.store)
         self.ui.addClient(self.client)
+        self.proxy = ProxyManager(on_change=self._on_proxy_status)
+        self.stream_proxy = StreamProxyServer(proxy_getter=self.proxy.effective_url)
+        self.resolver = YouTubeResolver(
+            register_stream_fn=self.stream_proxy.register,
+            proxy_getter=self.proxy.effective_url,
+            on_error=self._on_youtube_error,
+            prewarm_fn=self.stream_proxy.prewarm_urls,
+        )
+        self.resolver.set_quality(self.store.data["appearance"].get("youtubeQuality"))
+        self.stream_proxy.set_resolver(self.resolver)
+        self.stream_proxy.start()
+        self.proxy.start_if_enabled()
+        self.client._proxy_spec = self.proxy.syncplay_proxy()
+        diag.set_enabled(bool(self.store.data["appearance"].get("debugMode")), app=self)
+
+    def _on_proxy_status(self, state, text):
+        self.client._proxy_spec = self.proxy.syncplay_proxy()
+        self.bridge.emit({"e": "proxy", "state": state, "text": text})
+
+    def _on_youtube_error(self, url, detail, auth_required):
+        diag.log("ytdl", "youtube error", url=sanitize_url(url), auth=auth_required, detail=detail)
+        self.bridge.emit({
+            "e": "youtube-error",
+            "url": url,
+            "detail": detail,
+            "auth": bool(auth_required),
+        })
+
+    def shutdown(self):
+        self.resolver.shutdown()
+        self.stream_proxy.stop()
+        self.proxy.stop()
 
     def boot(self):
         if self.store.has_connection():
@@ -110,15 +162,17 @@ class App(object):
             appearance["checkUpdates"] = bool(command.get("checkUpdates", appearance.get("checkUpdates", True)))
             if command.get("uiFontSize") is not None:
                 appearance["uiFontSize"] = bounded_int(command.get("uiFontSize"), 13, 10, 16)
-            appearance["autoplayNext"] = bool(command.get("autoplayNext"))
-            appearance["fastforwardOnDesync"] = bool(command.get("fastforwardOnDesync", True))
-            appearance["slowOnDesync"] = bool(command.get("slowOnDesync", True))
+            appearance["autoplayNext"] = bool(command.get("autoplayNext", appearance.get("autoplayNext", False)))
+            appearance["fastforwardOnDesync"] = bool(
+                command.get("fastforwardOnDesync", appearance.get("fastforwardOnDesync", True))
+            )
+            appearance["slowOnDesync"] = bool(command.get("slowOnDesync", appearance.get("slowOnDesync", True)))
             try:
-                ceiling = int(command.get("volumeMax", 100))
+                ceiling = int(command.get("volumeMax", appearance.get("volumeMax", 100)))
             except (TypeError, ValueError):
                 ceiling = 100
             appearance["volumeMax"] = max(100, min(130, ceiling))
-            overlay = command.get("volumeOverlay") or "horizontal"
+            overlay = command.get("volumeOverlay") or appearance.get("volumeOverlay") or "horizontal"
             appearance["volumeOverlay"] = "vertical" if overlay == "vertical" else "horizontal"
             side = command.get("mainPanel", appearance.get("mainPanel", "right"))
             appearance["mainPanel"] = "left" if side == "left" else "right"
@@ -129,21 +183,43 @@ class App(object):
             appearance["language"] = language
             appearance["youtubeQuality"] = youtube_quality(command.get("youtubeQuality", appearance.get("youtubeQuality")))
             appearance["subFont"] = font_name(command.get("subFont", appearance.get("subFont")))
-            appearance["subFontSize"] = bounded_int(command.get("subFontSize"), 55, 52, 58)
-            appearance["subColor"] = hex_color(command.get("subColor"), "#FFFFFF")
+            appearance["subFontSize"] = bounded_int(
+                command.get("subFontSize"), appearance.get("subFontSize") or 55, 52, 58
+            )
+            appearance["subColor"] = hex_color(command.get("subColor"), appearance.get("subColor") or "#FFFFFF")
             style = command.get("style") or appearance.get("style") or "modern"
             appearance["style"] = "classic" if style == "classic" else "modern"
             if "dev" in command:
                 appearance["dev"] = dev_settings(command["dev"])
             if "devTab" in command:
                 appearance["devTab"] = bool(command["devTab"])
+            if "debugMode" in command:
+                appearance["debugMode"] = bool(command["debugMode"])
+                diag.set_enabled(appearance["debugMode"], app=self)
             if "panelWidth" in command:
                 appearance["panelWidth"] = bounded_int(command["panelWidth"], 380, 240, 900)
             use(language)
             self.client._config["pauseOnLeave"] = True
             self.client._config["fastforwardOnDesync"] = appearance["fastforwardOnDesync"]
             self.client._config["slowOnDesync"] = appearance["slowOnDesync"]
+            resolver = getattr(self, "resolver", None)
+            if resolver is not None:
+                resolver.set_quality(appearance["youtubeQuality"])
             self.store.save()
+        elif kind == "proxy":
+            previous_sync = self.proxy.syncplay_proxy()
+            self.proxy.apply(command.get("settings") or {})
+            self.resolver.invalidate()
+            self.stream_proxy.clear_streams()
+            new_sync = self.proxy.syncplay_proxy()
+            self.client._proxy_spec = new_sync
+            if new_sync != previous_sync and self.client._running and self.store.has_connection():
+                reactor.callFromThread(self._reconnect_for_proxy)
+
+    def _reconnect_for_proxy(self):
+        if self.client._running:
+            self.client.stop(True)
+        self._connect_saved()
 
 def main():
     from pathlib import Path
@@ -214,6 +290,8 @@ def main():
     finally:
         timer.stop()
         bridge.stop()
+        if hasattr(app, "shutdown"):
+            app.shutdown()
         if reactor.running:
             reactor.stop()
             # Process shutdown after Qt's timer stops so Twisted joins its DNS workers.

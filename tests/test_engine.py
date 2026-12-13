@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import io
+import json
 import os
 import tempfile
 import threading
@@ -54,6 +55,16 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(engine.youtube_auth_failed)
         self.assertIn("HTTP error 403 Forbidden", output.getvalue())
         self.assertIn("confirm your age", output.getvalue())
+
+    def test_youtube_load_error_reports_once_for_non_bot_ytdl_failures(self):
+        engine = SimpleNamespace(youtube_auth_failed=False, youtube_load_failed=False,
+                                 youtubeAuthRequired=Mock(), youtubeLoadFailed=Mock())
+        with redirect_stderr(io.StringIO()):
+            Picture._on_log(engine, "error", "ytdl_hook", "ERROR: [youtube] vid123: Video unavailable")
+            Picture._on_log(engine, "error", "ytdl_hook", "youtube-dl failed: unexpected error occurred")
+        engine.youtubeAuthRequired.emit.assert_not_called()
+        engine.youtubeLoadFailed.emit.assert_called_once_with("Video unavailable")
+        self.assertTrue(engine.youtube_load_failed)
 
     def test_cdn_denial_is_retried_without_leaving_video_missing_or_retrying_forever(self):
         video = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes([128]) * 6) * 50
@@ -166,3 +177,103 @@ class EngineTests(unittest.TestCase):
             self.assertIn("libmpv [", output.getvalue())
             self.assertRegex(output.getvalue(), r"(?:Cannot|Failed to) open")
             self.assertIn("missing.mp4", output.getvalue())
+
+    def test_yucha_stream_lua_resolves_and_streams_through_local_proxy(self):
+        from yucha.stream_proxy import StreamProxyServer
+        from yucha.youtube import edl_escape
+
+        video = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes([128]) * 6) * 50
+        pre_video = b"YUV4MPEG2 W4 H2 F25:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes([128]) * 12) * 50
+        media_requests = []
+
+        class MediaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                media_requests.append(self.path)
+                payload = pre_video if self.path.startswith("/pre.y4m") else video
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        resolve_calls = []
+
+        proxy = StreamProxyServer()
+
+        class FakeResolver:
+            def resolve_payload(self, url):
+                resolve_calls.append(url)
+                proxied = proxy.register(f"http://127.0.0.1:{server.server_port}/video.y4m")
+                return {
+                    "url": url,
+                    "edl": "edl://!new_stream;!no_clip;!delay_open,media_type=video,codec=null,w=2,h=2,fps=25;!track_meta,flags=default;" + edl_escape(proxied),
+                    "title": "Hooked Video",
+                }
+
+        proxy.set_resolver(FakeResolver())
+        port = proxy.start()
+        try:
+            with tempfile.TemporaryDirectory() as runtime, patch.dict(os.environ, {"XDG_CONFIG_HOME": runtime}):
+                from yucha.diagnostics import diag
+
+                engine = SimpleNamespace(
+                    ipc_path=Path(runtime) / "mpv.sock",
+                    _on_log=_player_log,
+                    _proxy_port=port,
+                    _resolver=FakeResolver(),
+                )
+                diag.set_enabled(True)
+                Picture._start_engine(engine)
+                player = engine.mpv
+                try:
+                    player.vo, player.ao, player.hwdec = "null", "null", "no"
+                    player.pause = True
+                    video_ready = threading.Event()
+                    expected_w = [2]
+                    frames = []
+
+                    @player.property_observer("video-out-params")
+                    def on_video(_name, params):
+                        if params and params.get("w") == expected_w[0]:
+                            frames.append(params)
+                            video_ready.set()
+
+                    player.play("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+                    self.assertTrue(video_ready.wait(8), "yucha_stream.lua hook did not finish playback load")
+                    self.assertTrue(frames, "Expected decoded video frames through StreamProxyServer")
+                    self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
+                    self.assertIn("/video.y4m", media_requests)
+
+                    # Also verify pre-pushed set_resolved payload hits synchronously without re-resolving.
+                    pre_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                    proxied_pre = proxy.register(f"http://127.0.0.1:{server.server_port}/pre.y4m")
+                    Picture.set_resolved(
+                        engine,
+                        json.dumps({
+                            "url": pre_url,
+                            "edl": "edl://!new_stream;!no_clip;!delay_open,media_type=video,codec=null,w=4,h=2,fps=25;!track_meta,flags=default;" + edl_escape(proxied_pre),
+                            "title": "Pre-pushed",
+                        }),
+                    )
+                    frames.clear()
+                    expected_w[0] = 4
+                    video_ready.clear()
+                    player.play(pre_url)
+                    self.assertTrue(video_ready.wait(8), "pre-pushed yucha_stream.lua load did not finish")
+                    self.assertTrue(frames, "Expected decoded video frames from pre-pushed set_resolved")
+                    self.assertEqual(frames[-1].get("w"), 4)
+                    self.assertEqual(resolve_calls, ["https://www.youtube.com/watch?v=jNQXAC9IVRw"])
+                    self.assertIn("/pre.y4m", media_requests)
+                finally:
+                    diag.set_enabled(False)
+                    player.terminate()
+        finally:
+            proxy.stop()
+            server.shutdown()
+            server.server_close()
+            worker.join()

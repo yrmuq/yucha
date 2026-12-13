@@ -46,7 +46,7 @@ def newer_stable(current, releases):
     return ".".join(str(part) for part in best)
 
 
-def fetch_newer_stable(current):
+def fetch_newer_stable(current, proxy_url=""):
     """Check the update channel of the installed package."""
     import json
     import urllib.request
@@ -54,7 +54,9 @@ def fetch_newer_stable(current):
         "https://api.github.com/repos/yrmuq/yucha/releases?per_page=30",
         headers={"Accept": "application/vnd.github+json", "User-Agent": "yucha"},
     )
-    with urllib.request.urlopen(request, timeout=8) as response:
+    handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})] if proxy_url else []
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(request, timeout=8) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, list):
         raise ValueError("Invalid response from GitHub Releases")

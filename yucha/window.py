@@ -20,6 +20,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSiz
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QConicalGradient,
     QCursor,
     QDesktopServices,
     QFont,
@@ -33,6 +34,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QRadialGradient,
     QShortcut,
 )
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -73,9 +75,14 @@ from PySide6.QtWidgets import (
 )
 from yucha import __version__, fetch_newer_stable
 from yucha.configstore import DEFAULTS, YOUTUBE_QUALITIES, dev_settings, font_name, hex_color, move_entry, wheel_rgb, youtube_quality
+from yucha.diagnostics import diag, sanitize_url
 from yucha.engine import Picture
 from yucha.i18n import languages, tr, tr_error, trf
 from yucha.player_ui import replace_seek_toast, room_file_notes
+from yucha.proxy import (
+    PROXY_MODES, default_proxy_settings, download_core, find_core,
+    load_proxy_settings, parse_proxy_link,
+)
 from yucha.system import Notifier, SleepInhibit, join_line, people_joined, show_window_menu
 from yucha.youtube import (
     audio_tracks, cookie_file, detected_browsers, extract_youtube_cookies, has_account_cookies,
@@ -891,6 +898,14 @@ def _paint_mark(painter, kind, band, color):
     painter.restore()
 
 
+def _proxy_url(proxy_mgr):
+    if proxy_mgr is None:
+        return ""
+    if hasattr(proxy_mgr, "effective_url"):
+        return proxy_mgr.effective_url()
+    return proxy_mgr.active_url()
+
+
 class NoticeBoard(QWidget):
     """Room notes drawn into the video frame. The timer redraws that frame while a toast moves."""
 
@@ -915,11 +930,28 @@ class NoticeBoard(QWidget):
         self.repeat = 0
         self._repeat_key = None
         self._repeat_image = None
+        self._last_render_key = None
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
 
     def show_state(self, font_px, page, me, mine, other, notices, ready, toasts):
+        key = (
+            font_px,
+            tuple(sorted(page.items())) if isinstance(page, dict) else page,
+            me,
+            mine,
+            other,
+            tuple(notices),
+            tuple((person.get("name"), bool(person.get("ready"))) for person in ready),
+            tuple((id(item), item.get("fresh", item.get("born")), item.get("leave")) for item in toasts),
+            tuple(sorted(self.force.items())) if isinstance(self.force, dict) else self.force,
+            self.repeat,
+            self.bar_h,
+        )
+        if key == self._last_render_key and not self._moving(time.monotonic()):
+            return
+        self._last_render_key = key
         self.font_px = font_px
         self.page = page
         self.me = me
@@ -2120,24 +2152,30 @@ class ColorDisc(QWidget):
         scale = 2
         image = QImage(size * scale, size * scale, QImage.Format.Format_ARGB32_Premultiplied)
         image.fill(Qt.GlobalColor.transparent)
-        center = size * scale / 2
+        center = size * scale / 2.0
         radius = self._radius * scale
-        for y in range(size * scale):
-            for x in range(size * scale):
-                dx = x - center
-                dy = y - center
-                dist = math.hypot(dx, dy)
-                if dist > radius + 0.5:
-                    continue
-                used = min(dist, radius)
-                factor = used / dist if dist else 0
-                rgb = wheel_rgb(dx * factor, dy * factor, radius)
-                if rgb is None:
-                    continue
-                color = QColor(*rgb)
-                if dist > radius - 1.5:
-                    color.setAlphaF(max(0.0, (radius + 0.5 - dist) / 2.0))
-                image.setPixelColor(x, y, color)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        clip = QPainterPath()
+        clip.addEllipse(QPointF(center, center), radius, radius)
+        painter.setClipPath(clip)
+        hue_grad = QConicalGradient(QPointF(center, center), 0.0)
+        for stop, rgb in (
+            (0.0, (255, 0, 0)),
+            (1.0 / 6.0, (255, 0, 255)),
+            (2.0 / 6.0, (0, 0, 255)),
+            (3.0 / 6.0, (0, 255, 255)),
+            (4.0 / 6.0, (0, 255, 0)),
+            (5.0 / 6.0, (255, 255, 0)),
+            (1.0, (255, 0, 0)),
+        ):
+            hue_grad.setColorAt(stop, QColor(*rgb))
+        painter.fillRect(image.rect(), hue_grad)
+        sat_grad = QRadialGradient(QPointF(center, center), radius)
+        sat_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
+        sat_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(image.rect(), sat_grad)
+        painter.end()
         self._image = image
         return image
 
@@ -2209,6 +2247,8 @@ class ColorPick(QDialog):
         buttons = QHBoxLayout()
         ok = QPushButton(tr(43))
         cancel = QPushButton(tr(44))
+        self._ok_button = ok
+        self._cancel_button = cancel
         ok.clicked.connect(self._accept)
         cancel.clicked.connect(self.reject)
         buttons.addWidget(ok)
@@ -2335,6 +2375,10 @@ class StarPassword(QLineEdit):
     def text(self):
         return self._secret
 
+    def setText(self, text):
+        self._secret = str(text or "")
+        self._show()
+
     def _show(self):
         super().setText("*****" if self._secret else "")
         self.setCursorPosition(len(super().text()))
@@ -2345,17 +2389,21 @@ class StarPassword(QLineEdit):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.returnPressed.emit()
             return
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            super().selectAll()
+            return
+        if event.matches(QKeySequence.StandardKey.Copy) or event.matches(QKeySequence.StandardKey.Cut):
+            return
+        selected = self.hasSelectedText()
         if event.matches(QKeySequence.StandardKey.Paste):
             pasted = QApplication.clipboard().text().replace("\n", "").replace("\r", "")
-            self._secret += pasted
-        elif event.matches(QKeySequence.StandardKey.Copy) or event.matches(QKeySequence.StandardKey.Cut):
-            return
+            self._secret = pasted if selected else self._secret + pasted
         elif event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            self._secret = self._secret[:-1]
+            self._secret = "" if selected else self._secret[:-1]
         elif event.text() and event.text().isprintable() and not event.modifiers() & (
             Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
         ):
-            self._secret += event.text()
+            self._secret = event.text() if selected else self._secret + event.text()
         else:
             return
         self._show()
@@ -2471,6 +2519,190 @@ class YouTubeConnect(QDialog):
         self.changed.emit()
         self.remove.setEnabled(False)
         self.status.setText(tr(135))
+
+
+class ProxyConnect(QDialog):
+    core_done = Signal(str, str)
+    saved = Signal(dict)
+
+    def __init__(self, proxy_manager=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr(178))
+        self._manager = proxy_manager
+        current = dict(proxy_manager.settings) if proxy_manager is not None else load_proxy_settings()
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.enabled_box = BoxCheck()
+        self.enabled_box.setChecked(bool(current.get("enabled")))
+        look_theme = "dark"
+        accent = "#9A3A52"
+        if parent is not None and hasattr(parent, "app"):
+            app_cfg = parent.app.store.data["appearance"]
+            look_theme = _shown_theme(app_cfg.get("theme"))
+            accent = app_cfg.get("accentColor") or accent
+        pal = _palette(look_theme, accent)
+        self.enabled_box.set_colors(pal["field"], pal["border"], pal["on_fg"], pal["accent"])
+        form.addRow(tr(180), self.enabled_box)
+
+        self.mode = QComboBox()
+        self.mode.addItem("Xray (VLESS Reality / XHTTP / VMess / Trojan / SS)", "xray")
+        self.mode.addItem("sing-box (VLESS / Hysteria2 / TUIC / Reality)", "singbox")
+        self.mode.addItem(tr(194), "manual")
+        mode_idx = self.mode.findData(current.get("mode") if current.get("mode") in PROXY_MODES else "xray")
+        self.mode.setCurrentIndex(max(0, mode_idx))
+        form.addRow(tr(181), self.mode)
+
+        self.link = QLineEdit(str(current.get("link") or ""))
+        self.link.setPlaceholderText("vless://... | vmess://... | trojan://... | ss://... | hy2://... | tuic://...")
+        form.addRow(tr(182), self.link)
+
+        self.detected = QLabel("")
+        self.detected.setObjectName("muted")
+        self.detected.setWordWrap(True)
+        form.addRow("", self.detected)
+
+        self.raw_config = QTextEdit()
+        self.raw_config.setPlainText(str(current.get("rawConfig") or ""))
+        self.raw_config.setPlaceholderText("{ ... }")
+        self.raw_config.setFixedHeight(96)
+        form.addRow(tr(183), self.raw_config)
+
+        self.manual_url = QLineEdit(str(current.get("manualUrl") or ""))
+        self.manual_url.setPlaceholderText("socks5://127.0.0.1:1080")
+        form.addRow(tr(184), self.manual_url)
+
+        core_row = QHBoxLayout()
+        self.binary_path = QLineEdit(str(current.get("binaryPath") or ""))
+        self.binary_path.setPlaceholderText(tr(127))
+        self.browse_core = QPushButton("…")
+        self.browse_core.setAutoDefault(False)
+        self.browse_core.clicked.connect(self._choose_core)
+        self.download_btn = QPushButton(tr(186))
+        self.download_btn.setAutoDefault(False)
+        self.download_btn.clicked.connect(self._download_core)
+        core_row.addWidget(self.binary_path, 1)
+        core_row.addWidget(self.browse_core)
+        core_row.addWidget(self.download_btn)
+        self._core_host = QWidget()
+        self._core_host.setLayout(core_row)
+        core_row.setContentsMargins(0, 0, 0, 0)
+        form.addRow(tr(185), self._core_host)
+
+        self.syncplay_box = BoxCheck()
+        self.syncplay_box.setChecked(bool(current.get("routeSyncplay")))
+        self.syncplay_box.set_colors(pal["field"], pal["border"], pal["on_fg"], pal["accent"])
+        form.addRow(tr(189), self.syncplay_box)
+
+        layout.addLayout(form)
+        self._form = form
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        self.apply_btn = QPushButton(tr(21))
+        self.apply_btn.setDefault(True)
+        self.apply_btn.clicked.connect(self._save)
+        close = QPushButton(tr(140))
+        close.setAutoDefault(False)
+        close.clicked.connect(self.reject)
+        buttons.addWidget(self.apply_btn, 1)
+        buttons.addWidget(close, 1)
+        layout.addLayout(buttons)
+
+        self.mode.currentIndexChanged.connect(lambda _i: self._sync_fields())
+        self.link.textChanged.connect(lambda _t: self._update_detected())
+        self.core_done.connect(self._on_core_downloaded)
+        self._sync_fields()
+        self._update_detected()
+        self._show_initial_status()
+        self.resize(520, self.sizeHint().height())
+
+    def _show_initial_status(self):
+        if self._manager is None:
+            return
+        state, text, _url = self._manager.status()
+        if state == "off":
+            self.status.setText(tr(192))
+        else:
+            self.status.setText(text)
+
+    def _sync_fields(self):
+        kind = self.mode.currentData()
+        is_manual = kind == "manual"
+        for widget in (self.link, self.raw_config, self._core_host):
+            widget.setEnabled(not is_manual)
+        self.manual_url.setEnabled(is_manual)
+        if not is_manual and not self.binary_path.text().strip():
+            found = find_core(kind)
+            if found:
+                self.binary_path.setPlaceholderText(found)
+            else:
+                self.binary_path.setPlaceholderText(tr(127))
+
+    def _update_detected(self):
+        text = self.link.text().strip()
+        if not text:
+            self.detected.setText("")
+            return
+        try:
+            info = parse_proxy_link(text)
+            self.detected.setText(trf(195, info["summary"]))
+        except ValueError:
+            self.detected.setText(tr_error(175))
+
+    def _choose_core(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr(193))
+        if path:
+            self.binary_path.setText(path)
+
+    def _download_core(self):
+        kind = self.mode.currentData()
+        if kind not in ("xray", "singbox"):
+            return
+        self.status.setText(tr(187))
+        self.download_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        threading.Thread(target=self._download_worker, args=(kind,), daemon=True).start()
+
+    def _download_worker(self, kind):
+        try:
+            path = download_core(kind)
+            err = ""
+        except Exception as exc:
+            path = ""
+            err = str(exc)
+        try:
+            self.core_done.emit(path, err)
+        except RuntimeError:
+            pass
+
+    def _on_core_downloaded(self, path, err):
+        self.download_btn.setEnabled(True)
+        self.apply_btn.setEnabled(True)
+        if err:
+            self.status.setText(tr_error(176, err))
+            return
+        self.binary_path.setText(path)
+        self.status.setText(trf(188, path))
+
+    def settings_dict(self):
+        return {
+            "enabled": self.enabled_box.isChecked(),
+            "mode": self.mode.currentData() or "xray",
+            "link": self.link.text().strip(),
+            "rawConfig": self.raw_config.toPlainText().strip(),
+            "manualUrl": self.manual_url.text().strip(),
+            "binaryPath": self.binary_path.text().strip(),
+            "routeSyncplay": self.syncplay_box.isChecked(),
+        }
+
+    def _save(self):
+        self.saved.emit(self.settings_dict())
+        self.accept()
 
 
 class SettingsDialog(QDialog):
@@ -2589,6 +2821,11 @@ class SettingsDialog(QDialog):
         theme_form.addRow(tr(29), self.ui_size)
         theme_form.addRow(tr(55), subtitles)
         theme_form.addRow(tr(54), self.sub_size)
+        self._tr_rows = []
+        self._tag_rows(theme_form, (
+            (self.theme, 22), (self.style_pick, 71), (accents, 26),
+            (self.chat_size, 28), (self.ui_size, 29), (subtitles, 55), (self.sub_size, 54),
+        ))
         self.theme.currentIndexChanged.connect(lambda _index: self._preview_theme())
         self.style_pick.currentIndexChanged.connect(lambda _index: self._preview_theme())
         self.chat_size.valueChanged.connect(lambda _value: self._queue_theme(True))
@@ -2623,6 +2860,7 @@ class SettingsDialog(QDialog):
             (16, self.room_name),
         ):
             room_form.addRow(tr(number), field)
+            self._tag_row(room_form, field, number)
             field.returnPressed.connect(self._connect_now)
         room_box.addLayout(room_form)
         connect_row = QHBoxLayout()
@@ -2644,6 +2882,9 @@ class SettingsDialog(QDialog):
         self.youtube_connect = QPushButton(tr(124))
         self.youtube_connect.clicked.connect(self._connect_youtube)
         room_box.addWidget(self.youtube_connect)
+        self.proxy_connect = QPushButton(tr(178))
+        self.proxy_connect.clicked.connect(self._connect_proxy)
+        room_box.addWidget(self.proxy_connect)
         self._room_fields = (self.host, self.port, self.name, self.password, self.room_name)
         self._room_editing = False
         self._apply_room_lock()
@@ -2704,6 +2945,10 @@ class SettingsDialog(QDialog):
         other_form.addRow(tr(115), self.main_panel)
         other_form.addRow(tr(35), self.overlay)
         other_form.addRow(tr(34), stepper)
+        self._tag_rows(other_form, (
+            (self.language, 38), (self.youtube_quality, 144),
+            (self.main_panel, 115), (self.overlay, 35), (stepper, 34),
+        ))
         self.autoplay = BoxCheck()
         self.autoplay.setChecked(bool(appearance.get("autoplayNext")))
         self.fastforward = BoxCheck()
@@ -2712,14 +2957,24 @@ class SettingsDialog(QDialog):
         self.slowdown.setChecked(bool(appearance.get("slowOnDesync", True)))
         self.check_updates = BoxCheck()
         self.check_updates.setChecked(bool(appearance.get("checkUpdates", True)))
+        self.debug_mode = BoxCheck()
+        self.debug_mode.setChecked(bool(appearance.get("debugMode", False)))
         look = _palette(self._look_theme, self._look_accent)
-        for box in (self.autoplay, self.fastforward, self.slowdown, self.check_updates):
+        for box in (self.autoplay, self.fastforward, self.slowdown, self.check_updates, self.debug_mode):
             box.set_colors(look["field"], look["border"], look["on_fg"], look["accent"])
-        self._check_row(other_form, tr(31), self.autoplay, row_h)
-        self._check_row(other_form, tr(67), self.check_updates, row_h)
+        autoplay_row = self._check_row(other_form, tr(31), self.autoplay, row_h)
+        self._tag_row(other_form, autoplay_row, 31)
+        update_row = self._check_row(other_form, tr(67), self.check_updates, row_h)
+        self._tag_row(other_form, update_row, 67)
         if UPDATE_CHANNEL == "draft":
             self.check_updates.setEnabled(False)
         self.check_updates.toggled.connect(lambda _checked: self._sync_update_row())
+        debug_row = self._check_row(other_form, tr(196), self.debug_mode, row_h)
+        self._tag_row(other_form, debug_row, 196)
+        self._other_form = other_form
+        self.download_logs = QPushButton(tr(197), other)
+        self.download_logs.clicked.connect(self._download_logs)
+        self.debug_mode.toggled.connect(self._on_debug_toggled)
         self.reset_other = QPushButton(tr(70))
         self.reset_other.clicked.connect(self._reset_standard)
         self.update_group = QWidget()
@@ -2738,6 +2993,8 @@ class SettingsDialog(QDialog):
         update_layout.addWidget(self.update_note)
         update_layout.addWidget(self.download_button, 0, Qt.AlignmentFlag.AlignLeft)
         other_form.addRow(self.reset_other)
+        self._sync_debug_button()
+        self._other_page = other
         self.tabs.insertTab(1, other, tr(30))
 
         about = QWidget()
@@ -2851,6 +3108,8 @@ class SettingsDialog(QDialog):
         buttons = QHBoxLayout()
         ok = QPushButton(tr(43))
         cancel = QPushButton(tr(44))
+        self._ok_button = ok
+        self._cancel_button = cancel
         ok.clicked.connect(self._accept)
         cancel.clicked.connect(self.reject)
         buttons.addWidget(ok)
@@ -2883,7 +3142,13 @@ class SettingsDialog(QDialog):
             self.tabs.addTab(area, title)
             if not enabled:
                 self.tabs.setTabEnabled(self.tabs.count() - 1, False)
-            if page is self._about_page:
+            if page is self._room_page:
+                self._room_page = area
+            elif page is self._other_page:
+                self._other_page = area
+            elif page is self._theme_page:
+                self._theme_page = area
+            elif page is self._about_page:
                 self._about_page = area
             if page is self._dev_page:
                 self._dev_page = area
@@ -3428,7 +3693,8 @@ class SettingsDialog(QDialog):
         scales = ((self.chat_size, "chatFontSize"), (self.ui_size, "uiFontSize"),
                   (self.sub_size, "subFontSize"))
         boxes = ((self.autoplay, "autoplayNext"), (self.fastforward, "fastforwardOnDesync"),
-                 (self.slowdown, "slowOnDesync"), (self.check_updates, "checkUpdates"))
+                 (self.slowdown, "slowOnDesync"), (self.check_updates, "checkUpdates"),
+                 (self.debug_mode, "debugMode"))
         for widget, key in combos + scales + boxes:
             widget.blockSignals(True)
             value = defaults[key]
@@ -3459,9 +3725,13 @@ class SettingsDialog(QDialog):
             self._dev_loading = False
             self._apply_settings_edges()
         self._hide_dev_tab()
+        self._sync_debug_button()
+        if hasattr(window, "_apply_debug_mode"):
+            window._apply_debug_mode(False)
         window._apply_volume_max()
         window._apply_youtube_quality()
         window._retranslate()
+        self._retranslate()
         self._apply_room_lock()
         self._apply_settings_font()
         self._sync_update_row()
@@ -3615,6 +3885,7 @@ class SettingsDialog(QDialog):
             "language": self.language.currentData() or "English",
             "youtubeQuality": self.youtube_quality.currentData(),
             "checkUpdates": self.check_updates.isChecked(),
+            "debugMode": self.debug_mode.isChecked(),
             "style": self.style_pick.currentData() or "modern",
             "dev": deepcopy(self.parent()._dev),
             "devTab": bool(self.parent().app.store.data["appearance"].get("devTab")),
@@ -3675,11 +3946,58 @@ class SettingsDialog(QDialog):
 
     def _connect_youtube(self):
         dialog = YouTubeConnect(self)
-        dialog.changed.connect(lambda: self.parent()._set("ytdl-raw-options", playback_options()))
+        proxy_mgr = getattr(self.parent().app, "proxy", None) if self.parent() is not None else None
+        proxy_url = _proxy_url(proxy_mgr)
+        dialog.changed.connect(lambda: self._on_youtube_cookies_changed(proxy_url))
         try:
             dialog.exec()
         finally:
             dialog.deleteLater()
+
+    def _on_youtube_cookies_changed(self, proxy_url):
+        window = self.parent()
+        if window is None:
+            return
+        window._set("ytdl-raw-options", playback_options(proxy_url))
+        resolver = getattr(window.app, "resolver", None)
+        if resolver is not None:
+            resolver.invalidate()
+
+    def _sync_debug_button(self):
+        other_form = self._other_form
+        checked = self.debug_mode.isChecked()
+        in_form = other_form.indexOf(self.download_logs) >= 0
+        if checked and not in_form:
+            reset_idx, _ = other_form.getWidgetPosition(self.reset_other)
+            other_form.insertRow(max(0, reset_idx), self.download_logs)
+        elif not checked and in_form:
+            other_form.takeRow(self.download_logs)
+        self.download_logs.setVisible(checked)
+
+    def _on_debug_toggled(self, checked):
+        self._sync_debug_button()
+        self._fit_settings_pages()
+        window = self.parent()
+        if window is not None and hasattr(window, "_apply_debug_mode"):
+            window._apply_debug_mode(bool(checked))
+
+    def _download_logs(self):
+        folder = QFileDialog.getExistingDirectory(self, tr(198))
+        if not folder:
+            return
+        window = self.parent()
+        app = getattr(window, "app", None) if window is not None else None
+        try:
+            saved = diag.export_to_dir(folder, app=app, window=window)
+        except OSError as exc:
+            QMessageBox.warning(self, tr(197), trf(200, str(exc)))
+            return
+        QMessageBox.information(self, tr(197), trf(199, str(saved)))
+
+    def _connect_proxy(self):
+        window = self.parent()
+        if window is not None and hasattr(window, "_open_proxy"):
+            window._open_proxy(self)
 
     def _edit_room(self):
         window = self.parent()
@@ -3830,6 +4148,8 @@ class SettingsDialog(QDialog):
             window._bar_h = int(window._dev.get("bar", BAR_HEIGHT))
             window._panel_width = self._panel_before
             window._panel_pos = deepcopy(self._position_before)
+            if hasattr(window, "_apply_debug_mode"):
+                window._apply_debug_mode(bool(self._theme_before.get("debugMode", False)))
             window.apply_theme()
             window._place_overlays()
         super().reject()
@@ -3857,6 +4177,53 @@ class SettingsDialog(QDialog):
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.picked:
             edit.setText(dialog.picked)
 
+    def _tag_row(self, form, field, number):
+        label = form.labelForField(field)
+        if label is not None:
+            self._tr_rows.append((label, number))
+
+    def _tag_rows(self, form, pairs):
+        for field, number in pairs:
+            self._tag_row(form, field, number)
+
+    def _retranslate(self):
+        self.setWindowTitle(tr(15))
+        self._dev_button.setText(tr(77))
+        self._ok_button.setText(tr(43))
+        self._cancel_button.setText(tr(44))
+        self._connect.setText(tr(21))
+        self.youtube_connect.setText(tr(124))
+        self.proxy_connect.setText(tr(178))
+        self.download_logs.setText(tr(197))
+        self.reset_other.setText(tr(70))
+        self.update_button.setText(tr(62))
+        self.download_button.setText(tr(68))
+        for page, number in ((self._room_page, 16), (self._other_page, 30),
+                             (self._theme_page, 22), (self._about_page, 39),
+                             (self._dev_page, 77)):
+            if page is not None:
+                index = self.tabs.indexOf(page)
+                if index >= 0:
+                    self.tabs.setTabText(index, tr(number))
+        for label, number in self._tr_rows:
+            label.setText(tr(number))
+        for combo, labels in (
+            (self.theme, {"auto": 57, "dark": 23, "light": 24}),
+            (self.style_pick, {"classic": 72, "modern": 73}),
+            (self.overlay, {"horizontal": 36, "vertical": 37}),
+            (self.main_panel, {"right": 116, "left": 117}),
+            (self.language, {"System": 143, "English": 105, "Russian": 106}),
+        ):
+            for index in range(combo.count()):
+                number = labels.get(combo.itemData(index))
+                if number is not None:
+                    combo.setItemText(index, tr(number))
+        if self._download_version:
+            self.update_note.setText(trf(64, self._download_version))
+        elif self.update_note.text() and not self._checking:
+            self._sync_update_row()
+        self._fit_settings_pages()
+
     def _check_row(self, form, text, box, height):
         host = QWidget()
         host.setMinimumHeight(height)
@@ -3865,6 +4232,7 @@ class SettingsDialog(QDialog):
         row.addStretch(1)
         row.addWidget(box)
         form.addRow(text, host)
+        return host
 
     def _style_popup(self, combo):
         window = self.parent()
@@ -4106,6 +4474,7 @@ class PipWindow(QWidget):
 
 class MainWindow(QMainWindow):
     release_ready = Signal()
+    youtubeTitleReady = Signal(str, str)
 
     def __init__(self, app):
         super().__init__()
@@ -4124,6 +4493,7 @@ class MainWindow(QMainWindow):
         self._bar_open = True
         self._pip = False
         self._pip_pending = False
+        self._pip_restore_state = Qt.WindowState.WindowNoState
         self._users = []
         self._chat_lines = []
         self._arm_play = None
@@ -4132,6 +4502,8 @@ class MainWindow(QMainWindow):
         self._pos_when = time.monotonic()
         self._speed = 1.0
         self._paused = True
+        self._last_elapsed = None
+        self._last_duration_str = None
         self._playlist = []
         self._current_path = ""
         self._listed_path = ""
@@ -4147,6 +4519,12 @@ class MainWindow(QMainWindow):
         self._quality_open = False
         self._stream = ("", "", 0)
         self._title_requests = {}
+        self._proxy_state = "off"
+        self._proxy_text = ""
+        proxy_mgr = getattr(app, "proxy", None)
+        if proxy_mgr is not None:
+            self._proxy_state, self._proxy_text, _ = proxy_mgr.status()
+        self.youtubeTitleReady.connect(self._rename_youtube)
         self._room_names = set()
         self._room_was_ready = False
         self._volume_flash = False
@@ -4177,7 +4555,7 @@ class MainWindow(QMainWindow):
         self._ui_timer.start()
         self._knob_timer = QTimer(self)
         self._knob_timer.setInterval(33)
-        self._knob_timer.timeout.connect(self._move_knob)
+        self._knob_timer.timeout.connect(self._knob_tick)
         self._knob_timer.start()
         self._release = {"done": False, "version": None, "error": False}
         self._release_running = False
@@ -4192,8 +4570,10 @@ class MainWindow(QMainWindow):
         threading.Thread(target=self._release_worker, daemon=True).start()
 
     def _release_worker(self):
+        proxy_mgr = getattr(self.app, "proxy", None)
+        proxy_url = _proxy_url(proxy_mgr)
         try:
-            found = fetch_newer_stable(__version__)
+            found = fetch_newer_stable(__version__, proxy_url=proxy_url)
             self._release = {"done": True, "version": found, "error": False}
         except Exception:
             self._release = {"done": True, "version": None, "error": True}
@@ -4218,13 +4598,25 @@ class MainWindow(QMainWindow):
         col = QVBoxLayout(column)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
-        self.video = Picture(self.app.runtime)
+        stream_proxy = getattr(self.app, "stream_proxy", None)
+        proxy_port = getattr(stream_proxy, "port", 0) if stream_proxy is not None else 0
+        resolver = getattr(self.app, "resolver", None)
+        try:
+            self.video = Picture(self.app.runtime, proxy_port=proxy_port, resolver=resolver)
+        except TypeError:
+            try:
+                self.video = Picture(self.app.runtime, proxy_port=proxy_port)
+            except TypeError:
+                self.video = Picture(self.app.runtime)
+        if resolver is not None and hasattr(self.video, "set_resolver"):
+            self.video.set_resolver(resolver)
         self.video.fullscreenRequested.connect(self._toggle_full)
         self.video.volumeChanged.connect(self._show_volume)
         self.video.arrowPressed.connect(self._on_arrow)
         self.video.filesDropped.connect(self._open_drop, Qt.ConnectionType.QueuedConnection)
         self.video.enterPressed.connect(self._enter_chat)
         self.video.youtubeAuthRequired.connect(self._youtube_auth_required)
+        self.video.youtubeLoadFailed.connect(self._youtube_load_failed)
         self.board.repaint_frame = self.video.redraw
         self.video.notes = self.board.paint_on
         col.addWidget(self.video, 1)
@@ -4392,6 +4784,24 @@ class MainWindow(QMainWindow):
         inside.addWidget(self.banner_text)
         inside.addStretch(1)
         inside.addWidget(self.banner_dot)
+        self.proxy_banner = ClickBox()
+        self.proxy_banner.setObjectName("banner")
+        self.proxy_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.proxy_banner.setAutoFillBackground(True)
+        self.proxy_banner.setFixedHeight(44)
+        self.proxy_banner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.proxy_banner.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation, True)
+        self.proxy_banner.clicked.connect(self._open_proxy)
+        proxy_inside = QHBoxLayout(self.proxy_banner)
+        proxy_inside.setContentsMargins(12, 0, 12, 0)
+        proxy_inside.setSpacing(6)
+        self.proxy_banner_text = QLabel(tr(179))
+        self.proxy_banner_dot = QLabel("●")
+        self.proxy_banner_text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.proxy_banner_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        proxy_inside.addWidget(self.proxy_banner_text)
+        proxy_inside.addWidget(self.proxy_banner_dot)
+        self.proxy_banner.hide()
         self.gear = IconButton("gear")
         self.gear.setObjectName("panelicon")
         self.gear.clicked.connect(lambda: self._open_settings(1))
@@ -4402,6 +4812,7 @@ class MainWindow(QMainWindow):
         self.panel_home.clicked.connect(self._reset_panel_position)
         self.panel_home.hide()
         banner_row.addWidget(self.banner, 1)
+        banner_row.addWidget(self.proxy_banner)
         banner_row.addWidget(self.gear)
         banner_row.addWidget(self.panel_home)
         side.addLayout(banner_row)
@@ -4527,8 +4938,11 @@ class MainWindow(QMainWindow):
             return super().eventFilter(watched, event)
         if self._grip is not None and (
                 kind == QEvent.Type.UngrabMouse and watched is self.panel or
+                kind == QEvent.Type.Hide and watched is self.panel or
                 kind == QEvent.Type.WindowDeactivate and watched is self):
             self._release_grip(False)
+        if kind == QEvent.Type.MouseButtonPress:
+            self._close_popups(watched)
         if kind == QEvent.Type.MouseButtonPress and self._press_edge(event):
             return True
         if kind == QEvent.Type.MouseButtonPress and self._press_grip(watched, event):
@@ -4543,8 +4957,6 @@ class MainWindow(QMainWindow):
             return True
         if kind == QEvent.Type.MouseMove and watched is self.panel:
             self._grip_cursor(event)
-        if kind == QEvent.Type.MouseButtonPress and self._close_popups(watched):
-            return False
         if watched is self.stage and kind == QEvent.Type.Resize:
             self._place_overlays()
         elif kind == QEvent.Type.Wheel:
@@ -4821,7 +5233,7 @@ class MainWindow(QMainWindow):
         raw = self._read_tracks()
         all_subs = [track for track in raw if track.get("type") == "sub"]
         audios = [track for track in raw if track.get("type") == "audio"]
-        subs = subtitle_tracks(raw)
+        subs = subtitle_tracks(raw) if self._stream[0] else all_subs
         if all_subs:
             self._track_heading(layout, tr(12))
             self._track_row(layout, {"id": "no", "selected": not any(t.get("selected") for t in all_subs)},
@@ -4909,9 +5321,10 @@ class MainWindow(QMainWindow):
         self.panel_home.set_kind("arrow_left" if self._panel_left() else "arrow_right")
         if not self._dev.get("panel_drag", True):
             self._panel_pos = None
-        for widget in (self.banner, self.users_title, self.playlist_title, self.chat_title):
+        for widget in (self.banner, self.proxy_banner, self.users_title, self.playlist_title, self.chat_title):
             widget.setMouseTracking(True)
-            widget.setCursor(Qt.CursorShape.PointingHandCursor if widget is self.banner else Qt.CursorShape.ArrowCursor)
+            widget.setCursor(Qt.CursorShape.PointingHandCursor if widget in (self.banner, self.proxy_banner)
+                             else Qt.CursorShape.ArrowCursor)
         accent = appearance.get("accentColor")
         self.setStyleSheet(_stylesheet(theme, accent, self._face_paint(theme)) + self._chrome_css(theme))
         dev = _dev_values(appearance, self._dev)
@@ -5135,13 +5548,27 @@ class MainWindow(QMainWindow):
         self._apply_volume_max()
         self._apply_subtitles()
         self._apply_youtube_quality()
+        self._apply_debug_mode(bool(self.app.store.data["appearance"].get("debugMode")))
+
+    def _apply_debug_mode(self, enabled):
+        flag = bool(enabled)
+        diag.set_enabled(flag, app=getattr(self, "app", None), window=self)
+        if hasattr(self.video, "set_debug_mode"):
+            self.video.set_debug_mode(flag)
 
     def _apply_youtube_quality(self):
-        selected = youtube_format(self.app.store.data["appearance"].get("youtubeQuality"))
+        height = self.app.store.data["appearance"].get("youtubeQuality")
+        selected = youtube_format(height)
+        resolver = getattr(self.app, "resolver", None)
+        if resolver is not None:
+            resolver.set_quality(height)
         if self.ctl is not None:
             self._set("ytdl-format", selected)
         elif self.video.mpv is not None:
             self.video.mpv.ytdl_format = selected
+        proxy_mgr = getattr(self.app, "proxy", None)
+        if proxy_mgr is not None and self.ctl is not None:
+            self._set("ytdl-raw-options", playback_options(_proxy_url(proxy_mgr)))
 
     def _apply_subtitles(self):
         if self.ctl is None:
@@ -5244,7 +5671,9 @@ class MainWindow(QMainWindow):
             self._grip = ("height", origin, self.chat.height())
         elif watched is self.panel and self._width_grip(local):
             self._grip = ("width", origin, self._panel_width)
-        elif self._dev.get("panel_drag", True) and watched in (self.panel, self.banner, self.users_title, self.playlist_title, self.chat_title):
+        elif self._dev.get("panel_drag", True) and watched in (
+                self.panel, self.banner, getattr(self, "proxy_banner", None),
+                self.users_title, self.playlist_title, self.chat_title):
             self._grip = ("move", origin, self.panel.pos(), watched)
         else:
             return False
@@ -5283,8 +5712,8 @@ class MainWindow(QMainWindow):
             elif grip[0] == "height":
                 self.app.store.data["appearance"]["dev"] = deepcopy(self._dev)
                 self.app.store.save()
-        elif click_banner and grip[0] == "move" and grip[3] is self.banner:
-            self.banner.clicked.emit()
+        elif click_banner and grip[0] == "move" and grip[3] in (self.banner, getattr(self, "proxy_banner", None)):
+            grip[3].clicked.emit()
 
     def _reset_panel_position(self):
         self._panel_pos = None
@@ -5576,13 +6005,27 @@ class MainWindow(QMainWindow):
             if bar.isVisible():
                 bar.raise_()
 
+    def _same_media(self, first, second):
+        first = str(first or "")
+        second = str(second or "")
+        if not first or not second:
+            return False
+        if first == second:
+            return True
+        yt_first = video_url(first)
+        yt_second = video_url(second)
+        if yt_first or yt_second:
+            return bool(yt_first and yt_first == yt_second)
+        p_first = Path(first)
+        p_second = Path(second)
+        if p_first.parent == Path(".") or p_second.parent == Path("."):
+            return p_first.name == p_second.name
+        return os.path.normpath(first) == os.path.normpath(second)
+
     def _toggle_pause(self):
         loaded = str(self._get("path") or "")
         wanted = self._current_path
-        same = bool(wanted) and bool(loaded) and (
-            loaded == wanted or Path(loaded).name == Path(wanted).name
-        )
-        if wanted and not same:
+        if wanted and not self._same_media(loaded, wanted):
             self._play_path(wanted, start=True)
             return
         self._hold_pause = None
@@ -5678,6 +6121,8 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         ok = QPushButton(tr(43))
         cancel = QPushButton(tr(44))
+        self._ok_button = ok
+        self._cancel_button = cancel
         ok.setDefault(True)
         ok.setEnabled(False)
         cancel.setAutoDefault(False)
@@ -5698,6 +6143,10 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def _fetch_youtube_title(self, url):
+        resolver = getattr(self.app, "resolver", None)
+        if resolver is not None:
+            resolver.prefetch(url, on_title=self.youtubeTitleReady.emit)
+            return
         if url in self._title_requests:
             return
         query = urlencode({"url": url, "format": "json"})
@@ -5766,8 +6215,13 @@ class MainWindow(QMainWindow):
         self._pos_when = time.monotonic()
         self._arm_play = path if start else None
         self._hold_pause = None if start else path
+        resolver = getattr(self.app, "resolver", None)
+        if resolver is not None and video_url(path) and hasattr(self.video, "set_resolved"):
+            payload = resolver.get_cached_payload(path)
+            self.video.set_resolved(json.dumps(payload, ensure_ascii=False) if payload else "")
         client = getattr(self.app, "client", None)
         player = getattr(client, "_player", None) if client is not None else None
+        diag.log("player", "open path", path=sanitize_url(path), start=start, syncplay=bool(player is not None))
         if player is not None:
             from twisted.internet import reactor
             reactor.callFromThread(client.openFile, path, True)
@@ -5795,7 +6249,7 @@ class MainWindow(QMainWindow):
             self._current_path = ""
             self._arm_play = self._hold_pause = None
             self._cmd("stop")
-            me = str(self.app.store.data["connection"].get("name") or "")
+            me = self._me()
             self._users = [{**person, "file": "", "size": None, "duration": None,
                             "youtube": "", "title": "", "height": 0}
                            if person["name"] == me else person for person in self._users]
@@ -5846,21 +6300,25 @@ class MainWindow(QMainWindow):
         pal.update(self._face_paint(theme))
         row_h = max(24, QFontMetrics(self.files.font()).height() + 12)
         scroll = self.files.verticalScrollBar().value()
-        self.files.clear()
-        for index, item in enumerate(self._playlist, start=1):
-            row = QListWidgetItem("{}. {}".format(index, item["name"]))
-            row.setSizeHint(QSize(0, row_h))
-            row.setData(Qt.ItemDataRole.UserRole, item["path"])
-            if item["path"] == self._current_path:
-                row.setBackground(QColor(pal["accent"]))
-                row.setForeground(QColor(pal["on_fg"]))
-            self.files.addItem(row)
-        self.files.set_mark(pal["accent"], pal["border"])
-        resized = self._fit_playlist()
-        if self._listed_path != self._current_path:
-            self._center_current_file()
-        elif not resized:
-            self.files.verticalScrollBar().setValue(scroll)
+        self.files.setUpdatesEnabled(False)
+        try:
+            self.files.clear()
+            for index, item in enumerate(self._playlist, start=1):
+                row = QListWidgetItem("{}. {}".format(index, item["name"]))
+                row.setSizeHint(QSize(0, row_h))
+                row.setData(Qt.ItemDataRole.UserRole, item["path"])
+                if item["path"] == self._current_path:
+                    row.setBackground(QColor(pal["accent"]))
+                    row.setForeground(QColor(pal["on_fg"]))
+                self.files.addItem(row)
+            self.files.set_mark(pal["accent"], pal["border"])
+            resized = self._fit_playlist()
+            if self._listed_path != self._current_path:
+                self._center_current_file()
+            elif not resized:
+                self.files.verticalScrollBar().setValue(scroll)
+        finally:
+            self.files.setUpdatesEnabled(True)
         self._listed_path = self._current_path
         has_files = bool(self._playlist)
         self.tracks_btn.setEnabled(has_files)
@@ -6021,6 +6479,8 @@ class MainWindow(QMainWindow):
         if before.get("panelWidth") != after.get("panelWidth") and "panel" not in self._dev:
             self._panel_width = bounded_panel(after["panelWidth"])
             self._place_overlays()
+        if before.get("debugMode") != after.get("debugMode"):
+            self._apply_debug_mode(bool(after.get("debugMode")))
         if dialog.connection and (dialog.wants_connect or self._connection_changed(dialog.connection)):
             self.app.on_command({"c": "connect", **dialog.connection})
             self._refresh_banner()
@@ -6054,7 +6514,20 @@ class MainWindow(QMainWindow):
         })
         self._refresh_banner()
 
+    def _open_proxy(self, parent=None):
+        proxy_mgr = getattr(self.app, "proxy", None)
+        dialog = ProxyConnect(proxy_mgr, parent or self)
+        dialog.saved.connect(lambda settings: self.app.on_command({"c": "proxy", "settings": settings}))
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _get(self, name):
+        if hasattr(self.video, "cached"):
+            hit, value = self.video.cached(name)
+            if hit:
+                return value
         if not self.ctl:
             return None
         try:
@@ -6118,9 +6591,25 @@ class MainWindow(QMainWindow):
                 self._add_chat("", event.get("text") or "")
             elif kind == "users":
                 self._on_users(event)
+            elif kind == "proxy":
+                self._on_proxy(event)
+            elif kind == "youtube-error":
+                if event.get("auth"):
+                    self._youtube_auth_required()
+                elif event.get("detail"):
+                    self._youtube_load_failed(event["detail"])
+
+    def _on_proxy(self, event):
+        self._proxy_state = event.get("state") or "off"
+        self._proxy_text = event.get("text") or ""
+        proxy_mgr = getattr(self.app, "proxy", None)
+        if proxy_mgr is not None and self.ctl is not None:
+            self._set("ytdl-raw-options", playback_options(_proxy_url(proxy_mgr)))
+        self._refresh_banner()
 
     def _on_conn(self, event):
         state = event.get("state") or ""
+        diag.log("syncplay", "conn state", state=state, text=event.get("text") or "")
         was = self._connected
         self._connected = state == "connected"
         self._connecting = state == "connecting"
@@ -6175,8 +6664,25 @@ class MainWindow(QMainWindow):
             color, max(1, size)
         ))
         self.banner_dot.setStyleSheet("color: {}; background: transparent;".format(color))
+        self._refresh_proxy_banner()
         self.reconnect.setVisible(bool(self._failed and self._configured()))
         self._fit_playlist()
+
+    def _refresh_proxy_banner(self):
+        if not hasattr(self, "proxy_banner"):
+            return
+        state = getattr(self, "_proxy_state", "off")
+        if state == "off":
+            self.proxy_banner.hide()
+            return
+        color = "#3EAD62" if state == "connected" else "#D6B23A" if state == "connecting" else "#C4453C"
+        self.proxy_banner_text.setText(tr(179))
+        self.proxy_banner_text.setStyleSheet("color: {}; font-size: {}pt; background: transparent;".format(
+            color, max(1, self.font().pointSize() - 1)
+        ))
+        self.proxy_banner_dot.setStyleSheet("color: {}; background: transparent;".format(color))
+        self.proxy_banner.setToolTip(self._proxy_text or tr(179))
+        self.proxy_banner.show()
 
     def _on_users(self, event):
         now = time.monotonic()
@@ -6209,7 +6715,7 @@ class MainWindow(QMainWindow):
         self._users = people
         self._alone_users_received = True
         self._check_alone_on_entry()
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         self._known_names, joined = people_joined(self._known_names, [person["name"] for person in people], me)
         line = join_line(joined)
         if line:
@@ -6252,6 +6758,15 @@ class MainWindow(QMainWindow):
         self._paused = False
         self._pos_when = time.monotonic()
 
+    def _me(self):
+        client = getattr(self.app, "client", None)
+        userlist = getattr(client, "userlist", None) if client is not None else None
+        current = getattr(userlist, "currentUser", None) if userlist is not None else None
+        username = getattr(current, "username", None) if current is not None else None
+        if isinstance(username, str) and username:
+            return username
+        return str(self.app.store.data["connection"].get("name") or "")
+
     def _nick_colors(self):
         appearance = self.app.store.data["appearance"]
         theme = _shown_theme(appearance.get("theme"))
@@ -6259,7 +6774,7 @@ class MainWindow(QMainWindow):
         other = str(appearance.get("accentColor2") or "#1F6A8A")
         if len(other) != 7 or not other.startswith("#"):
             other = "#1F6A8A"
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         return me, mine, other
 
     def _paint_users(self):
@@ -6278,7 +6793,6 @@ class MainWindow(QMainWindow):
         ]
         self.room_users.set_people(people, me, mine, other, pal["border"])
         self._fit_playlist()
-        me = str(self.app.store.data["connection"].get("name") or "")
         mine = next((person for person in self._users if person["name"] == me), None)
         if mine is not None and hasattr(self, "ready"):
             self.ready.blockSignals(True)
@@ -6310,6 +6824,9 @@ class MainWindow(QMainWindow):
     def _youtube_auth_required(self):
         self._add_chat("", tr_error(161, tr(15), tr(16), tr(124)))
 
+    def _youtube_load_failed(self, detail):
+        self._add_chat("", tr_error(173, detail))
+
     def _add_chat(self, user, text):
         if not text or _hidden_line(text):
             return
@@ -6335,7 +6852,7 @@ class MainWindow(QMainWindow):
             if not replace_seek_toast(self._osd, spans, now, SLIDE):
                 self._osd.append({"born": now, "fresh": now, "spans": spans, "leave": None})
             self._refresh_osd()
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         if user and user != me:
             self._notify_background(user, text)
 
@@ -6363,7 +6880,10 @@ class MainWindow(QMainWindow):
         if not any(slider.isSliderDown() for slider in (self.slider, self._pip_window.progress)):
             self._pos_at = position
             self._pos_when = time.monotonic()
-        self.total.setText(_clock(self._duration))
+        total_text = _clock(self._duration)
+        if total_text != getattr(self, "_last_duration_str", None):
+            self._last_duration_str = total_text
+            self.total.setText(total_text)
 
         eof = self._get("eof-reached")
         ended = eof in (True, "yes", "true", 1) and self._duration > 0
@@ -6381,40 +6901,48 @@ class MainWindow(QMainWindow):
         for slider in (self.slider, self._pip_window.progress):
             slider.set_buffered(ranges, self._duration)
         if self._arm_play and self._duration > 0:
-            same = current == self._arm_play or Path(str(current)).name == Path(self._arm_play).name
-            if same and current:
+            if self._same_media(current, self._arm_play):
                 self._set("pause", "no")
                 self._paused = False
                 self._arm_play = None
         elif self._hold_pause and self._duration > 0:
-            same = current == self._hold_pause or Path(str(current)).name == Path(self._hold_pause).name
-            if same and current:
+            if self._same_media(current, self._hold_pause):
                 self._set("pause", "yes")
                 self._paused = True
                 self._hold_pause = None
         self._move_knob()
         loaded = bool(self._current_path or current)
         self._awake.set_playing(loaded and not self._paused and not ended)
-        self._refresh_youtube(video_url(current) if self._playlist else "")
+        self._refresh_youtube(video_url(self._current_path or current) if self._playlist else "")
         self._apply_bar_buttons()
 
     def _refresh_youtube(self, url):
-        pending = video_url(self._arm_play or self._hold_pause)
+        pending = self._arm_play or self._hold_pause
         if pending:
-            url = pending
+            url = video_url(pending)
         loaded = bool(url) and video_url(self._get("path")) == url
-        if loaded:
-            tracks = self._read_tracks()
-            selected = next((track for track in tracks if track.get("type") == "audio" and track.get("selected")), None)
-            if selected:
-                for _name, best in audio_tracks(tracks):
-                    if track_language(best) == track_language(selected) and best.get("id") != selected.get("id"):
-                        self._set("aid", best["id"])
         height = 0
         if loaded:
-            height = next((resolution(track.get("demux-h")) for track in tracks
-                           if track.get("type") == "video" and track.get("selected")), 0)
+            raw_tracks = self._get("track-list")
+            if url == getattr(self, "_yt_tracks_url", None) and raw_tracks is getattr(self, "_yt_tracks_raw", None):
+                height = getattr(self, "_yt_tracks_height", 0)
+            else:
+                tracks = [track for track in raw_tracks if isinstance(track, dict)] if isinstance(raw_tracks, list) else []
+                selected = next((track for track in tracks if track.get("type") == "audio" and track.get("selected")), None)
+                if selected:
+                    for _name, best in audio_tracks(tracks):
+                        if track_language(best) == track_language(selected) and best.get("id") != selected.get("id"):
+                            self._set("aid", best["id"])
+                height = next((resolution(track.get("demux-h")) for track in tracks
+                               if track.get("type") == "video" and track.get("selected")), 0)
+                self._yt_tracks_url = url
+                self._yt_tracks_raw = raw_tracks
+                self._yt_tracks_height = height
             height = height or resolution(self._get("video-params/h"))
+        else:
+            self._yt_tracks_url = ""
+            self._yt_tracks_raw = None
+            self._yt_tracks_height = 0
         self.quality_btn.set_quality(height)
         title = next((item["name"] for item in self._playlist
                       if url and item["path"] == url and not video_url(item["name"])), "")
@@ -6472,15 +7000,25 @@ class MainWindow(QMainWindow):
             shown = min(self._duration, max(0.0, shown))
         return max(0.0, shown)
 
+    def _knob_tick(self):
+        if self._paused and not any(slider.isSliderDown() for slider in (self.slider, self._pip_window.progress)):
+            return
+        self._move_knob()
+
     def _move_knob(self):
         shown = self._shown_position()
-        self._pip_window.progress.setEnabled(self._duration > 0)
+        enabled = self._duration > 0
+        if self._pip_window.progress.isEnabled() != enabled:
+            self._pip_window.progress.setEnabled(enabled)
         value = int(round(shown / self._duration * SEEK_STEPS)) if self._duration > 0 else 0
         value = max(0, min(SEEK_STEPS, value))
         for slider in (self.slider, self._pip_window.progress):
             if not slider.isSliderDown() and value != slider.value():
                 slider.setValue(value)
-        self.elapsed.setText(_clock(shown))
+        clock = _clock(shown)
+        if clock != getattr(self, "_last_elapsed", None):
+            self._last_elapsed = clock
+            self.elapsed.setText(clock)
 
     def _refresh_osd(self):
         if self.ctl is not None and not getattr(self, "_osd_cleared", False):
@@ -6517,7 +7055,7 @@ class MainWindow(QMainWindow):
         other = str(appearance.get("accentColor2") or "#1F6A8A")
         if len(other) != 7 or not other.startswith("#"):
             other = "#1F6A8A"
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         people = []
         for person in self._users:
             if person["ready"] and now >= self._ready_until.get(person["name"], 0):
@@ -6573,7 +7111,8 @@ class MainWindow(QMainWindow):
         self._pip_window.layout().addWidget(self.video)
         self.video.notes = None
         self._pip_placeholder.show()
-        area = self.screen().availableGeometry()
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 720)
         self._pip_window.resize(480, 270)
         self._pip_window.move(area.right() - 480 - 24, area.bottom() - 270 - 24)
         self._pip_window.show()
