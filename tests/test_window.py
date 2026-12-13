@@ -33,7 +33,7 @@ from yucha.bridge import Bridge
 from yucha.player_ui import PlayerUI
 from yucha.configstore import DEFAULTS, ConfigStore
 from yucha import __version__, i18n
-from yucha.window import EdgeScroll, MainWindow, SettingsDialog, YouTubeConnect, _palette
+from yucha.window import EdgeScroll, MainWindow, SettingsDialog, StarPassword, YouTubeConnect, _palette
 from yucha.youtube import cookie_file
 
 
@@ -44,6 +44,7 @@ class PictureStub(QWidget):
     filesDropped = Signal(list)
     enterPressed = Signal()
     youtubeAuthRequired = Signal()
+    youtubeLoadFailed = Signal(str)
 
     def __init__(self, runtime):
         super().__init__()
@@ -2092,6 +2093,89 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(dialog.port.font().pointSize(), 10)
         self.assertEqual(dialog._page_h, 545)
         dialog.reject()
+
+    def test_local_subtitles_are_all_listed_while_youtube_keeps_language_filter(self):
+        from PySide6.QtCore import QLocale
+        window = self.window
+        window._current_path = "/tmp/anime.mkv"
+        window._playlist = [{"path": "/tmp/anime.mkv", "name": "anime.mkv"}]
+        window._stream = ("", "", 0)
+        window.ctl.properties.update({
+            "path": "/tmp/anime.mkv",
+            "track-list": [
+                {"id": 1, "type": "audio", "lang": "jpn"},
+                {"id": 2, "type": "sub", "title": "Forced"},
+                {"id": 3, "type": "sub", "lang": "ja", "title": "Japanese"},
+                {"id": 4, "type": "sub", "lang": "en", "title": "English"},
+            ],
+        })
+        with patch("yucha.youtube.QLocale.system", return_value=QLocale("ru_RU")):
+            window._fill_tracks()
+        labels = [button.text() for button in window.tracks_pop.findChildren(QPushButton)]
+        self.assertIn("Forced", labels)
+        self.assertIn("Japanese", labels)
+        self.assertIn("English", labels)
+
+    def test_switching_from_youtube_to_local_file_clears_youtube_state_before_mpv_switches(self):
+        window = self.window
+        url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        window._playlist = [{"path": url, "name": "Video"}, {"path": "/tmp/next.mkv", "name": "next.mkv"}]
+        window._current_path = url
+        window._stream = (url, "Video", 720)
+        window.ctl.properties.update({"path": url, "video-params/h": 720, "duration": 60})
+        window._play_path("/tmp/next.mkv", start=True)
+        window._refresh_transport()
+        self.assertEqual(window._stream, ("", "", 0))
+        self.assertTrue(window.quality_btn.isHidden())
+
+    def test_same_media_distinguishes_same_basename_in_different_directories(self):
+        window = self.window
+        self.assertFalse(window._same_media("/season1/ep1.mkv", "/season2/ep1.mkv"))
+        self.assertTrue(window._same_media("/season1/ep1.mkv", "/season1/./ep1.mkv"))
+        self.assertTrue(window._same_media("ep1.mkv", "/season1/ep1.mkv"))
+
+    def test_star_password_supports_select_all_replace_and_set_text(self):
+        from PySide6.QtGui import QKeySequence
+        field = StarPassword("first")
+        self.assertEqual(field.text(), "first")
+        self.assertEqual(QLineEdit.text(field), "*****")
+        field.setText("second")
+        self.assertEqual(field.text(), "second")
+        QTest.keySequence(field, QKeySequence.StandardKey.SelectAll)
+        QTest.keyClick(field, Qt.Key.Key_Backspace)
+        self.assertEqual(field.text(), "")
+        QTest.keyClicks(field, "abc")
+        self.assertEqual(field.text(), "abc")
+        QTest.keySequence(field, QKeySequence.StandardKey.SelectAll)
+        QTest.keyClick(field, Qt.Key.Key_X)
+        self.assertEqual(field.text(), "x")
+
+    def test_clicking_panel_closes_open_popups_and_reset_retranslates_dialog(self):
+        window = self.window
+        window.show()
+        window.set_panel(True)
+        window._toggle_tracks_popup()
+        self.assertTrue(window._tracks_open)
+        QTest.mouseClick(window.panel, Qt.MouseButton.LeftButton)
+        self.assertFalse(window._tracks_open)
+        self.assertTrue(window.tracks_pop.isHidden())
+
+        self.store.data["appearance"]["language"] = "Russian"
+        i18n.use("Russian")
+        dialog = self.dialog()
+        self.assertEqual(dialog.windowTitle(), i18n.tr(15))
+        with patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8", "LANGUAGE": "en"}):
+            dialog._reset_standard()
+            self.assertEqual(dialog.windowTitle(), "Settings")
+            self.assertEqual(dialog._ok_button.text(), "OK")
+        dialog.reject()
+
+    def test_renamed_room_user_matches_me_in_window(self):
+        window = self.window
+        self.app.client.userlist = SimpleNamespace(currentUser=SimpleNamespace(username="me2"))
+        window._on_users({"list": [{"name": "me2", "ready": True, "file": ""}]})
+        self.assertEqual(window._me(), "me2")
+        self.assertTrue(window.ready.isChecked())
 
 
 if __name__ == "__main__":

@@ -19,4 +19,5 @@
 | YUCHA-168 | The settings export could not be written to the selected file. |
 | YUCHA-171 | The desktop file transfer portal returned no accessible paths for the drop. |
 | YUCHA-172 | A video selected to complete a drop is missing or unreadable. |
+| YUCHA-173 | The YouTube stream extractor failed to resolve the video. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

@@ -55,6 +55,16 @@ class EngineTests(unittest.TestCase):
         self.assertIn("HTTP error 403 Forbidden", output.getvalue())
         self.assertIn("confirm your age", output.getvalue())
 
+    def test_youtube_load_error_reports_once_for_non_bot_ytdl_failures(self):
+        engine = SimpleNamespace(youtube_auth_failed=False, youtube_load_failed=False,
+                                 youtubeAuthRequired=Mock(), youtubeLoadFailed=Mock())
+        with redirect_stderr(io.StringIO()):
+            Picture._on_log(engine, "error", "ytdl_hook", "ERROR: [youtube] vid123: Video unavailable")
+            Picture._on_log(engine, "error", "ytdl_hook", "youtube-dl failed: unexpected error occurred")
+        engine.youtubeAuthRequired.emit.assert_not_called()
+        engine.youtubeLoadFailed.emit.assert_called_once_with("Video unavailable")
+        self.assertTrue(engine.youtube_load_failed)
+
     def test_cdn_denial_is_retried_without_leaving_video_missing_or_retrying_forever(self):
         video = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\n" + (b"FRAME\n" + bytes([128]) * 6) * 50
         for retry, permanent, expected_requests in ((False, False, 1), (True, False, 2), (True, True, 3)):

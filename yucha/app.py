@@ -110,15 +110,17 @@ class App(object):
             appearance["checkUpdates"] = bool(command.get("checkUpdates", appearance.get("checkUpdates", True)))
             if command.get("uiFontSize") is not None:
                 appearance["uiFontSize"] = bounded_int(command.get("uiFontSize"), 13, 10, 16)
-            appearance["autoplayNext"] = bool(command.get("autoplayNext"))
-            appearance["fastforwardOnDesync"] = bool(command.get("fastforwardOnDesync", True))
-            appearance["slowOnDesync"] = bool(command.get("slowOnDesync", True))
+            appearance["autoplayNext"] = bool(command.get("autoplayNext", appearance.get("autoplayNext", False)))
+            appearance["fastforwardOnDesync"] = bool(
+                command.get("fastforwardOnDesync", appearance.get("fastforwardOnDesync", True))
+            )
+            appearance["slowOnDesync"] = bool(command.get("slowOnDesync", appearance.get("slowOnDesync", True)))
             try:
-                ceiling = int(command.get("volumeMax", 100))
+                ceiling = int(command.get("volumeMax", appearance.get("volumeMax", 100)))
             except (TypeError, ValueError):
                 ceiling = 100
             appearance["volumeMax"] = max(100, min(130, ceiling))
-            overlay = command.get("volumeOverlay") or "horizontal"
+            overlay = command.get("volumeOverlay") or appearance.get("volumeOverlay") or "horizontal"
             appearance["volumeOverlay"] = "vertical" if overlay == "vertical" else "horizontal"
             side = command.get("mainPanel", appearance.get("mainPanel", "right"))
             appearance["mainPanel"] = "left" if side == "left" else "right"
@@ -129,8 +131,10 @@ class App(object):
             appearance["language"] = language
             appearance["youtubeQuality"] = youtube_quality(command.get("youtubeQuality", appearance.get("youtubeQuality")))
             appearance["subFont"] = font_name(command.get("subFont", appearance.get("subFont")))
-            appearance["subFontSize"] = bounded_int(command.get("subFontSize"), 55, 52, 58)
-            appearance["subColor"] = hex_color(command.get("subColor"), "#FFFFFF")
+            appearance["subFontSize"] = bounded_int(
+                command.get("subFontSize"), appearance.get("subFontSize") or 55, 52, 58
+            )
+            appearance["subColor"] = hex_color(command.get("subColor"), appearance.get("subColor") or "#FFFFFF")
             style = command.get("style") or appearance.get("style") or "modern"
             appearance["style"] = "classic" if style == "classic" else "modern"
             if "dev" in command:

@@ -85,6 +85,7 @@ class Picture(QOpenGLWidget):
     filesDropped = Signal(list)
     enterPressed = Signal()
     youtubeAuthRequired = Signal()
+    youtubeLoadFailed = Signal(str)
 
     def __init__(self, runtime, parent=None):
         super().__init__(parent)
@@ -96,10 +97,13 @@ class Picture(QOpenGLWidget):
         self.setAcceptDrops(True)
         self.error = None
         self.ctx = None
+        self._gl = None
         self.notes = None
         self._present = False
         self.mpv = None
         self._mpv_mod = None
+        self.youtube_auth_failed = False
+        self.youtube_load_failed = False
         self.ipc_path = Path(runtime) / "mpv.sock"
         try:
             if self.ipc_path.exists():
@@ -110,13 +114,25 @@ class Picture(QOpenGLWidget):
 
     def _on_log(self, level, prefix, text):
         _player_log(level, prefix, text)
-        if (prefix == "ytdl_hook" and "sign in to confirm" in text.casefold()
-                and "not a bot" in text.casefold() and not self.youtube_auth_failed):
-            self.youtube_auth_failed = True
-            self.youtubeAuthRequired.emit()
+        if prefix != "ytdl_hook":
+            return
+        lower = text.casefold()
+        if "sign in to confirm" in lower and "not a bot" in lower:
+            if not self.youtube_auth_failed:
+                self.youtube_auth_failed = True
+                self.youtubeAuthRequired.emit()
+            return
+        signal = getattr(self, "youtubeLoadFailed", None)
+        if signal is not None and level in ("error", "fatal") and not self.youtube_auth_failed and not getattr(self, "youtube_load_failed", False):
+            detail = " ".join(str(text or "").split())
+            detail = re.sub(r"^ERROR:\s*(?:\[[^\]]+\]\s*[^:]+:\s*)?", "", detail)
+            if detail:
+                self.youtube_load_failed = True
+                signal.emit(detail[:240])
 
     def _start_engine(self):
         self.youtube_auth_failed = False
+        self.youtube_load_failed = False
         mpv = _import_mpv()
         self._mpv_mod = mpv
         self.mpv = mpv.MPV(
@@ -144,6 +160,7 @@ class Picture(QOpenGLWidget):
         @self.mpv.event_callback("start-file")
         def on_start(_event):
             self.youtube_auth_failed = False
+            self.youtube_load_failed = False
 
         # Retry a transient CDN denial twice (immediately, then after one second).
         self.mpv.stream_lavf_o = {"reconnect_on_http_error": "403", "reconnect_delay_max": "1"}
@@ -179,10 +196,11 @@ class Picture(QOpenGLWidget):
     def initializeGL(self):
         mpv = self._mpv_mod
         self._proc_cb = mpv.MpvGlGetProcAddressFn(self._addr)
+        gl = QOpenGLFunctions()
+        gl.initializeOpenGLFunctions()
+        self._gl = gl
         try:
             if sys.platform.startswith("linux") and _library_version(self.mpv) >= (0, 40):
-                gl = QOpenGLFunctions()
-                gl.initializeOpenGLFunctions()
                 # libmpv's auto interop loads every vendor's driver before decoding.
                 hwdec, interop = _hardware_decoding(gl.glGetString(0x1F00), gl.glGetString(0x1F01))
                 self.mpv.hwdec = hwdec
@@ -224,8 +242,11 @@ class Picture(QOpenGLWidget):
             painter.end()
 
     def _draw_video(self, present):
-        gl = QOpenGLFunctions()
-        gl.initializeOpenGLFunctions()
+        gl = getattr(self, "_gl", None)
+        if gl is None:
+            gl = QOpenGLFunctions()
+            gl.initializeOpenGLFunctions()
+            self._gl = gl
         gl.glClearColor(0.0, 0.0, 0.0, 1.0)
         gl.glClear(GL_COLOR_BUFFER_BIT)
         if self.ctx is None:

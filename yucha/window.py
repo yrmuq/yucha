@@ -2209,6 +2209,8 @@ class ColorPick(QDialog):
         buttons = QHBoxLayout()
         ok = QPushButton(tr(43))
         cancel = QPushButton(tr(44))
+        self._ok_button = ok
+        self._cancel_button = cancel
         ok.clicked.connect(self._accept)
         cancel.clicked.connect(self.reject)
         buttons.addWidget(ok)
@@ -2335,6 +2337,10 @@ class StarPassword(QLineEdit):
     def text(self):
         return self._secret
 
+    def setText(self, text):
+        self._secret = str(text or "")
+        self._show()
+
     def _show(self):
         super().setText("*****" if self._secret else "")
         self.setCursorPosition(len(super().text()))
@@ -2345,17 +2351,21 @@ class StarPassword(QLineEdit):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.returnPressed.emit()
             return
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            super().selectAll()
+            return
+        if event.matches(QKeySequence.StandardKey.Copy) or event.matches(QKeySequence.StandardKey.Cut):
+            return
+        selected = self.hasSelectedText()
         if event.matches(QKeySequence.StandardKey.Paste):
             pasted = QApplication.clipboard().text().replace("\n", "").replace("\r", "")
-            self._secret += pasted
-        elif event.matches(QKeySequence.StandardKey.Copy) or event.matches(QKeySequence.StandardKey.Cut):
-            return
+            self._secret = pasted if selected else self._secret + pasted
         elif event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            self._secret = self._secret[:-1]
+            self._secret = "" if selected else self._secret[:-1]
         elif event.text() and event.text().isprintable() and not event.modifiers() & (
             Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
         ):
-            self._secret += event.text()
+            self._secret = event.text() if selected else self._secret + event.text()
         else:
             return
         self._show()
@@ -2589,6 +2599,11 @@ class SettingsDialog(QDialog):
         theme_form.addRow(tr(29), self.ui_size)
         theme_form.addRow(tr(55), subtitles)
         theme_form.addRow(tr(54), self.sub_size)
+        self._tr_rows = []
+        self._tag_rows(theme_form, (
+            (self.theme, 22), (self.style_pick, 71), (accents, 26),
+            (self.chat_size, 28), (self.ui_size, 29), (subtitles, 55), (self.sub_size, 54),
+        ))
         self.theme.currentIndexChanged.connect(lambda _index: self._preview_theme())
         self.style_pick.currentIndexChanged.connect(lambda _index: self._preview_theme())
         self.chat_size.valueChanged.connect(lambda _value: self._queue_theme(True))
@@ -2623,6 +2638,7 @@ class SettingsDialog(QDialog):
             (16, self.room_name),
         ):
             room_form.addRow(tr(number), field)
+            self._tag_row(room_form, field, number)
             field.returnPressed.connect(self._connect_now)
         room_box.addLayout(room_form)
         connect_row = QHBoxLayout()
@@ -2704,6 +2720,10 @@ class SettingsDialog(QDialog):
         other_form.addRow(tr(115), self.main_panel)
         other_form.addRow(tr(35), self.overlay)
         other_form.addRow(tr(34), stepper)
+        self._tag_rows(other_form, (
+            (self.language, 38), (self.youtube_quality, 144),
+            (self.main_panel, 115), (self.overlay, 35), (stepper, 34),
+        ))
         self.autoplay = BoxCheck()
         self.autoplay.setChecked(bool(appearance.get("autoplayNext")))
         self.fastforward = BoxCheck()
@@ -2715,8 +2735,10 @@ class SettingsDialog(QDialog):
         look = _palette(self._look_theme, self._look_accent)
         for box in (self.autoplay, self.fastforward, self.slowdown, self.check_updates):
             box.set_colors(look["field"], look["border"], look["on_fg"], look["accent"])
-        self._check_row(other_form, tr(31), self.autoplay, row_h)
-        self._check_row(other_form, tr(67), self.check_updates, row_h)
+        autoplay_row = self._check_row(other_form, tr(31), self.autoplay, row_h)
+        self._tag_row(other_form, autoplay_row, 31)
+        update_row = self._check_row(other_form, tr(67), self.check_updates, row_h)
+        self._tag_row(other_form, update_row, 67)
         if UPDATE_CHANNEL == "draft":
             self.check_updates.setEnabled(False)
         self.check_updates.toggled.connect(lambda _checked: self._sync_update_row())
@@ -2738,6 +2760,7 @@ class SettingsDialog(QDialog):
         update_layout.addWidget(self.update_note)
         update_layout.addWidget(self.download_button, 0, Qt.AlignmentFlag.AlignLeft)
         other_form.addRow(self.reset_other)
+        self._other_page = other
         self.tabs.insertTab(1, other, tr(30))
 
         about = QWidget()
@@ -2851,6 +2874,8 @@ class SettingsDialog(QDialog):
         buttons = QHBoxLayout()
         ok = QPushButton(tr(43))
         cancel = QPushButton(tr(44))
+        self._ok_button = ok
+        self._cancel_button = cancel
         ok.clicked.connect(self._accept)
         cancel.clicked.connect(self.reject)
         buttons.addWidget(ok)
@@ -2883,7 +2908,13 @@ class SettingsDialog(QDialog):
             self.tabs.addTab(area, title)
             if not enabled:
                 self.tabs.setTabEnabled(self.tabs.count() - 1, False)
-            if page is self._about_page:
+            if page is self._room_page:
+                self._room_page = area
+            elif page is self._other_page:
+                self._other_page = area
+            elif page is self._theme_page:
+                self._theme_page = area
+            elif page is self._about_page:
                 self._about_page = area
             if page is self._dev_page:
                 self._dev_page = area
@@ -3462,6 +3493,7 @@ class SettingsDialog(QDialog):
         window._apply_volume_max()
         window._apply_youtube_quality()
         window._retranslate()
+        self._retranslate()
         self._apply_room_lock()
         self._apply_settings_font()
         self._sync_update_row()
@@ -3857,6 +3889,51 @@ class SettingsDialog(QDialog):
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.picked:
             edit.setText(dialog.picked)
 
+    def _tag_row(self, form, field, number):
+        label = form.labelForField(field)
+        if label is not None:
+            self._tr_rows.append((label, number))
+
+    def _tag_rows(self, form, pairs):
+        for field, number in pairs:
+            self._tag_row(form, field, number)
+
+    def _retranslate(self):
+        self.setWindowTitle(tr(15))
+        self._dev_button.setText(tr(77))
+        self._ok_button.setText(tr(43))
+        self._cancel_button.setText(tr(44))
+        self._connect.setText(tr(21))
+        self.youtube_connect.setText(tr(124))
+        self.reset_other.setText(tr(70))
+        self.update_button.setText(tr(62))
+        self.download_button.setText(tr(68))
+        for page, number in ((self._room_page, 16), (self._other_page, 30),
+                             (self._theme_page, 22), (self._about_page, 39),
+                             (self._dev_page, 77)):
+            if page is not None:
+                index = self.tabs.indexOf(page)
+                if index >= 0:
+                    self.tabs.setTabText(index, tr(number))
+        for label, number in self._tr_rows:
+            label.setText(tr(number))
+        for combo, labels in (
+            (self.theme, {"auto": 57, "dark": 23, "light": 24}),
+            (self.style_pick, {"classic": 72, "modern": 73}),
+            (self.overlay, {"horizontal": 36, "vertical": 37}),
+            (self.main_panel, {"right": 116, "left": 117}),
+            (self.language, {"System": 143, "English": 105, "Russian": 106}),
+        ):
+            for index in range(combo.count()):
+                number = labels.get(combo.itemData(index))
+                if number is not None:
+                    combo.setItemText(index, tr(number))
+        if self._download_version:
+            self.update_note.setText(trf(64, self._download_version))
+        elif self.update_note.text() and not self._checking:
+            self._sync_update_row()
+        self._fit_settings_pages()
+
     def _check_row(self, form, text, box, height):
         host = QWidget()
         host.setMinimumHeight(height)
@@ -3865,6 +3942,7 @@ class SettingsDialog(QDialog):
         row.addStretch(1)
         row.addWidget(box)
         form.addRow(text, host)
+        return host
 
     def _style_popup(self, combo):
         window = self.parent()
@@ -4124,6 +4202,7 @@ class MainWindow(QMainWindow):
         self._bar_open = True
         self._pip = False
         self._pip_pending = False
+        self._pip_restore_state = Qt.WindowState.WindowNoState
         self._users = []
         self._chat_lines = []
         self._arm_play = None
@@ -4225,6 +4304,7 @@ class MainWindow(QMainWindow):
         self.video.filesDropped.connect(self._open_drop, Qt.ConnectionType.QueuedConnection)
         self.video.enterPressed.connect(self._enter_chat)
         self.video.youtubeAuthRequired.connect(self._youtube_auth_required)
+        self.video.youtubeLoadFailed.connect(self._youtube_load_failed)
         self.board.repaint_frame = self.video.redraw
         self.video.notes = self.board.paint_on
         col.addWidget(self.video, 1)
@@ -4527,8 +4607,11 @@ class MainWindow(QMainWindow):
             return super().eventFilter(watched, event)
         if self._grip is not None and (
                 kind == QEvent.Type.UngrabMouse and watched is self.panel or
+                kind == QEvent.Type.Hide and watched is self.panel or
                 kind == QEvent.Type.WindowDeactivate and watched is self):
             self._release_grip(False)
+        if kind == QEvent.Type.MouseButtonPress:
+            self._close_popups(watched)
         if kind == QEvent.Type.MouseButtonPress and self._press_edge(event):
             return True
         if kind == QEvent.Type.MouseButtonPress and self._press_grip(watched, event):
@@ -4543,8 +4626,6 @@ class MainWindow(QMainWindow):
             return True
         if kind == QEvent.Type.MouseMove and watched is self.panel:
             self._grip_cursor(event)
-        if kind == QEvent.Type.MouseButtonPress and self._close_popups(watched):
-            return False
         if watched is self.stage and kind == QEvent.Type.Resize:
             self._place_overlays()
         elif kind == QEvent.Type.Wheel:
@@ -4821,7 +4902,7 @@ class MainWindow(QMainWindow):
         raw = self._read_tracks()
         all_subs = [track for track in raw if track.get("type") == "sub"]
         audios = [track for track in raw if track.get("type") == "audio"]
-        subs = subtitle_tracks(raw)
+        subs = subtitle_tracks(raw) if self._stream[0] else all_subs
         if all_subs:
             self._track_heading(layout, tr(12))
             self._track_row(layout, {"id": "no", "selected": not any(t.get("selected") for t in all_subs)},
@@ -5576,13 +5657,27 @@ class MainWindow(QMainWindow):
             if bar.isVisible():
                 bar.raise_()
 
+    def _same_media(self, first, second):
+        first = str(first or "")
+        second = str(second or "")
+        if not first or not second:
+            return False
+        if first == second:
+            return True
+        yt_first = video_url(first)
+        yt_second = video_url(second)
+        if yt_first or yt_second:
+            return bool(yt_first and yt_first == yt_second)
+        p_first = Path(first)
+        p_second = Path(second)
+        if p_first.parent == Path(".") or p_second.parent == Path("."):
+            return p_first.name == p_second.name
+        return os.path.normpath(first) == os.path.normpath(second)
+
     def _toggle_pause(self):
         loaded = str(self._get("path") or "")
         wanted = self._current_path
-        same = bool(wanted) and bool(loaded) and (
-            loaded == wanted or Path(loaded).name == Path(wanted).name
-        )
-        if wanted and not same:
+        if wanted and not self._same_media(loaded, wanted):
             self._play_path(wanted, start=True)
             return
         self._hold_pause = None
@@ -5678,6 +5773,8 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         ok = QPushButton(tr(43))
         cancel = QPushButton(tr(44))
+        self._ok_button = ok
+        self._cancel_button = cancel
         ok.setDefault(True)
         ok.setEnabled(False)
         cancel.setAutoDefault(False)
@@ -5795,7 +5892,7 @@ class MainWindow(QMainWindow):
             self._current_path = ""
             self._arm_play = self._hold_pause = None
             self._cmd("stop")
-            me = str(self.app.store.data["connection"].get("name") or "")
+            me = self._me()
             self._users = [{**person, "file": "", "size": None, "duration": None,
                             "youtube": "", "title": "", "height": 0}
                            if person["name"] == me else person for person in self._users]
@@ -6209,7 +6306,7 @@ class MainWindow(QMainWindow):
         self._users = people
         self._alone_users_received = True
         self._check_alone_on_entry()
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         self._known_names, joined = people_joined(self._known_names, [person["name"] for person in people], me)
         line = join_line(joined)
         if line:
@@ -6252,6 +6349,15 @@ class MainWindow(QMainWindow):
         self._paused = False
         self._pos_when = time.monotonic()
 
+    def _me(self):
+        client = getattr(self.app, "client", None)
+        userlist = getattr(client, "userlist", None) if client is not None else None
+        current = getattr(userlist, "currentUser", None) if userlist is not None else None
+        username = getattr(current, "username", None) if current is not None else None
+        if isinstance(username, str) and username:
+            return username
+        return str(self.app.store.data["connection"].get("name") or "")
+
     def _nick_colors(self):
         appearance = self.app.store.data["appearance"]
         theme = _shown_theme(appearance.get("theme"))
@@ -6259,7 +6365,7 @@ class MainWindow(QMainWindow):
         other = str(appearance.get("accentColor2") or "#1F6A8A")
         if len(other) != 7 or not other.startswith("#"):
             other = "#1F6A8A"
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         return me, mine, other
 
     def _paint_users(self):
@@ -6278,7 +6384,6 @@ class MainWindow(QMainWindow):
         ]
         self.room_users.set_people(people, me, mine, other, pal["border"])
         self._fit_playlist()
-        me = str(self.app.store.data["connection"].get("name") or "")
         mine = next((person for person in self._users if person["name"] == me), None)
         if mine is not None and hasattr(self, "ready"):
             self.ready.blockSignals(True)
@@ -6310,6 +6415,9 @@ class MainWindow(QMainWindow):
     def _youtube_auth_required(self):
         self._add_chat("", tr_error(161, tr(15), tr(16), tr(124)))
 
+    def _youtube_load_failed(self, detail):
+        self._add_chat("", tr_error(173, detail))
+
     def _add_chat(self, user, text):
         if not text or _hidden_line(text):
             return
@@ -6335,7 +6443,7 @@ class MainWindow(QMainWindow):
             if not replace_seek_toast(self._osd, spans, now, SLIDE):
                 self._osd.append({"born": now, "fresh": now, "spans": spans, "leave": None})
             self._refresh_osd()
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         if user and user != me:
             self._notify_background(user, text)
 
@@ -6381,27 +6489,25 @@ class MainWindow(QMainWindow):
         for slider in (self.slider, self._pip_window.progress):
             slider.set_buffered(ranges, self._duration)
         if self._arm_play and self._duration > 0:
-            same = current == self._arm_play or Path(str(current)).name == Path(self._arm_play).name
-            if same and current:
+            if self._same_media(current, self._arm_play):
                 self._set("pause", "no")
                 self._paused = False
                 self._arm_play = None
         elif self._hold_pause and self._duration > 0:
-            same = current == self._hold_pause or Path(str(current)).name == Path(self._hold_pause).name
-            if same and current:
+            if self._same_media(current, self._hold_pause):
                 self._set("pause", "yes")
                 self._paused = True
                 self._hold_pause = None
         self._move_knob()
         loaded = bool(self._current_path or current)
         self._awake.set_playing(loaded and not self._paused and not ended)
-        self._refresh_youtube(video_url(current) if self._playlist else "")
+        self._refresh_youtube(video_url(self._current_path or current) if self._playlist else "")
         self._apply_bar_buttons()
 
     def _refresh_youtube(self, url):
-        pending = video_url(self._arm_play or self._hold_pause)
+        pending = self._arm_play or self._hold_pause
         if pending:
-            url = pending
+            url = video_url(pending)
         loaded = bool(url) and video_url(self._get("path")) == url
         if loaded:
             tracks = self._read_tracks()
@@ -6517,7 +6623,7 @@ class MainWindow(QMainWindow):
         other = str(appearance.get("accentColor2") or "#1F6A8A")
         if len(other) != 7 or not other.startswith("#"):
             other = "#1F6A8A"
-        me = str(self.app.store.data["connection"].get("name") or "")
+        me = self._me()
         people = []
         for person in self._users:
             if person["ready"] and now >= self._ready_until.get(person["name"], 0):
@@ -6573,7 +6679,8 @@ class MainWindow(QMainWindow):
         self._pip_window.layout().addWidget(self.video)
         self.video.notes = None
         self._pip_placeholder.show()
-        area = self.screen().availableGeometry()
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 720)
         self._pip_window.resize(480, 270)
         self._pip_window.move(area.right() - 480 - 24, area.bottom() - 270 - 24)
         self._pip_window.show()

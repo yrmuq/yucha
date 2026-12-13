@@ -14,6 +14,7 @@ from pathlib import Path
 
 from twisted.application.internet import ClientService
 from twisted.internet import reactor
+from twisted.internet.defer import CancelledError
 from twisted.internet.endpoints import HostnameEndpoint
 
 from syncplay import constants
@@ -282,27 +283,35 @@ def connect_network(client, host, port):
         client.protocolFactory.options = options
         client._clientSupportsTLS = True
 
+    def fail_attempt():
+        if getattr(client, "_reconnectingService", None) is not service or not client._running:
+            return
+        client.ui.showErrorMessage(getMessage("connection-failed-notification"), True)
+        client.stop(True)
+
     def retry(retries):
+        if getattr(client, "_reconnectingService", None) is not service or not client._running:
+            return None
         client._performRetryStateReset()
         if retries == 0:
             client.onDisconnect()
         if retries > constants.RECONNECT_RETRIES:
-            reactor.callLater(
-                0.1, client.ui.showErrorMessage,
-                getMessage("connection-failed-notification"), True)
-            reactor.callLater(0.1, client.stop, True)
+            reactor.callLater(0.1, fail_attempt)
             return None
         return 0.1 * (2 ** min(retries, 5))
 
-    client._reconnectingService = ClientService(
+    service = ClientService(
         client._endpoint, client.protocolFactory, retryPolicy=retry)
+    client._reconnectingService = service
     try:
-        wait = client._reconnectingService.whenConnected(failAfterFailures=1)
+        wait = service.whenConnected(failAfterFailures=1)
     except TypeError:
-        wait = client._reconnectingService.whenConnected()
-    client._reconnectingService.startService()
+        wait = service.whenConnected()
+    service.startService()
 
     def connected_now(protocol):
+        if getattr(client, "_reconnectingService", None) is not service or not client._running:
+            return
         try:
             host_ip = protocol.transport.addr[0]
         except Exception:
@@ -310,11 +319,12 @@ def connect_network(client, host, port):
         client.ui.showMessage(
             getMessage("reachout-successful-notification").format(host, host_ip))
 
-    def failed(_result):
-        reactor.callLater(
-            0.1, client.ui.showErrorMessage,
-            getMessage("connection-failed-notification"), True)
-        reactor.callLater(0.1, client.stop, True)
+    def failed(failure):
+        if failure.check(CancelledError):
+            return
+        if getattr(client, "_reconnectingService", None) is not service or not client._running:
+            return
+        reactor.callLater(0.1, fail_attempt)
 
     wait.addCallbacks(connected_now, failed)
     client.ui.showMessage(getMessage("connection-attempt-notification").format(host, port))
@@ -328,6 +338,7 @@ def _keep_window_on_login_failure(client):
         if prompt:
             client._running = False
             service = getattr(client, "_reconnectingService", None)
+            client._reconnectingService = None
             if service is not None:
                 try:
                     service.stopService()

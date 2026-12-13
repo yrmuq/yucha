@@ -55,7 +55,7 @@ class Guards(unittest.TestCase):
             self.assertEqual(original.strip(), shown.strip())
             self.assertNotIn(number.strip(), seen)
             seen.add(number.strip())
-        self.assertEqual(len(seen), 172)
+        self.assertEqual(len(seen), 173)
 
     def test_system_locale_and_format_fields_preserve_translation_safety(self):
         with patch.dict(os.environ, {"LANGUAGE": "de:ru-RU", "LC_ALL": "en_US.UTF-8"}):
@@ -178,6 +178,72 @@ class Guards(unittest.TestCase):
             again, end = bridge.read_new(0)
             self.assertEqual(bridge.read_new(end)[0], [])
             self.assertEqual(len(again), len({item["i"] for item in again}))
+
+    def test_partial_appearance_command_preserves_existing_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+            store = ConfigStore()
+            store.data["appearance"].update({
+                "autoplayNext": True,
+                "volumeMax": 120,
+                "volumeOverlay": "vertical",
+                "subFontSize": 57,
+                "subColor": "#112233",
+            })
+            app = SimpleNamespace(store=store, client=SimpleNamespace(_config={}))
+            App.on_command(app, {"c": "appearance", "theme": "light"})
+            saved = ConfigStore().data["appearance"]
+            self.assertEqual(saved["theme"], "light")
+            self.assertTrue(saved["autoplayNext"])
+            self.assertEqual(saved["volumeMax"], 120)
+            self.assertEqual(saved["volumeOverlay"], "vertical")
+            self.assertEqual(saved["subFontSize"], 57)
+            self.assertEqual(saved["subColor"], "#112233")
+
+    def test_cancelling_pending_connect_does_not_kill_replacement_connection(self):
+        from twisted.internet.defer import CancelledError, Deferred
+        from twisted.python.failure import Failure
+        from yucha.session import _keep_window_on_login_failure, connect_network
+
+        client = Mock()
+        client._running = False
+        client._config = {"room": "room"}
+        client.stop = Mock()
+        _keep_window_on_login_failure(client)
+        pending = []
+
+        class FakeService:
+            def __init__(self, endpoint, factory, retryPolicy=None):
+                self.deferred = Deferred()
+                pending.append((self, self.deferred))
+
+            def whenConnected(self, **kwargs):
+                return self.deferred
+
+            def startService(self):
+                pass
+
+            def stopService(self):
+                if not self.deferred.called:
+                    self.deferred.errback(Failure(CancelledError()))
+
+        scheduled = []
+        with patch("yucha.session.ClientService", FakeService), \
+                patch("yucha.session.HostnameEndpoint"), \
+                patch("yucha.session.load_client_tls", return_value=None), \
+                patch("yucha.session.reactor.callLater", side_effect=lambda delay, fn, *args: scheduled.append((fn, args))):
+            connect_network(client, "first.test", 8999)
+            first_service, first_deferred = pending[0]
+            client.stop(True)
+            connect_network(client, "second.test", 8999)
+            second_service, _second_deferred = pending[1]
+            # Simulate a non-cancellation errback arriving late from the superseded service.
+            if not first_deferred.called:
+                first_deferred.errback(RuntimeError("stale"))
+            for fn, args in scheduled:
+                fn(*args)
+            self.assertIs(client._reconnectingService, second_service)
+            self.assertTrue(client._running)
+            client.ui.showErrorMessage.assert_not_called()
 
 
 if __name__ == "__main__":
