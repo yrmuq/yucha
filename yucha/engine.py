@@ -16,6 +16,7 @@ from PySide6.QtGui import QOpenGLFunctions, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QSizePolicy
 
+from yucha.diagnostics import diag
 from yucha.i18n import tr_error
 from yucha.system import FILE_TRANSFER_MIME, portal_drop_files
 from yucha.youtube import playback_options, youtube_format
@@ -28,6 +29,7 @@ _OBSERVED_PROPS = (
     "pause", "speed", "duration", "time-pos", "eof-reached", "path",
     "track-list", "chapter-list", "video-params/h", "media-title",
     "demuxer-cache-state", "volume", "volume-max", "mute",
+    "paused-for-cache", "cache-buffering-state", "hwdec-current",
 )
 # Syncplay reads this line from mpv to learn the filename and duration.
 PLAYING_MSG = (
@@ -41,7 +43,10 @@ GL_COLOR_BUFFER_BIT = 0x00004000
 
 
 def _player_log(level, prefix, text):
-    print("libmpv [{}] {}: {}".format(level, prefix, text.rstrip()), file=sys.stderr)
+    clean = text.rstrip()
+    diag.log("mpv", f"[{level}] {prefix}: {clean}")
+    if not diag.is_enabled():
+        print("libmpv [{}] {}: {}".format(level, prefix, clean), file=sys.stderr)
 
 
 def _library_version(player):
@@ -148,7 +153,7 @@ class Picture(QOpenGLWidget):
         self._mpv_mod = mpv
         self.mpv = mpv.MPV(
             log_handler=self._on_log,
-            loglevel="warn",
+            loglevel="v" if diag.is_enabled() else "warn",
             vo="libmpv",
             idle="yes",
             force_window="no",
@@ -396,12 +401,26 @@ class Picture(QOpenGLWidget):
         for prop in _OBSERVED_PROPS:
             def _on_prop(name, value):
                 with self._state_lock:
+                    prev = self._state.get(name, _MISSING)
                     self._state[name] = value
+                if name == "paused-for-cache" and value is not prev:
+                    _, cstate = self.cached("demuxer-cache-state")
+                    cdur = cstate.get("cache-duration") if isinstance(cstate, dict) else None
+                    rate = cstate.get("raw-input-rate") if isinstance(cstate, dict) else None
+                    diag.log("cache", "paused-for-cache changed", active=bool(value), cache_sec=cdur, rate=rate)
 
             try:
                 player.observe_property(prop, _on_prop)
             except Exception:
                 pass
+
+    def set_debug_mode(self, enabled):
+        if self.mpv is None:
+            return
+        try:
+            self.mpv.loglevel = "v" if enabled else "warn"
+        except Exception:
+            pass
 
     def cached(self, name):
         with self._state_lock:

@@ -25,12 +25,14 @@ local function fetch_resolved(url)
         local data = utils.parse_json(raw)
         if type(data) == "table" and data.url == url then
             mp.del_property("user-data/yucha/resolved")
+            msg.info("yucha_stream: resolved cache hit")
             return data
         end
     end
 
     local port = mp.get_property("user-data/yucha/proxy-port", "")
     if port == "" then
+        msg.info("yucha_stream: no proxy-port property")
         return nil
     end
 
@@ -39,22 +41,25 @@ local function fetch_resolved(url)
         return string.format("%%%02X", string.byte(c))
     end)
     local target = endpoint .. encoded
+    msg.info("yucha_stream: querying " .. endpoint)
     local res = mp.command_native({
         _name = "subprocess",
-        args = {"curl", "-fsS", "--max-time", "45", target},
+        args = {"curl", "--noproxy", "*", "-fsS", "--max-time", "45", target},
         capture_stdout = true,
         capture_stderr = true,
     })
     if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
+        msg.info("yucha_stream: curl failed status=" .. tostring(res and res.status) .. " err=" .. tostring(res and res.stderr))
         res = mp.command_native({
             _name = "subprocess",
-            args = {"wget", "-qO-", "-T", "45", target},
+            args = {"wget", "--no-proxy", "-qO-", "-T", "45", target},
             capture_stdout = true,
             capture_stderr = true,
         })
-    end
-    if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
-        return nil
+        if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
+            msg.info("yucha_stream: wget failed status=" .. tostring(res and res.status) .. " falling back to ytdl_hook")
+            return nil
+        end
     end
     local data = utils.parse_json(res.stdout)
     if type(data) ~= "table" then

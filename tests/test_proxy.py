@@ -280,6 +280,29 @@ class ProxyTests(unittest.TestCase):
         with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:10808"}, clear=False):
             self.assertEqual(detect_system_proxy(), "socks5h://127.0.0.1:10808")
 
+    def test_diagnostics_scrubs_secrets_and_exports_report_to_folder(self):
+        from yucha.diagnostics import DebugLog, sanitize_url
+
+        self.assertEqual(
+            sanitize_url("socks5h://user:secret@127.0.0.1:10808"),
+            "socks5h://127.0.0.1:10808",
+        )
+        self.assertNotIn("secret_token", sanitize_url("https://rr1---sn.googlevideo.com/videoplayback?itag=248&sig=secret_token"))
+
+        log = DebugLog()
+        log.set_enabled(False)
+        log.log("test", "ignored while disabled")
+        log.set_enabled(True)
+        log.log("stream_proxy", "chunk ok", chunk=0, kbps="1250.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = log.export_to_dir(tmp)
+            self.assertTrue(out.is_file())
+            self.assertTrue(out.name.startswith("yucha-debug-"))
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("=== YUCHA DEBUG REPORT ===", text)
+            self.assertIn("chunk ok", text)
+            self.assertNotIn("ignored while disabled", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from PySide6.QtCore import QLocale
 
 from yucha.configstore import config_dir, youtube_quality
+from yucha.diagnostics import diag, sanitize_url
 
 
 def youtube_format(height=720):
@@ -378,6 +379,21 @@ def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
     }
 
 
+class _YtdlLogger:
+    def debug(self, msg):
+        if diag.is_enabled():
+            diag.log("ytdl", str(msg))
+
+    def info(self, msg):
+        diag.log("ytdl", str(msg))
+
+    def warning(self, msg):
+        diag.log("ytdl", "warn: " + str(msg))
+
+    def error(self, msg):
+        diag.log("ytdl", "error: " + str(msg))
+
+
 class YouTubeResolver(object):
     """In-process PlaybackYDL cache and background pre-resolver for YouTube links."""
 
@@ -478,8 +494,9 @@ class YouTubeResolver(object):
         _url, height, proxy_url, _stamp = key
         sys_lang = QLocale.languageToCode(QLocale.system().language())
         opts = {
-            "quiet": True,
-            "no_warnings": True,
+            "quiet": not diag.is_enabled(),
+            "no_warnings": not diag.is_enabled(),
+            "logger": _YtdlLogger(),
             "skip_download": True,
             "ignoreconfig": True,
             "noplaylist": True,
@@ -503,11 +520,22 @@ class YouTubeResolver(object):
         node = shutil.which("node")
         if node:
             opts["js_runtimes"] = {"node": {"path": node}}
+        t0 = time.monotonic()
+        diag.log(
+            "ytdl",
+            "extract start",
+            url=canonical,
+            height=height,
+            proxy=sanitize_url(proxy_url) or "direct",
+            cookies=cfile.is_file(),
+            node=bool(node),
+        )
         try:
             with PlaybackYDL(opts) as ydl:
                 info = ydl.extract_info(canonical, download=False)
         except Exception as exc:
             msg = " ".join(str(exc or "").split())
+            diag.log("ytdl", "extract failed", url=canonical, ms=int((time.monotonic() - t0) * 1000), err=msg)
             lower = msg.casefold()
             if self._on_error is not None:
                 self._on_error(canonical, msg, "sign in to confirm" in lower and "not a bot" in lower)
@@ -520,9 +548,23 @@ class YouTubeResolver(object):
         default_urls = []
         payload = build_edl_payload(info, self._register_stream, default_urls_out=default_urls)
         if payload is None:
+            diag.log("ytdl", "extract returned no EDL", url=canonical, ms=int((time.monotonic() - t0) * 1000))
             with self._lock:
                 self._futures.pop(key, None)
             return None
+        req = (info.get("requested_formats") or []) if isinstance(info, dict) else []
+        req_desc = ",".join(
+            f"{t.get('format_id')}:{t.get('vcodec') or t.get('acodec')}@{t.get('height') or t.get('abr')}"
+            for t in req
+        )
+        diag.log(
+            "ytdl",
+            "extract ok",
+            url=canonical,
+            ms=int((time.monotonic() - t0) * 1000),
+            selected=req_desc or "none",
+            prewarm=len(default_urls),
+        )
         payload["url"] = canonical
         if self._prewarm is not None and default_urls:
             try:

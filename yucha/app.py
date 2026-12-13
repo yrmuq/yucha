@@ -13,6 +13,7 @@ from twisted.internet import reactor
 
 from yucha.bridge import Bridge
 from yucha.configstore import ConfigStore, bounded_int, dev_settings, font_name, hex_color, port_number, runtime_dir, youtube_quality
+from yucha.diagnostics import diag, sanitize_url
 from yucha.i18n import languages, tr_error, use
 from yucha.player_ui import PlayerUI
 from yucha.proxy import ProxyManager
@@ -21,8 +22,24 @@ from yucha.stream_proxy import StreamProxyServer
 from yucha.youtube import YouTubeResolver
 
 
+def _ensure_local_no_proxy():
+    if not any(os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+        return
+    for key in ("NO_PROXY", "no_proxy"):
+        cur = os.environ.get(key, "").strip()
+        items = [x.strip() for x in cur.split(",") if x.strip()] if cur else []
+        changed = False
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in items:
+                items.append(host)
+                changed = True
+        if changed or not cur:
+            os.environ[key] = ",".join(items)
+
+
 class App(object):
     def __init__(self):
+        _ensure_local_no_proxy()
         self.store = ConfigStore()
         use(self.store.data["appearance"].get("language"))
         self.runtime = runtime_dir()
@@ -43,12 +60,14 @@ class App(object):
         self.stream_proxy.start()
         self.proxy.start_if_enabled()
         self.client._proxy_spec = self.proxy.syncplay_proxy()
+        diag.set_enabled(bool(self.store.data["appearance"].get("debugMode")), app=self)
 
     def _on_proxy_status(self, state, text):
         self.client._proxy_spec = self.proxy.syncplay_proxy()
         self.bridge.emit({"e": "proxy", "state": state, "text": text})
 
     def _on_youtube_error(self, url, detail, auth_required):
+        diag.log("ytdl", "youtube error", url=sanitize_url(url), auth=auth_required, detail=detail)
         self.bridge.emit({
             "e": "youtube-error",
             "url": url,
@@ -174,6 +193,9 @@ class App(object):
                 appearance["dev"] = dev_settings(command["dev"])
             if "devTab" in command:
                 appearance["devTab"] = bool(command["devTab"])
+            if "debugMode" in command:
+                appearance["debugMode"] = bool(command["debugMode"])
+                diag.set_enabled(appearance["debugMode"], app=self)
             if "panelWidth" in command:
                 appearance["panelWidth"] = bounded_int(command["panelWidth"], 380, 240, 900)
             use(language)

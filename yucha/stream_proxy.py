@@ -16,6 +16,8 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from yucha.diagnostics import diag, sanitize_url
+
 try:
     from curl_cffi import CurlOpt
     from curl_cffi.requests import Session as CurlSession
@@ -255,15 +257,26 @@ class _StreamEntry(object):
         self.states = {}
         self.running = set()
         self.cursor = 0
+        self._opened_at = 0.0
 
     def ensure_opened(self):
         with self.lock:
             if self.probed:
                 return self.total_size, self.content_type, self.range_supported
+            self._opened_at = time.monotonic()
             self._ensure_chunk_locked(0, 0, CHUNK_SIZE - 1, urgent=True)
             self._schedule_ahead_locked(1)
         self.meta_ready.wait(timeout=12.0)
         with self.lock:
+            diag.log(
+                "stream_proxy",
+                "opened stream",
+                host=sanitize_url(self.url),
+                total=self.total_size,
+                range_ok=self.range_supported,
+                ctype=self.content_type,
+                open_ms=int((time.monotonic() - (self._opened_at or time.monotonic())) * 1000),
+            )
             return self.total_size, self.content_type, self.range_supported
 
     def prewarm(self, count=2):
@@ -426,6 +439,7 @@ class _StreamEntry(object):
                     return
 
                 close_fn = None
+                t0 = time.monotonic()
                 try:
                     status, hdrs, iterator, close_fn = self.http.open_stream(
                         self.url,
@@ -435,6 +449,7 @@ class _StreamEntry(object):
                         timeout=12.0,
                     )
                     if status not in (200, 206):
+                        diag.log("stream_proxy", "chunk bad HTTP", chunk=index, status=status, host=sanitize_url(self.url))
                         raise RuntimeError(f"HTTP {status}")
                     parsed_total = _parse_total_length(status, hdrs)
                     ctype = hdrs.get("content-type", "application/octet-stream")
@@ -459,6 +474,7 @@ class _StreamEntry(object):
                         if not block:
                             continue
                         if self._is_obsolete_prefetch(state):
+                            diag.log("stream_proxy", "abort obsolete prefetch", chunk=index, cursor=self.cursor)
                             self._abort_chunk(state)
                             return
                         if skip > 0:
@@ -481,11 +497,35 @@ class _StreamEntry(object):
 
                     full_target = (eff_end - start + 1)
                     if len(state.buf) >= full_target or (expected > 0 and written_this_try >= expected):
+                        dt = max(0.001, time.monotonic() - t0)
+                        kbps = (written_this_try / 1024.0) / dt
+                        diag.log(
+                            "stream_proxy",
+                            "chunk ok",
+                            chunk=index,
+                            bytes=len(state.buf),
+                            dt_ms=int(dt * 1000),
+                            kbps=f"{kbps:.1f}",
+                            attempt=attempt + 1,
+                            via=sanitize_url(proxy_url) or "direct",
+                            host=sanitize_url(self.url),
+                        )
                         self._finish_chunk(state, bytes(state.buf[:full_target]))
                         return
                     raise RuntimeError("Truncated chunk read")
                 except Exception as exc:
                     last_exc = exc
+                    diag.log(
+                        "stream_proxy",
+                        "chunk error",
+                        chunk=index,
+                        attempt=attempt + 1,
+                        offset=len(state.buf),
+                        dt_ms=int((time.monotonic() - t0) * 1000),
+                        err=exc,
+                        via=sanitize_url(proxy_url) or "direct",
+                        host=sanitize_url(self.url),
+                    )
                     self.http.reset_session()
                     if self._is_obsolete_prefetch(state):
                         self._abort_chunk(state)
@@ -563,6 +603,20 @@ class StreamProxyServer(object):
         with self._lock:
             self._entries.clear()
             self._url_tokens.clear()
+
+    def debug_snapshot(self):
+        lines = []
+        with self._lock:
+            items = list(self._entries.items())
+        lines.append(f"stream_proxy port={self.port} active_entries={len(items)} via={sanitize_url(self._proxy_getter()) or 'direct'}")
+        for token, entry in items[-8:]:
+            with entry.lock:
+                lines.append(
+                    f"stream_entry token={token[:8]} probed={entry.probed} range_ok={entry.range_supported} "
+                    f"total={entry.total_size} cursor={entry.cursor} cached={len(entry.chunks)} "
+                    f"running={sorted(entry.running)} host={sanitize_url(entry.url)}"
+                )
+        return lines
 
     def start(self):
         if self._server is not None:
@@ -644,7 +698,16 @@ class StreamProxyServer(object):
         if not target_url:
             handler.send_error(400)
             return
+        t0 = time.monotonic()
         payload = resolver.resolve_payload(target_url)
+        diag.log(
+            "stream_proxy",
+            "/resolve",
+            url=target_url,
+            ok=bool(payload),
+            abort=bool(payload and payload.get("abort")),
+            ms=int((time.monotonic() - t0) * 1000),
+        )
         if not payload:
             handler.send_response(204)
             handler.send_header("Content-Length", "0")
@@ -690,8 +753,11 @@ class StreamProxyServer(object):
         # Serve short tail metadata probes (webm Cues / mp4 moov) directly without moving cursor.
         is_tail_probe = (start >= max(0, total - CHUNK_SIZE) and (end - start + 1) <= TAIL_PROBE_LIMIT)
         if is_tail_probe and (start // CHUNK_SIZE) not in entry.chunks:
+            diag.log("stream_proxy", "tail probe direct", range=f"{start}-{end}", total=total)
             self._stream_direct(handler, entry, f"bytes={start}-{end}", head_only)
             return
+
+        diag.log("stream_proxy", "media GET", range=range_header or f"bytes={start}-{end}", len=end - start + 1, head=head_only)
 
         length = end - start + 1
         if range_header:

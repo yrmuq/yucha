@@ -75,6 +75,7 @@ from PySide6.QtWidgets import (
 )
 from yucha import __version__, fetch_newer_stable
 from yucha.configstore import DEFAULTS, YOUTUBE_QUALITIES, dev_settings, font_name, hex_color, move_entry, wheel_rgb, youtube_quality
+from yucha.diagnostics import diag, sanitize_url
 from yucha.engine import Picture
 from yucha.i18n import languages, tr, tr_error, trf
 from yucha.player_ui import replace_seek_toast, room_file_notes
@@ -2956,8 +2957,10 @@ class SettingsDialog(QDialog):
         self.slowdown.setChecked(bool(appearance.get("slowOnDesync", True)))
         self.check_updates = BoxCheck()
         self.check_updates.setChecked(bool(appearance.get("checkUpdates", True)))
+        self.debug_mode = BoxCheck()
+        self.debug_mode.setChecked(bool(appearance.get("debugMode", False)))
         look = _palette(self._look_theme, self._look_accent)
-        for box in (self.autoplay, self.fastforward, self.slowdown, self.check_updates):
+        for box in (self.autoplay, self.fastforward, self.slowdown, self.check_updates, self.debug_mode):
             box.set_colors(look["field"], look["border"], look["on_fg"], look["accent"])
         autoplay_row = self._check_row(other_form, tr(31), self.autoplay, row_h)
         self._tag_row(other_form, autoplay_row, 31)
@@ -2966,6 +2969,12 @@ class SettingsDialog(QDialog):
         if UPDATE_CHANNEL == "draft":
             self.check_updates.setEnabled(False)
         self.check_updates.toggled.connect(lambda _checked: self._sync_update_row())
+        debug_row = self._check_row(other_form, tr(196), self.debug_mode, row_h)
+        self._tag_row(other_form, debug_row, 196)
+        self._other_form = other_form
+        self.download_logs = QPushButton(tr(197), other)
+        self.download_logs.clicked.connect(self._download_logs)
+        self.debug_mode.toggled.connect(self._on_debug_toggled)
         self.reset_other = QPushButton(tr(70))
         self.reset_other.clicked.connect(self._reset_standard)
         self.update_group = QWidget()
@@ -2984,6 +2993,7 @@ class SettingsDialog(QDialog):
         update_layout.addWidget(self.update_note)
         update_layout.addWidget(self.download_button, 0, Qt.AlignmentFlag.AlignLeft)
         other_form.addRow(self.reset_other)
+        self._sync_debug_button()
         self._other_page = other
         self.tabs.insertTab(1, other, tr(30))
 
@@ -3683,7 +3693,8 @@ class SettingsDialog(QDialog):
         scales = ((self.chat_size, "chatFontSize"), (self.ui_size, "uiFontSize"),
                   (self.sub_size, "subFontSize"))
         boxes = ((self.autoplay, "autoplayNext"), (self.fastforward, "fastforwardOnDesync"),
-                 (self.slowdown, "slowOnDesync"), (self.check_updates, "checkUpdates"))
+                 (self.slowdown, "slowOnDesync"), (self.check_updates, "checkUpdates"),
+                 (self.debug_mode, "debugMode"))
         for widget, key in combos + scales + boxes:
             widget.blockSignals(True)
             value = defaults[key]
@@ -3714,6 +3725,9 @@ class SettingsDialog(QDialog):
             self._dev_loading = False
             self._apply_settings_edges()
         self._hide_dev_tab()
+        self._sync_debug_button()
+        if hasattr(window, "_apply_debug_mode"):
+            window._apply_debug_mode(False)
         window._apply_volume_max()
         window._apply_youtube_quality()
         window._retranslate()
@@ -3871,6 +3885,7 @@ class SettingsDialog(QDialog):
             "language": self.language.currentData() or "English",
             "youtubeQuality": self.youtube_quality.currentData(),
             "checkUpdates": self.check_updates.isChecked(),
+            "debugMode": self.debug_mode.isChecked(),
             "style": self.style_pick.currentData() or "modern",
             "dev": deepcopy(self.parent()._dev),
             "devTab": bool(self.parent().app.store.data["appearance"].get("devTab")),
@@ -3947,6 +3962,37 @@ class SettingsDialog(QDialog):
         resolver = getattr(window.app, "resolver", None)
         if resolver is not None:
             resolver.invalidate()
+
+    def _sync_debug_button(self):
+        other_form = self._other_form
+        checked = self.debug_mode.isChecked()
+        in_form = other_form.indexOf(self.download_logs) >= 0
+        if checked and not in_form:
+            reset_idx, _ = other_form.getWidgetPosition(self.reset_other)
+            other_form.insertRow(max(0, reset_idx), self.download_logs)
+        elif not checked and in_form:
+            other_form.takeRow(self.download_logs)
+        self.download_logs.setVisible(checked)
+
+    def _on_debug_toggled(self, checked):
+        self._sync_debug_button()
+        self._fit_settings_pages()
+        window = self.parent()
+        if window is not None and hasattr(window, "_apply_debug_mode"):
+            window._apply_debug_mode(bool(checked))
+
+    def _download_logs(self):
+        folder = QFileDialog.getExistingDirectory(self, tr(198))
+        if not folder:
+            return
+        window = self.parent()
+        app = getattr(window, "app", None) if window is not None else None
+        try:
+            saved = diag.export_to_dir(folder, app=app, window=window)
+        except OSError as exc:
+            QMessageBox.warning(self, tr(197), trf(200, str(exc)))
+            return
+        QMessageBox.information(self, tr(197), trf(199, str(saved)))
 
     def _connect_proxy(self):
         window = self.parent()
@@ -4102,6 +4148,8 @@ class SettingsDialog(QDialog):
             window._bar_h = int(window._dev.get("bar", BAR_HEIGHT))
             window._panel_width = self._panel_before
             window._panel_pos = deepcopy(self._position_before)
+            if hasattr(window, "_apply_debug_mode"):
+                window._apply_debug_mode(bool(self._theme_before.get("debugMode", False)))
             window.apply_theme()
             window._place_overlays()
         super().reject()
@@ -4146,6 +4194,7 @@ class SettingsDialog(QDialog):
         self._connect.setText(tr(21))
         self.youtube_connect.setText(tr(124))
         self.proxy_connect.setText(tr(178))
+        self.download_logs.setText(tr(197))
         self.reset_other.setText(tr(70))
         self.update_button.setText(tr(62))
         self.download_button.setText(tr(68))
@@ -5493,6 +5542,13 @@ class MainWindow(QMainWindow):
         self._apply_volume_max()
         self._apply_subtitles()
         self._apply_youtube_quality()
+        self._apply_debug_mode(bool(self.app.store.data["appearance"].get("debugMode")))
+
+    def _apply_debug_mode(self, enabled):
+        flag = bool(enabled)
+        diag.set_enabled(flag, app=getattr(self, "app", None), window=self)
+        if hasattr(self.video, "set_debug_mode"):
+            self.video.set_debug_mode(flag)
 
     def _apply_youtube_quality(self):
         height = self.app.store.data["appearance"].get("youtubeQuality")
@@ -6159,6 +6215,7 @@ class MainWindow(QMainWindow):
             self.video.set_resolved(json.dumps(payload, ensure_ascii=False) if payload else "")
         client = getattr(self.app, "client", None)
         player = getattr(client, "_player", None) if client is not None else None
+        diag.log("player", "open path", path=sanitize_url(path), start=start, syncplay=bool(player is not None))
         if player is not None:
             from twisted.internet import reactor
             reactor.callFromThread(client.openFile, path, True)
@@ -6416,6 +6473,8 @@ class MainWindow(QMainWindow):
         if before.get("panelWidth") != after.get("panelWidth") and "panel" not in self._dev:
             self._panel_width = bounded_panel(after["panelWidth"])
             self._place_overlays()
+        if before.get("debugMode") != after.get("debugMode"):
+            self._apply_debug_mode(bool(after.get("debugMode")))
         if dialog.connection and (dialog.wants_connect or self._connection_changed(dialog.connection)):
             self.app.on_command({"c": "connect", **dialog.connection})
             self._refresh_banner()
@@ -6544,6 +6603,7 @@ class MainWindow(QMainWindow):
 
     def _on_conn(self, event):
         state = event.get("state") or ""
+        diag.log("syncplay", "conn state", state=state, text=event.get("text") or "")
         was = self._connected
         self._connected = state == "connected"
         self._connecting = state == "connecting"

@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from yucha.configstore import config_dir, runtime_dir
+from yucha.diagnostics import diag, sanitize_url
 from yucha.i18n import tr, tr_error
 
 
@@ -897,6 +898,7 @@ class ProxyManager(object):
             self._state = state
             self._error = text
             self._active_url = url
+        diag.log("proxy", "state changed", state=state, mode=self.settings.get("mode"), url=sanitize_url(url) or "none", err=text if state == "failed" else "")
         cb = self._on_change
         if cb is not None:
             try:

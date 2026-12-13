@@ -9,6 +9,7 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `yucha/youtube.py` — canonical YouTube URLs, track filtering, browser cookie import, EDL building, and in-process warm `YouTubeResolver`.
 - `yucha/yucha_stream.lua` — pre-load mpv hook serving pre-resolved/Range-proxied YouTube streams before `ytdl_hook`.
 - `yucha/stream_proxy.py` — local HTTP Range-prefetching proxy (`curl_cffi` HTTP/2 + fallback) and `/resolve` endpoint for `libmpv`.
+- `yucha/diagnostics.py` — debug-mode ring buffer, stderr mirror, and sanitized log report exporter.
 - `yucha/proxy.py` — Xray (VLESS Reality/XHTTP/etc.), sing-box, and manual proxy config/lifecycle and core downloader.
 - `yucha/ytdl.py` — yt-dlp entry point; keeps extractor cookie changes in memory so it cannot overwrite imported sessions.
 - `yucha/session.py` — Syncplay client with optional SOCKS5/HTTP tunnel endpoint (`ProxyEndpoint`); `mpv --version`, then attach to the `libmpv` socket. Does not start a second player.
