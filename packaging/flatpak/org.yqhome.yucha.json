@@ -1,0 +1,46 @@
+{
+  "app-id": "org.yqhome.yucha",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "yucha",
+  "finish-args": [
+    "--share=network",
+    "--share=ipc",
+    "--device=dri",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--socket=pulseaudio",
+    "--filesystem=xdg-videos:ro"
+  ],
+  "modules": [
+    {
+      "name": "yucha",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -d /app/lib /app/bin",
+        "cp -a packaging/appimage/build/AppDir /app/lib/yucha",
+        "printf '#!/bin/sh\\nexec /app/lib/yucha/AppRun \"$@\"\\n' > /app/bin/yucha",
+        "chmod 755 /app/bin/yucha",
+        "install -Dm644 packaging/appimage/yucha.png /app/share/icons/hicolor/256x256/apps/org.yqhome.yucha.png",
+        "install -Dm644 packaging/appimage/yucha.desktop /app/share/applications/org.yqhome.yucha.desktop",
+        "sed -i 's/^Icon=.*/Icon=org.yqhome.yucha/; s/^Exec=.*/Exec=yucha %F/' /app/share/applications/org.yqhome.yucha.desktop"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../..",
+          "skip": [
+            ".git",
+            "shared-ci",
+            "dist",
+            ".flatpak-builder",
+            "flatpak-build",
+            "flatpak-repo",
+            "packaging/appimage/build/cache"
+          ]
+        }
+      ]
+    }
+  ]
+}

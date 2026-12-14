@@ -1,0 +1,30 @@
+profile: desktop
+name: Yucha
+id: org.yqhome.yucha
+ecosystem: python
+architectures: [x86_64]
+formats: [appimage, flatpak]
+versions: [VERSION]
+inputs:
+  - requirements.txt
+  - packaging/appimage/build.sh
+  - packaging/flatpak/build.sh
+  - packaging/flatpak/org.yqhome.yucha.json
+  - packaging/check.sh
+  - packaging/install-deps.sh
+  - packaging/tests/gear-lever.mjs
+commands:
+  check: sh packaging/check.sh
+  appimage: sh packaging/appimage/build.sh
+  flatpak: sh packaging/flatpak/build.sh "$ARCH" "$CHANNEL"
+  test: sh packaging/tests/native-flatpak.sh "$CHANNEL"
+  upgrade: sh packaging/flatpak/check.sh
+  gear: sh packaging/install-deps.sh && node packaging/tests/gear-lever.mjs
+desktop:
+  title: yucha
+  manifest: packaging/flatpak/org.yqhome.yucha.json
+  remote: yucha
+  key: yucha.gpg
+  key_sha256: 7bcf13da786e24c2511c55cd6821f464e5c1a5bc0878d590bdd793fa1b7d0d3b
+  url: https://yrmuq.github.io/yucha/flatpak/
+  config: yucha/config.json

@@ -11,7 +11,9 @@ APPDIR="$WORK/AppDir"
 DIST="$ROOT/dist"
 mkdir -p "$CACHE" "$DIST"
 rm -f "$DIST/Yucha-x86_64.flatpak" "$DIST/SHA256SUMS" "$DIST/Yucha-x86_64.AppImage.zsync"
-channel=${YUCHA_CHANNEL:-stable}
+channel=${CHANNEL:-${YUCHA_CHANNEL:-stable}}
+
+sh "$ROOT/packaging/install-deps.sh"
 
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 PY_SHA="cd332a11067f6b347839bc5f88a350b0bc00437a1e1db7629d66e03a7d4fba56"
@@ -20,9 +22,6 @@ NODE_DIST="node-v24.24.0-linux-x64"
 NODE_TAR="$CACHE/$NODE_DIST.tar.xz"
 NODE_URL="https://nodejs.org/download/release/v24.24.0/node-v24.24.0-linux-x64.tar.xz"
 NODE_SHA="e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
-TOOL="$CACHE/appimagetool-x86_64.AppImage"
-TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-TOOL_SHA="e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03"
 
 fetch() {
     url="$1"
@@ -43,8 +42,6 @@ fetch() {
 
 fetch "$PY_URL" "$PY_TAR" "$PY_SHA"
 fetch "$NODE_URL" "$NODE_TAR" "$NODE_SHA"
-fetch "$TOOL_URL" "$TOOL" "$TOOL_SHA"
-chmod +x "$TOOL"
 
 if ! command -v file >/dev/null 2>&1; then
     echo "appimagetool needs the file(1) command. Install the 'file' package and rerun." >&2
@@ -86,7 +83,7 @@ chmod +x "$APPDIR/usr/bin/yt-dlp"
 
 cp -a "$ROOT/VERSION" "$ROOT/yucha" "$ROOT/languages" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" \
     "$APPDIR/payload/"
-if [ "$channel" = draft ]; then
+if [ "$channel" != stable ]; then
     touch "$APPDIR/payload/.draft"
 fi
 cp -a "$ROOT/third_party/syncplay" "$ROOT/third_party/README.md" \
@@ -99,7 +96,7 @@ find "$APPDIR/payload" -name '*.pyc' -delete
 # The picture is drawn by libmpv inside the window, not by a second mpv
 # window. Copy the library and the libraries it needs, except the ones the
 # desktop already provides (libc, the graphics driver and display clients).
-APPDIR="$APPDIR" PYTHONPATH="$PACK" python3 - << 'PY'
+EXCLUDED_SCRIPT="$ROOT/shared-ci/desktop/excluded-library.sh" APPDIR="$APPDIR" python3 - << 'PY'
 import os, re, shutil, subprocess
 from pathlib import Path
 
@@ -114,11 +111,20 @@ for line in listed.splitlines():
 if not src or not os.path.isfile(src):
     raise SystemExit("libmpv was not found. Install the libmpv shared library and rerun.")
 
-from host_libraries import excluded
+excluded_script = Path(os.environ["EXCLUDED_SCRIPT"])
+HOST_LIBS = re.compile(
+    r"^(?:ld-linux[^/]*|lib(?:c|m|mvec|dl|rt|pthread|resolv|stdc\+\+|gcc_s|anl|util|"
+    r"BrokenLocale|cidn|thread_db|nss_[^/]+|GL[^/]*|EGL[^/]*|OpenGL|vulkan(?:_[^/]+)?|"
+    r"drm(?:_[^/]+)?|gbm|glapi|wayland-[^/]+|X11(?:-xcb)?|xcb(?:-dri[23])?|fontconfig|"
+    r"asound|freetype|harfbuzz|com_err|expat|gpg-error|ICE|SM|usb-1\.0|uuid|z|"
+    r"jack|pipewire-0\.3|fribidi|gmp))\.so(?:\.|$)|_dri\.so$"
+)
 seen = set()
 
 def skipped(name):
-    return excluded(name)
+    if excluded_script.is_file():
+        return subprocess.run(["sh", str(excluded_script), name]).returncode == 0
+    return bool(HOST_LIBS.search(name))
 
 def take(path, subdir=""):
     # Keep the name the loader asks for. ldd prints the SONAME, which can
@@ -238,17 +244,14 @@ cp "$PACK/yucha.png" "$APPDIR/yucha.png"
 cp "$PACK/yucha.png" "$APPDIR/.DirIcon"
 cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/yucha.png"
 
-OUT="$DIST/Yucha-x86_64.AppImage"
-rm -f "$OUT"
-case "$channel" in
-    stable) set -- -u 'gh-releases-zsync|yrmuq|yucha|latest|Yucha-x86_64.AppImage.zsync' ;;
-    draft) set -- ;;
-    *) echo "Unknown AppImage channel: $channel" >&2; exit 1 ;;
-esac
-(
-    cd "$DIST"
-    ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$@" "$APPDIR" "$OUT"
-)
-chmod +x "$OUT"
-echo "wrote $OUT"
-ls -lh "$OUT"
+if [ "${YUCHA_APPDIR_ONLY:-0}" = 1 ]; then
+    exit 0
+fi
+
+export CHANNEL="$channel"
+export APP_NAME="Yucha"
+if [ ! -r "$ROOT/shared-ci/desktop/appimage.sh" ]; then
+    echo "Missing shared-ci/desktop/appimage.sh" >&2
+    exit 1
+fi
+exec sh "$ROOT/shared-ci/desktop/appimage.sh" "$APPDIR"

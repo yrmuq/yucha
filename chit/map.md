@@ -19,19 +19,17 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `yucha/configstore.py` — saved host, room, and settings.
 - `yucha/i18n.py` — reads `languages/*.ini`. A line is `id = English original = text shown`.
 - `languages/` — English and Russian ini files. The id is a number.
-- `tests/test_guards.py`, `tests/test_system.py`, `tests/test_release.py`, `tests/test_color.py`, `tests/test_proxy.py` — config, system, release, room, proxy, and Range-stream checks.
-- `tests/test_automation.py` — runtime-pin refresh and uploaded asset/channel verification.
-- `tests/test_window.py` — Qt control, settings, and overlay regressions. Runs offscreen without mpv or a room server.
+- `tests/test_guards.py`, `tests/test_system.py`, `tests/test_appimage.py`, `tests/test_color.py`, `tests/test_proxy.py` — config, system, packaging contract, room, proxy, and Range-stream checks.
+- `tests/test_window.py`, `tests/test_engine.py`, `tests/test_youtube.py`, `tests/test_ytdl.py` — Qt UI, libmpv/Lua hook, YouTube resolver, and cookie guard regressions.
 
 ## Packaging and automation
 
-- `packaging/appimage/` — bundles the Ubuntu runner's libmpv, Qt platform support, Python and Node, checks the final image for host libraries, and smoke-tests X11 and Wayland on Ubuntu and Fedora.
-- `packaging/flatpak/` — assembles and tests the x86_64 sandbox, then signs the stable OSTree repo and generates the installer and bundle.
-- `.github/actions/build/` — shared desktop build, cache and smoke tests.
-- `.github/workflows/dev.yml` — classifies dev pushes and publishes the draft packages for program changes.
-- `.github/workflows/release.yml` — publishes feature and weekly stable releases. `packaging/release/` selects the exact source, allocates versions and verifies published assets.
-- `trivy.yml` and `trivy-scheduled.yml` — exact-source dependency scans and trusted verification of fixes for PRs targeting main.
-- `dependency-pins.yml`, `dependency-checks.yml`, `merge-deps.yml` and `sync-main.yml` — trusted dependency proposals, build checks, automatic merges and synchronization with dev.
+- `.github/project.yml` — shared `yrmuq/.github` desktop profile contract, identifiers, inputs, and build/verification commands.
+- `packaging/install-deps.sh` & `packaging/check.sh` — runner system dependency setup (`libmpv2`, PipeWire, Qt XCB helpers) and static packaging checks.
+- `packaging/appimage/` — assembles the Python/Node/libmpv `AppDir`, runs unit and decoder checks, and delegates AppImage/zsync creation to `yrmuq/.github`.
+- `packaging/flatpak/` & `packaging/tests/` — Flatpak manifest (`org.yqhome.yucha.json`), builder, OSTree signature check, native X11/Wayland tests, and Gear Lever upgrade check.
+- `.github/workflows/` — thin callers to `yrmuq/.github@main` (`dev.yml`, `release.yml`, `check.yml`, `infra.yml`, `trivy.yml`, `sync-dev.yml`, `version.yml`, `verify-packages.yml`, `recover.yml`).
+- `renovate.json` — inherits shared policy `github>yrmuq/.github`.
 - `requirements.txt` — PySide6 Essentials, Twisted, python-mpv and yt-dlp with `curl-cffi` and `secretstorage` extras.
 
 ## Libraries
