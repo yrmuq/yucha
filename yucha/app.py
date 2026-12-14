@@ -19,7 +19,7 @@ from yucha.player_ui import PlayerUI
 from yucha.proxy import ProxyManager
 from yucha.session import launch_player, make_client, submit_login
 from yucha.stream_proxy import StreamProxyServer
-from yucha.youtube import YouTubeResolver
+from yucha.youtube import YouTubeResolver, video_url
 
 
 def _ensure_local_no_proxy():
@@ -145,6 +145,10 @@ class App(object):
             text = str(command.get("text") or "").strip()
             if text and self.client._running:
                 reactor.callFromThread(self.client.sendChat, text)
+        elif kind == "share-youtube":
+            url = video_url(command.get("url"))
+            if url and self.client._running:
+                reactor.callFromThread(self.client.share_youtube, url)
         elif kind == "appearance":
             appearance = self.store.data["appearance"]
             theme = command.get("theme")
@@ -171,7 +175,7 @@ class App(object):
                 ceiling = int(command.get("volumeMax", appearance.get("volumeMax", 100)))
             except (TypeError, ValueError):
                 ceiling = 100
-            appearance["volumeMax"] = max(100, min(130, ceiling))
+            appearance["volumeMax"] = max(100, min(200, ceiling))
             overlay = command.get("volumeOverlay") or appearance.get("volumeOverlay") or "horizontal"
             appearance["volumeOverlay"] = "vertical" if overlay == "vertical" else "horizontal"
             side = command.get("mainPanel", appearance.get("mainPanel", "right"))

@@ -277,3 +277,25 @@ class EngineTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join()
+
+    def test_wheel_event_changes_volume_by_five_up_to_200(self):
+        picture = SimpleNamespace(
+            mpv=Mock(),
+            cached=lambda name: (True, 196.0) if name == "volume" else ((True, 200.0) if name == "volume-max" else (False, None)),
+            volumeChanged=Mock(),
+        )
+        event = Mock()
+        event.angleDelta.return_value = SimpleNamespace(y=lambda: 120)
+        Picture.wheelEvent(picture, event)
+        picture.mpv.command.assert_called_once_with("add", "volume", 5.0)
+        picture.volumeChanged.emit.assert_called_once_with(200)
+        event.accept.assert_called_once_with()
+
+        picture.mpv.reset_mock()
+        picture.volumeChanged.reset_mock()
+        event.reset_mock()
+        picture.cached = lambda name: (True, 50.0) if name == "volume" else ((True, 200.0) if name == "volume-max" else (False, None))
+        event.angleDelta.return_value = SimpleNamespace(y=lambda: -120)
+        Picture.wheelEvent(picture, event)
+        picture.mpv.command.assert_called_once_with("add", "volume", -5.0)
+        picture.volumeChanged.emit.assert_called_once_with(45)

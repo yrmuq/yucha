@@ -150,6 +150,38 @@ def load_client_tls(host, cert_path):
 class RoomClient(SyncplayClient):
     _youtube_info = ("", "", 0)
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._base_change_playlist = self.playlist.changePlaylist
+        self.playlist.changePlaylist = self._on_playlist_change
+
+    def _on_playlist_change(self, files, username=None, resetIndex=False):
+        if username is not None:
+            current = getattr(getattr(self, "userlist", None), "currentUser", None)
+            me = getattr(current, "username", None)
+            urls = [url for url in (video_url(item) for item in (files or [])) if url]
+            if urls and (not me or username != me):
+                self.playlist._playlist = list(files or [])
+                self.ui.bridge.emit({
+                    "e": "shared-youtube",
+                    "url": urls[-1],
+                    "user": str(username),
+                })
+                return
+        return self._base_change_playlist(files, username, resetIndex)
+
+    def share_youtube(self, url):
+        target = video_url(url)
+        if not target or not self._running:
+            return False
+        if self._protocol and self._protocol.logged and self.sharedPlaylistIsEnabled():
+            self._protocol.setPlaylist([target])
+            return True
+        if self._protocol and self._protocol.logged:
+            self.sendChat(target)
+            return True
+        return False
+
     def clear_file(self):
         self._youtube_info = ("", "", 0)
         self.userlist.currentUser.file = None
