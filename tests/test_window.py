@@ -2235,6 +2235,7 @@ class WindowTests(unittest.TestCase):
         window = self.window
         window.show()
         window.set_panel(True)
+        self.qt.processEvents()
         self.assertLess(window.files_add.x(), window.link_add.x())
         self.assertLess(window.link_add.x(), window.share_link.x())
         self.assertFalse(window.share_link.isEnabled())
@@ -2250,9 +2251,9 @@ class WindowTests(unittest.TestCase):
         window._play_path(yt_url, start=False)
         self.assertTrue(window.share_link.isEnabled())
 
-        self.app.on_command.reset_mock()
-        window.share_link.click()
-        self.app.on_command.assert_called_once_with({"c": "share-youtube", "url": yt_url})
+        with patch.object(window.app, "on_command") as on_cmd:
+            window.share_link.click()
+        on_cmd.assert_called_once_with({"c": "share-youtube", "url": yt_url})
 
         other_url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
         with patch.object(window, "_play_path", wraps=window._play_path) as play_spy:

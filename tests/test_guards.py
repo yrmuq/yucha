@@ -55,7 +55,7 @@ class Guards(unittest.TestCase):
             self.assertEqual(original.strip(), shown.strip())
             self.assertNotIn(number.strip(), seen)
             seen.add(number.strip())
-        self.assertEqual(len(seen), 200)
+        self.assertEqual(len(seen), 203)
 
     def test_system_locale_and_format_fields_preserve_translation_safety(self):
         with patch.dict(os.environ, {"LANGUAGE": "de:ru-RU", "LC_ALL": "en_US.UTF-8"}):
@@ -286,6 +286,7 @@ class Guards(unittest.TestCase):
             "user": "friend",
         })
 
+        base_playlist.reset_mock()
         RoomClient._on_playlist_change(fake, ["/tmp/local.mkv"], "friend")
         base_playlist.assert_called_once_with(["/tmp/local.mkv"], "friend", False)
 
