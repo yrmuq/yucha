@@ -417,11 +417,11 @@ class Picture(QOpenGLWidget):
         if steps and self.mpv is not None:
             try:
                 hit, cur = self.cached("volume") if hasattr(self, "cached") else (False, None)
-                self.mpv.command("add", "volume", 2 * steps)
+                self.mpv.command("add", "volume", 5 * steps)
                 if hit and cur is not None:
                     cap_hit, cap_val = self.cached("volume-max")
-                    ceiling = float(cap_val) if cap_hit and cap_val else 130.0
-                    level = max(0, min(int(round(ceiling)), int(round(float(cur) + 2 * steps))))
+                    ceiling = float(cap_val) if cap_hit and cap_val else 200.0
+                    level = max(0, min(int(round(ceiling)), int(round(float(cur) + 5 * steps))))
                 else:
                     level = int(round(float(self.mpv.volume)))
             except Exception:

@@ -105,7 +105,7 @@ FLOAT_GAP = 12
 CHAT_EXTRA = 52
 SEEK_STEPS = 100000
 CHAT_BOX = 300
-VOLUME_MAX = 130
+VOLUME_MAX = 200
 CHAT_CAP = 300
 SLIDE = 0.2
 UPDATE_CHANNEL = os.environ.get("YUCHA_CHANNEL", "stable")
@@ -2119,6 +2119,13 @@ class IconButton(QPushButton):
             for x in (-8, 0):
                 painter.drawRoundedRect(QRectF(x, -3, 8, 6), 2, 2)
             painter.drawLine(QPointF(-3, 0), QPointF(3, 0))
+        elif kind == "share":
+            painter.drawLine(QPointF(cx - 4.5, cy), QPointF(cx + 4, cy - 4.5))
+            painter.drawLine(QPointF(cx - 4.5, cy), QPointF(cx + 4, cy + 4.5))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            for point in (QPointF(cx - 4.5, cy), QPointF(cx + 4, cy - 4.5), QPointF(cx + 4, cy + 4.5)):
+                painter.drawEllipse(point, 2.0, 2.0)
         elif kind == "mute":
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
@@ -4840,14 +4847,21 @@ class MainWindow(QMainWindow):
         playlist_row.addWidget(playlist_title)
         self.files_add = IconButton("add")
         self.link_add = IconButton("link")
+        self.share_link = IconButton("share")
         for button in (self.files_add, self.link_add):
             button.setObjectName("panelicon")
             button.setProperty("compact", True)
             button.setFixedSize(24, 24)
             playlist_row.addWidget(button)
         playlist_row.addStretch(1)
+        self.share_link.setObjectName("panelicon")
+        self.share_link.setProperty("compact", True)
+        self.share_link.setFixedSize(24, 24)
+        self.share_link.setEnabled(False)
+        playlist_row.addWidget(self.share_link)
         self.files_add.clicked.connect(self._pick_files)
         self.link_add.clicked.connect(self._pick_link)
+        self.share_link.clicked.connect(self._share_current_youtube)
         side.addLayout(playlist_row)
         self._translate_media_buttons()
         self._youtube_network = QNetworkAccessManager(self)
@@ -5417,7 +5431,7 @@ class MainWindow(QMainWindow):
         for button in (self.play, self.pip_play, self._pip_window.back, self._pip_window.forward,
                        self.pip_return, self.ready, self.chat_btn, self.room, self.gear, self.panel_home, self.bar_send,
                        self.volume_btn, self.tracks_btn, self.quality_btn, self.files_add, self.link_add,
-                       self.mute_h, self.mute_v):
+                       self.share_link, self.mute_h, self.mute_v):
             button.set_ink(pal["button_fg"], pal["on_fg"], pal["accent"])
         self._refresh_banner()
         self._refresh_files()
@@ -6142,6 +6156,50 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
+    def _can_share_youtube(self):
+        client = getattr(self.app, "client", None)
+        running = client is not None and getattr(client, "_running", False)
+        return bool(self._connected and running and video_url(self._current_path))
+
+    def _refresh_share_button(self):
+        if hasattr(self, "share_link"):
+            self.share_link.setEnabled(self._can_share_youtube())
+
+    def _shared_youtube_label(self, url):
+        title = next((item["name"] for item in self._playlist
+                      if item["path"] == url and not video_url(item["name"])), "")
+        if not title and url == self._stream[0]:
+            title = self._stream[1] or ""
+        if not title:
+            title = next((person.get("title") or "" for person in getattr(self, "_users", [])
+                          if person.get("youtube") == url and person.get("title")), "")
+        return title or url
+
+    def _share_current_youtube(self):
+        if not self._can_share_youtube():
+            return
+        url = video_url(self._current_path)
+        label = self._shared_youtube_label(url)
+        self.app.on_command({"c": "share-youtube", "url": url})
+        self._add_chat("", tr(203).format(label))
+
+    def _on_shared_youtube(self, event):
+        url = video_url(event.get("url"))
+        if not url:
+            return
+        user = str(event.get("user") or "").strip() or "?"
+        if not any(item["path"] == url for item in self._playlist):
+            label = self._shared_youtube_label(url)
+            self._playlist.append({"path": url, "name": label})
+            self._fetch_youtube_title(url)
+        else:
+            label = self._shared_youtube_label(url)
+        if video_url(self._current_path) != url:
+            self._play_path(url, start=False)
+        else:
+            self._refresh_files()
+        self._add_chat("", tr(202).format(user, label))
+
     def _fetch_youtube_title(self, url):
         resolver = getattr(self.app, "resolver", None)
         if resolver is not None:
@@ -6326,6 +6384,7 @@ class MainWindow(QMainWindow):
             self._tracks_open = False
             self.tracks_btn.setChecked(False)
             self.tracks_pop.hide()
+        self._refresh_share_button()
         self._place_edge_scrolls()
 
     def _fit_playlist(self):
@@ -6446,7 +6505,7 @@ class MainWindow(QMainWindow):
             self._fill_quality()
 
     def _translate_media_buttons(self):
-        for button, phrase in ((self.files_add, 118), (self.link_add, 119), (self.quality_btn, 120)):
+        for button, phrase in ((self.files_add, 118), (self.link_add, 119), (self.share_link, 201), (self.quality_btn, 120)):
             button.setToolTip(tr(phrase))
             button.setAccessibleName(tr(phrase))
 
@@ -6593,6 +6652,8 @@ class MainWindow(QMainWindow):
                 self._on_users(event)
             elif kind == "proxy":
                 self._on_proxy(event)
+            elif kind == "shared-youtube":
+                self._on_shared_youtube(event)
             elif kind == "youtube-error":
                 if event.get("auth"):
                     self._youtube_auth_required()
@@ -6665,6 +6726,7 @@ class MainWindow(QMainWindow):
         ))
         self.banner_dot.setStyleSheet("color: {}; background: transparent;".format(color))
         self._refresh_proxy_banner()
+        self._refresh_share_button()
         self.reconnect.setVisible(bool(self._failed and self._configured()))
         self._fit_playlist()
 

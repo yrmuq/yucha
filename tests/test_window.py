@@ -2227,6 +2227,42 @@ class WindowTests(unittest.TestCase):
         window.video.cached = lambda name: (True, "cached-val") if name == "media-title" else (False, None)
         self.assertEqual(window._get("media-title"), "cached-val")
 
+    def test_volume_limit_200_and_share_youtube_room_button(self):
+        from yucha.window import _volume_limit
+
+        self.assertEqual(_volume_limit(200), 200)
+        self.assertEqual(_volume_limit(260), 200)
+        window = self.window
+        window.show()
+        window.set_panel(True)
+        self.qt.processEvents()
+        self.assertLess(window.files_add.x(), window.link_add.x())
+        self.assertLess(window.link_add.x(), window.share_link.x())
+        self.assertFalse(window.share_link.isEnabled())
+
+        self.app.client._running = True
+        window._connected = True
+        window._add_dropped(["/tmp/movie.mkv"])
+        window._refresh_share_button()
+        self.assertFalse(window.share_link.isEnabled())
+
+        yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        window._add_dropped([yt_url])
+        window._play_path(yt_url, start=False)
+        self.assertTrue(window.share_link.isEnabled())
+
+        with patch.object(window.app, "on_command") as on_cmd:
+            window.share_link.click()
+        on_cmd.assert_called_once_with({"c": "share-youtube", "url": yt_url})
+
+        other_url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        with patch.object(window, "_play_path", wraps=window._play_path) as play_spy:
+            window._on_shared_youtube({"e": "shared-youtube", "url": other_url, "user": "friend"})
+        play_spy.assert_called_once_with(other_url, start=False)
+        self.assertEqual(window._current_path, other_url)
+        self.assertTrue(any(item["path"] == other_url for item in window._playlist))
+        self.assertIn("friend", window.chat.toPlainText())
+
 
 if __name__ == "__main__":
     unittest.main()

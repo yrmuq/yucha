@@ -55,7 +55,7 @@ class Guards(unittest.TestCase):
             self.assertEqual(original.strip(), shown.strip())
             self.assertNotIn(number.strip(), seen)
             seen.add(number.strip())
-        self.assertEqual(len(seen), 200)
+        self.assertEqual(len(seen), 203)
 
     def test_system_locale_and_format_fields_preserve_translation_safety(self):
         with patch.dict(os.environ, {"LANGUAGE": "de:ru-RU", "LC_ALL": "en_US.UTF-8"}):
@@ -245,6 +245,50 @@ class Guards(unittest.TestCase):
             self.assertIs(client._reconnectingService, second_service)
             self.assertTrue(client._running)
             client.ui.showErrorMessage.assert_not_called()
+
+    def test_volume_max_allows_200_and_room_client_shares_youtube(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+            store = ConfigStore()
+            app = SimpleNamespace(store=store, client=SimpleNamespace(_config={}))
+            App.on_command(app, {"c": "appearance", "volumeMax": 200})
+            self.assertEqual(ConfigStore().data["appearance"]["volumeMax"], 200)
+            App.on_command(app, {"c": "appearance", "volumeMax": 250})
+            self.assertEqual(ConfigStore().data["appearance"]["volumeMax"], 200)
+
+        from yucha.session import RoomClient
+
+        base_playlist = Mock()
+        fake = SimpleNamespace(
+            playlist=SimpleNamespace(changePlaylist=base_playlist, _playlist=[]),
+            userlist=SimpleNamespace(currentUser=SimpleNamespace(username="me")),
+            ui=SimpleNamespace(bridge=Mock()),
+            _base_change_playlist=base_playlist,
+            _running=True,
+            _protocol=SimpleNamespace(logged=True, setPlaylist=Mock()),
+            sharedPlaylistIsEnabled=lambda: True,
+            sendChat=Mock(),
+        )
+        fake._on_playlist_change = lambda files, username=None, resetIndex=False: RoomClient._on_playlist_change(
+            fake, files, username, resetIndex
+        )
+        self.assertTrue(RoomClient.share_youtube(fake, "https://youtu.be/dQw4w9WgXcQ?t=10"))
+        fake._protocol.setPlaylist.assert_called_once_with(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+
+        RoomClient._on_playlist_change(fake, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "me")
+        fake.ui.bridge.emit.assert_not_called()
+
+        RoomClient._on_playlist_change(fake, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "friend")
+        RoomClient._on_playlist_change(fake, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "friend")
+        self.assertEqual(fake.ui.bridge.emit.call_count, 2)
+        fake.ui.bridge.emit.assert_called_with({
+            "e": "shared-youtube",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "user": "friend",
+        })
+
+        base_playlist.reset_mock()
+        RoomClient._on_playlist_change(fake, ["/tmp/local.mkv"], "friend")
+        base_playlist.assert_called_once_with(["/tmp/local.mkv"], "friend", False)
 
 
 if __name__ == "__main__":

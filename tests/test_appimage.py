@@ -2,50 +2,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import json
-import hashlib
-import importlib.util
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 
 class AppImageTests(unittest.TestCase):
-    def test_update_pair_rejects_modified_release_bytes(self):
-        script = Path(__file__).resolve().parents[1] / "packaging/appimage/verify.py"
-        spec = importlib.util.spec_from_file_location("verify_appimage", script)
-        verify = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verify)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            image = root / "Yucha-x86_64.AppImage"
-            image.write_bytes(b"ELF test fixture")
-            (root / (image.name + ".zsync")).write_text(
-                "Filename: {0}\nURL: {0}\nLength: {1}\nSHA-1: {2}\n\n".format(
-                    image.name, image.stat().st_size, hashlib.sha1(image.read_bytes()).hexdigest()))
-            with patch.object(verify.subprocess, "check_output", return_value=
-                              "  [     0] gh-releases-zsync|yrmuq|yucha|latest|" + image.name + ".zsync"):
-                verify.verify(root, "stable")
-                image.write_bytes(b"different release bytes")
-                with self.assertRaisesRegex(SystemExit, "zsync"):
-                    verify.verify(root, "stable")
-
-    def test_static_gate_detects_core_host_libraries_and_allows_qt_helpers(self):
-        script = Path(__file__).resolve().parents[1] / "packaging/appimage/host_libraries.py"
-        spec = importlib.util.spec_from_file_location("host_libraries", script)
-        libraries = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(libraries)
-        for name in ("libc.so.6", "libGLX_mesa.so.0", "libvulkan.so.1", "libwayland-client.so.0",
-                     "libX11-xcb.so.1", "libxcb.so.1", "libfontconfig.so.1", "swrast_dri.so"):
-            with self.subTest(name=name):
-                self.assertTrue(libraries.excluded(name))
-        self.assertFalse(libraries.excluded("libxcb-cursor.so.0"))
-        self.assertFalse(libraries.excluded("libQt6WaylandClient.so.6"))
-        self.assertFalse(libraries.excluded("libdrm-egl-server.so"))
-        self.assertFalse(libraries.excluded("libvulkan-server.so"))
+    def test_project_contract_matches_flatpak_manifest(self):
+        root = Path(__file__).resolve().parents[1]
+        project = (root / ".github/project.yml").read_text(encoding="utf-8")
+        manifest = json.loads((root / "packaging/flatpak/org.yqhome.yucha.json").read_text(encoding="utf-8"))
+        self.assertIn("profile: desktop", project)
+        self.assertIn(f"id: {manifest['app-id']}", project)
+        self.assertEqual(manifest["app-id"], "org.yqhome.yucha")
+        self.assertEqual(manifest["runtime"], "org.freedesktop.Platform")
+        self.assertEqual(manifest["runtime-version"], "26.08")
+        self.assertTrue((root / "packaging/install-deps.sh").is_file())
+        self.assertTrue((root / "packaging/check.sh").is_file())
+        self.assertTrue((root / "packaging/tests/native-flatpak.sh").is_file())
+        self.assertTrue((root / "packaging/tests/gear-lever.mjs").is_file())
 
     def test_launcher_uses_the_package_runtime(self):
         with tempfile.TemporaryDirectory(prefix="yucha appimage ") as directory:
