@@ -26,5 +26,5 @@ desktop:
   remote: yucha
   key: yucha.gpg
   key_sha256: 7bcf13da786e24c2511c55cd6821f464e5c1a5bc0878d590bdd793fa1b7d0d3b
-  url: https://yrmuq.github.io/yucha/flatpak/
+  url: https://yrmuq.github.io/yucha/
   config: yucha/config.json
