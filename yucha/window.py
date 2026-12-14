@@ -6181,7 +6181,7 @@ class MainWindow(QMainWindow):
         url = video_url(self._current_path)
         label = self._shared_youtube_label(url)
         self.app.on_command({"c": "share-youtube", "url": url})
-        self._add_chat("", tr(203, label))
+        self._add_chat("", tr(203).format(label))
 
     def _on_shared_youtube(self, event):
         url = video_url(event.get("url"))
@@ -6198,7 +6198,7 @@ class MainWindow(QMainWindow):
             self._play_path(url, start=False)
         else:
             self._refresh_files()
-        self._add_chat("", tr(202, user, label))
+        self._add_chat("", tr(202).format(user, label))
 
     def _fetch_youtube_title(self, url):
         resolver = getattr(self.app, "resolver", None)
