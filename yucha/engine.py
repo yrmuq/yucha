@@ -17,7 +17,7 @@ from PySide6.QtGui import QOpenGLFunctions, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QSizePolicy
 
-from yucha.diagnostics import diag, sanitize_url
+from yucha.diagnostics import diag, sanitize_text, sanitize_url
 from yucha.i18n import tr_error
 from yucha.system import FILE_TRANSFER_MIME, portal_drop_files
 from yucha.youtube import playback_options, youtube_format
@@ -44,7 +44,7 @@ GL_COLOR_BUFFER_BIT = 0x00004000
 
 
 def _player_log(level, prefix, text):
-    clean = text.rstrip()
+    clean = sanitize_text(text)
     diag.log("mpv", f"[{level}] {prefix}: {clean}")
     if not diag.is_enabled():
         print("libmpv [{}] {}: {}".format(level, prefix, clean), file=sys.stderr)
@@ -257,6 +257,8 @@ class Picture(QOpenGLWidget):
                 if seq_box["latest"] == seq:
                     try:
                         if payload:
+                            if hasattr(resolver, "activate"):
+                                resolver.activate(payload)
                             _set_user_data(player, "user-data/yucha/resolved", json.dumps(payload, ensure_ascii=False))
                         else:
                             _del_user_data(player, "user-data/yucha/resolved")

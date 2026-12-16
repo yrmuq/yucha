@@ -5,45 +5,54 @@
 import datetime as _dt
 import os
 import platform
+import re
 import shutil
+import tempfile
 import sys
 import threading
 import time
 from collections import deque
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 
 MAX_LOG_LINES = 4000
 
 
 def sanitize_url(url):
-    """Strip credentials and long signed query tokens while keeping host and safe tags."""
+    """Keep only the network origin. Local filenames and signed paths are private."""
     raw = str(url or "").strip()
     if not raw:
         return ""
     if "://" not in raw:
-        return raw[:160]
+        return "<local>"
     try:
         parts = urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
     except ValueError:
         return "<invalid-url>"
-    host = parts.hostname or ""
-    if parts.port:
-        host = f"{host}:{parts.port}"
-    scheme = parts.scheme or "http"
-    path = parts.path or ""
-    if len(path) > 64:
-        path = path[:64] + "..."
-    extra = []
-    if parts.query:
-        qs = parse_qs(parts.query, keep_blank_values=False)
-        for key in ("v", "itag", "mime", "clen", "range", "source"):
-            vals = qs.get(key)
-            if vals:
-                extra.append(f"{key}={vals[0][:32]}")
-    suffix = ("?" + "&".join(extra)) if extra else ("?..." if parts.query else "")
-    return f"{scheme}://{host}{path}{suffix}"
+    if not host or parts.scheme not in ("http", "https", "socks5", "socks5h", "socks"):
+        return "<private>"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
+_PRIVATE = re.compile(
+    r"(?i)(?:cookie|authorization|password|passwd|secret|bearer|token|signature|api[_-]?key|"
+    r"\bsig\s*=|ANS_(?:filename|path)|\b(?:filename|path|proxy|headers?)\s*[:=]|"
+    r"[?&][^\s=]+=[^\s]+|[^\s]+:[^\s]+@|[/\\])"
+)
+
+
+def sanitize_text(value):
+    """External tools can embed entire HTTP headers, EDLs or paths in a line."""
+    text = " ".join(str(value if value is not None else "").split())
+    if _PRIVATE.search(text):
+        cause = re.match(r"(?:Cannot|Failed to) open\b", text)
+        return (cause[0] + " " if cause else "") + "<redacted>"
+    return text[:500]
 
 
 def _format_fields(fields):
@@ -51,9 +60,12 @@ def _format_fields(fields):
     for key, value in fields.items():
         if value is None or value == "":
             continue
-        text = str(value)
-        if "\n" in text or "\r" in text:
-            text = " ".join(text.split())
+        if key in ("url", "via", "proxy", "path") or (key == "host" and "://" in str(value)):
+            text = sanitize_url(value)
+        elif _PRIVATE.search(key + "=") and not isinstance(value, bool):
+            text = "<redacted>"
+        else:
+            text = sanitize_text(value)
         if len(text) > 300:
             text = text[:297] + "..."
         parts.append(f"{key}={text}")
@@ -79,13 +91,13 @@ class DebugLog(object):
         with self._lock:
             if flag != self._enabled:
                 self._enabled = flag
+                self._lines.clear()
+                self._started = time.monotonic()
                 changed = True
         if changed and flag:
             self.log("diag", "debug mode enabled")
             for line in self.environment_lines(app=app, window=window):
                 self.log("env", line)
-        elif changed and not flag:
-            self.log("diag", "debug mode disabled", force_buffer=False)
         return flag
 
     def log(self, area, message, force_buffer=False, **fields):
@@ -95,7 +107,7 @@ class DebugLog(object):
                 return
             now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
             elapsed = time.monotonic() - self._started
-            text = " ".join(str(message or "").split())
+            text = sanitize_text(message)
             line = f"[{now} +{elapsed:8.3f}s] [{area}] {text}{_format_fields(fields)}"
             self._lines.append(line)
         if enabled:
@@ -117,7 +129,7 @@ class DebugLog(object):
         for key in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"):
             val = os.environ.get(key)
             if val:
-                shown = val if "no_proxy" in key.lower() else sanitize_url(val)
+                shown = "configured" if "no_proxy" in key.lower() else sanitize_url(val)
                 env_proxies.append(f"{key}={shown}")
         lines.append("env_proxy=" + (", ".join(env_proxies) if env_proxies else "none"))
         if os.environ.get("APPIMAGE"):
@@ -132,7 +144,7 @@ class DebugLog(object):
             sys_proxy = detect_system_proxy()
             lines.append("detected_system_proxy=" + (sanitize_url(sys_proxy) or "none"))
         except Exception as exc:
-            lines.append(f"detected_system_proxy=err:{exc}")
+            lines.append(f"detected_system_proxy=err:{type(exc).__name__}")
 
         if app is not None:
             store = getattr(app, "store", None)
@@ -150,14 +162,12 @@ class DebugLog(object):
                 route_sync = (getattr(proxy_mgr, "settings", None) or {}).get("routeSyncplay")
                 lines.append(
                     f"yucha_proxy state={st} mode={mode} routeSyncplay={route_sync} "
-                    f"active={sanitize_url(active) or 'none'} err={err or 'none'}"
+                    f"active={sanitize_url(active) or 'none'} err={sanitize_text(err) or 'none'}"
                 )
             client = getattr(app, "client", None)
             if client is not None:
-                cfg = getattr(client, "_config", {}) or {}
                 lines.append(
                     f"syncplay running={getattr(client, '_running', False)} "
-                    f"host={cfg.get('host') or 'none'}:{cfg.get('port') or ''} "
                     f"via_proxy={bool(getattr(client, '_proxy_spec', None))}"
                 )
 
@@ -216,7 +226,7 @@ class DebugLog(object):
                         }
                         lines.append(f"mpv.{name}={summary}")
                     else:
-                        lines.append(f"mpv.{name}={val}")
+                        lines.append(f"mpv.{name}={sanitize_text(val)}")
             if mpv_obj is not None:
                 try:
                     tlist = mpv_obj["track-list"] or []
@@ -224,11 +234,11 @@ class DebugLog(object):
                         {k: t.get(k) for k in ("id", "type", "codec", "demux-w", "demux-h", "demux-fps", "demux-bitrate", "lang") if t.get(k) is not None}
                         for t in tlist if isinstance(t, dict) and t.get("selected")
                     ]
-                    lines.append(f"mpv.selected_tracks={sel} total_tracks={len(tlist)}")
+                    lines.append(f"mpv.selected_tracks={sanitize_text(sel)} total_tracks={len(tlist)}")
                 except Exception:
                     pass
         except Exception as exc:
-            lines.append(f"window_snapshot_error={exc}")
+            lines.append(f"window_snapshot_error={type(exc).__name__}")
         return lines
 
     def build_report(self, app=None, window=None):
@@ -248,10 +258,11 @@ class DebugLog(object):
     def export_to_dir(self, folder, app=None, window=None):
         directory = Path(folder)
         stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        target = directory / f"yucha-debug-{stamp}.txt"
         report = self.build_report(app=app, window=window)
-        target.write_text(report, encoding="utf-8")
-        return target
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, encoding="utf-8",
+                                         prefix=f"yucha-debug-{stamp}-", suffix=".txt", delete=False) as output:
+            output.write(report)
+        return Path(output.name)
 
 
 diag = DebugLog()

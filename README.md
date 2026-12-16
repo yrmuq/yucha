@@ -33,6 +33,7 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 - YouTube quality selection from `480p`, audio-language selection, and subtitles in the system language and English.
 - Browser-session import for YouTube; imported cookies are stored locally and can be removed.
 - Buffered YouTube ranges displayed in gray on the seek bar.
+- Optional proxy for YouTube, update checks and room connections. If the selected proxy fails, requests routed through it stop. Manual HTTP and HTTPS proxies are checked with a CONNECT request to `www.youtube.com:443`.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Persistent appearance settings, system/light/dark themes, and system or manual interface language selection.
 - Background notifications and prevention of automatic sleep during playback.
@@ -46,6 +47,7 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 | --- | --- |
 | `Drag & Drop` / `Open With` / playlist `+` | Add local media. The first item opens paused; later additions leave playback unchanged. |
 | Playlist link icon | Add a YouTube URL. Each room participant needs the same video. |
+| Share icon | Send the current YouTube link to the room. Incoming links open paused in an empty playlist and leave existing playback unchanged. |
 | `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
 | `Right Click` on main video / playback button | Toggle playback. |
 | `Right Click` on Picture-in-Picture | Open the KDE window menu, including `Keep Above`. |
@@ -124,6 +126,7 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | `CPython` | [python/cpython](https://github.com/python/cpython) | `PSF-2.0` | Bundled interpreter from python-build-standalone. |
 | `PySide6_Essentials` | [pyside/pyside-setup](https://github.com/pyside/pyside-setup) | `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only` | Qt widgets and embedded OpenGL rendering. |
 | `python-mpv` | [jaseg/python-mpv](https://github.com/jaseg/python-mpv) | `GPL-2.0-or-later OR LGPL-2.1-or-later` | Python binding to libmpv. |
+| `Jeepney` | [takluyver/jeepney](https://gitlab.com/takluyver/jeepney) | `MIT` | Desktop notifications and sleep inhibition over D-Bus. |
 | `Twisted` | [twisted/twisted](https://github.com/twisted/twisted) | `MIT` | Syncplay networking and TLS. |
 | `Node.js` | [nodejs/node](https://github.com/nodejs/node) | `MIT` and bundled notices | Runs the YouTube challenge solver. |
 

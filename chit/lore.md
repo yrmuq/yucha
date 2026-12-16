@@ -6,7 +6,8 @@
 - Keep Qt limited to `PySide6_Essentials`; do not introduce add-ons, WebEngine, or PDF modules.
 
 ## Required Behavior
-- Open the first added playlist item paused; later additions must leave current playback unchanged.
+- Open the first added playlist item paused. Later additions, including links shared by room participants, must leave current playback unchanged.
+- If an enabled proxy fails, block YouTube and update requests to avoid silently switching to a direct connection. Apply this to Syncplay only when room traffic is routed through that proxy.
 - In a connected room, Space marks an unready user ready without directly toggling playback; once ready, Space toggles playback.
 - Preserve room credentials when resetting general settings; both Reset buttons save immediately and Cancel does not undo them.
 - Save only explicit Dev overrides; opening Dev must not seed its defaults, and resetting Dev clears its overrides and advanced synchronization switches while preserving ordinary appearance settings.

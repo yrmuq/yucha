@@ -3,7 +3,7 @@
 """Line-delimited JSON from this process to the window.
 
 events.jsonl   Python -> window
-A slow reader can see one repeated line after a trim.
+Keep unread events intact even if one event exceeds the history limit.
 """
 
 import json
@@ -27,6 +27,7 @@ class Bridge(object):
             pass
         self._lock = threading.Lock()
         self._base = 0
+        self._read = 0
 
     def emit(self, event):
         line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
@@ -35,19 +36,15 @@ class Bridge(object):
                 handle.write(line)
                 handle.flush()
                 size = handle.tell()
-            if size <= self.keep:
+            if size <= self.keep or self._read <= self._base:
                 return
             raw = self.events_path.read_bytes()
-            start = max(0, len(raw) - self.keep)
-            nl = raw.find(b"\n", start)
-            if nl < 0 or nl + 1 >= len(raw):
-                tail = b""
-                dropped = len(raw)
-            else:
-                tail = raw[nl + 1:]
-                dropped = nl + 1
-            self.events_path.write_bytes(tail)
-            self._base += dropped
+            # Only discard complete records already consumed by the window.
+            limit = min(len(raw) - self.keep, self._read - self._base)
+            dropped = raw.rfind(b"\n", 0, limit) + 1
+            if dropped:
+                self.events_path.write_bytes(raw[dropped:])
+                self._base += dropped
 
     def read_new(self, pos):
         """Events written since absolute byte offset pos. Returns (events, new_pos)."""
@@ -67,8 +64,9 @@ class Bridge(object):
                 return [], pos
             chunk = chunk[:cut + 1]
             new_pos = self._base + local + len(chunk)
+            self._read = max(self._read, new_pos)
         events = []
-        for line in chunk.decode("utf-8", "replace").splitlines():
+        for line in chunk.decode("utf-8", "replace").split("\n"):
             line = line.strip()
             if not line:
                 continue

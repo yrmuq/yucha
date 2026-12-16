@@ -45,7 +45,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QMessageBox,
     QFontComboBox,
@@ -80,7 +79,7 @@ from yucha.engine import Picture
 from yucha.i18n import languages, tr, tr_error, trf
 from yucha.player_ui import replace_seek_toast, room_file_notes
 from yucha.proxy import (
-    PROXY_MODES, default_proxy_settings, download_core, find_core,
+    PROXY_MODES, download_core, find_core, validate_proxy_settings,
     load_proxy_settings, parse_proxy_link,
 )
 from yucha.system import Notifier, SleepInhibit, join_line, people_joined, show_window_menu
@@ -603,10 +602,10 @@ def _natural(text):
     parts = re.split(r"(\d+)", str(text).lower())
     key = []
     for part in parts:
-        if part.isdigit():
-            key.append(int(part))
+        if part.isdecimal():
+            key.append((0, int(part)))
         elif part:
-            key.append(part)
+            key.append((1, part))
     return key
 
 
@@ -1189,7 +1188,7 @@ class FileList(QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setItemDelegate(FileDelegate(self))
-        self._press_item = None
+        self._press_path = None
         self._press_pos = None
         self._dragging = False
         self._drop_row = -1
@@ -1223,7 +1222,7 @@ class FileList(QListWidget):
             event.accept()
             return
         if item is not None and event.button() == Qt.MouseButton.LeftButton and path:
-            self._press_item = item
+            self._press_path = path
             self._press_pos = event.position()
             self._dragging = False
             event.accept()
@@ -1231,7 +1230,7 @@ class FileList(QListWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._press_item is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+        if self._press_path is None or not (event.buttons() & Qt.MouseButton.LeftButton):
             super().mouseMoveEvent(event)
             return
         moved = (event.position() - self._press_pos).manhattanLength()
@@ -1243,17 +1242,16 @@ class FileList(QListWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        item = self._press_item
+        path = self._press_path
         dragging = self._dragging
         dest = self._drop_row
-        self._press_item = None
+        self._press_path = None
         self._dragging = False
         self._drop_row = -1
         self._line.hide()
-        if item is None:
+        if path is None:
             super().mouseReleaseEvent(event)
             return
-        path = item.data(Qt.ItemDataRole.UserRole) or ""
         if dragging:
             self.moved.emit(path, dest)
         elif path and event.button() == Qt.MouseButton.LeftButton:
@@ -1626,7 +1624,6 @@ class UserTable(QWidget):
         self._lines.update()
 
     def _elide_names(self):
-        width = max(1, self.names.width() - 4)
         bold = QFont(self.font())
         bold.setBold(True)
         metrics = QFontMetrics(bold)
@@ -2401,7 +2398,8 @@ class StarPassword(QLineEdit):
             return
         if event.matches(QKeySequence.StandardKey.Copy) or event.matches(QKeySequence.StandardKey.Cut):
             return
-        selected = self.hasSelectedText()
+        # The mask has no character-to-secret mapping. Only select-all replaces it.
+        selected = self.hasSelectedText() and len(self.selectedText()) == len(super().text())
         if event.matches(QKeySequence.StandardKey.Paste):
             pasted = QApplication.clipboard().text().replace("\n", "").replace("\r", "")
             self._secret = pasted if selected else self._secret + pasted
@@ -2620,7 +2618,9 @@ class ProxyConnect(QDialog):
         buttons.addWidget(close, 1)
         layout.addLayout(buttons)
 
-        self.mode.currentIndexChanged.connect(lambda _i: self._sync_fields())
+        self._binary_paths = {self.mode.currentData(): self.binary_path.text()}
+        self._previous_mode = self.mode.currentData()
+        self.mode.currentIndexChanged.connect(self._change_mode)
         self.link.textChanged.connect(lambda _t: self._update_detected())
         self.core_done.connect(self._on_core_downloaded)
         self._sync_fields()
@@ -2636,6 +2636,12 @@ class ProxyConnect(QDialog):
             self.status.setText(tr(192))
         else:
             self.status.setText(text)
+
+    def _change_mode(self):
+        self._binary_paths[self._previous_mode] = self.binary_path.text()
+        self._previous_mode = self.mode.currentData()
+        self.binary_path.setText(self._binary_paths.get(self._previous_mode, ""))
+        self._sync_fields()
 
     def _sync_fields(self):
         kind = self.mode.currentData()
@@ -2671,6 +2677,7 @@ class ProxyConnect(QDialog):
         if kind not in ("xray", "singbox"):
             return
         self.status.setText(tr(187))
+        self.mode.setEnabled(False)
         self.download_btn.setEnabled(False)
         self.apply_btn.setEnabled(False)
         threading.Thread(target=self._download_worker, args=(kind,), daemon=True).start()
@@ -2688,6 +2695,7 @@ class ProxyConnect(QDialog):
             pass
 
     def _on_core_downloaded(self, path, err):
+        self.mode.setEnabled(True)
         self.download_btn.setEnabled(True)
         self.apply_btn.setEnabled(True)
         if err:
@@ -2708,7 +2716,13 @@ class ProxyConnect(QDialog):
         }
 
     def _save(self):
-        self.saved.emit(self.settings_dict())
+        settings = self.settings_dict()
+        try:
+            validate_proxy_settings(settings)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            self.status.setText(tr_error(175))
+            return
+        self.saved.emit(settings)
         self.accept()
 
 
@@ -3769,6 +3783,10 @@ class SettingsDialog(QDialog):
         lines.append("bar.inset={}".format(spec["bar_inset"]))
         for key, shown in spec["bar_buttons"].items():
             lines.append("bar.button.{}={}".format(key, "yes" if shown else "no"))
+        for name in ("settings_h", "settings_w", "settings_pad", "settings_top"):
+            lines.append(f"{name}={spec[name]}")
+        for name in ("slider_numbers", "bold_names", "chapters"):
+            lines.append(f"{name}={'yes' if spec[name] else 'no'}")
         path, _chosen = QFileDialog.getSaveFileName(self, tr(69), "yucha-dev.txt", "{} (*.txt)".format(tr(107)))
         if not path:
             return
@@ -3818,11 +3836,13 @@ class SettingsDialog(QDialog):
         self._checking = True
         self.update_button.setEnabled(False)
         self.update_note.setText("")
-        threading.Thread(target=self._load_release, daemon=True).start()
+        app = getattr(self.parent(), "app", None)
+        manager = getattr(app, "proxy", None)
+        threading.Thread(target=self._load_release, args=(manager,), daemon=True).start()
 
-    def _load_release(self):
+    def _load_release(self, manager=None):
         try:
-            found = fetch_newer_stable(__version__)
+            found = fetch_newer_stable(__version__, proxy_url=_proxy_url(manager))
             token = found or ""
         except Exception:
             token = "fail"
@@ -3954,8 +3974,7 @@ class SettingsDialog(QDialog):
     def _connect_youtube(self):
         dialog = YouTubeConnect(self)
         proxy_mgr = getattr(self.parent().app, "proxy", None) if self.parent() is not None else None
-        proxy_url = _proxy_url(proxy_mgr)
-        dialog.changed.connect(lambda: self._on_youtube_cookies_changed(proxy_url))
+        dialog.changed.connect(lambda: self._on_youtube_cookies_changed(_proxy_url(proxy_mgr)))
         try:
             dialog.exec()
         finally:
@@ -3965,7 +3984,7 @@ class SettingsDialog(QDialog):
         window = self.parent()
         if window is None:
             return
-        window._set("ytdl-raw-options", playback_options(proxy_url))
+        window._apply_proxy_options(proxy_url)
         resolver = getattr(window.app, "resolver", None)
         if resolver is not None:
             resolver.invalidate()
@@ -3997,7 +4016,7 @@ class SettingsDialog(QDialog):
         try:
             saved = diag.export_to_dir(folder, app=app, window=window)
         except OSError as exc:
-            QMessageBox.warning(self, tr(197), trf(200, str(exc)))
+            QMessageBox.warning(self, tr(197), tr_error(200, str(exc)))
             return
         QMessageBox.information(self, tr(197), trf(199, str(saved)))
 
@@ -5570,6 +5589,11 @@ class MainWindow(QMainWindow):
         if hasattr(self.video, "set_debug_mode"):
             self.video.set_debug_mode(flag)
 
+    def _apply_proxy_options(self, proxy_url):
+        self._set("ytdl", "no" if proxy_url is None else "yes")
+        if proxy_url is not None:
+            self._set("ytdl-raw-options", playback_options(proxy_url))
+
     def _apply_youtube_quality(self):
         height = self.app.store.data["appearance"].get("youtubeQuality")
         selected = youtube_format(height)
@@ -5582,7 +5606,7 @@ class MainWindow(QMainWindow):
             self.video.mpv.ytdl_format = selected
         proxy_mgr = getattr(self.app, "proxy", None)
         if proxy_mgr is not None and self.ctl is not None:
-            self._set("ytdl-raw-options", playback_options(_proxy_url(proxy_mgr)))
+            self._apply_proxy_options(_proxy_url(proxy_mgr))
 
     def _apply_subtitles(self):
         if self.ctl is None:
@@ -6179,25 +6203,15 @@ class MainWindow(QMainWindow):
         if not self._can_share_youtube():
             return
         url = video_url(self._current_path)
-        label = self._shared_youtube_label(url)
         self.app.on_command({"c": "share-youtube", "url": url})
-        self._add_chat("", tr(203).format(label))
 
     def _on_shared_youtube(self, event):
         url = video_url(event.get("url"))
         if not url:
             return
         user = str(event.get("user") or "").strip() or "?"
-        if not any(item["path"] == url for item in self._playlist):
-            label = self._shared_youtube_label(url)
-            self._playlist.append({"path": url, "name": label})
-            self._fetch_youtube_title(url)
-        else:
-            label = self._shared_youtube_label(url)
-        if video_url(self._current_path) != url:
-            self._play_path(url, start=False)
-        else:
-            self._refresh_files()
+        label = self._shared_youtube_label(url)
+        self._add_dropped([url])
         self._add_chat("", tr(202).format(user, label))
 
     def _fetch_youtube_title(self, url):
@@ -6246,12 +6260,13 @@ class MainWindow(QMainWindow):
             if not path or path in known:
                 continue
             batch.append({"path": path, "name": url or Path(path).name})
-            if url:
-                self._fetch_youtube_title(url)
             known.add(path)
         batch.sort(key=lambda item: _natural(item["name"]))
         fresh = not self._playlist
         self._playlist.extend(batch)
+        for item in batch:
+            if video_url(item["path"]):
+                self._fetch_youtube_title(item["path"])
         if not batch:
             self._refresh_files()
             return
@@ -6274,6 +6289,8 @@ class MainWindow(QMainWindow):
         self._arm_play = path if start else None
         self._hold_pause = None if start else path
         resolver = getattr(self.app, "resolver", None)
+        if not video_url(path) and getattr(self.app, "stream_proxy", None) is not None:
+            self.app.stream_proxy.activate({})
         if resolver is not None and video_url(path) and hasattr(self.video, "set_resolved"):
             payload = resolver.get_cached_payload(path)
             self.video.set_resolved(json.dumps(payload, ensure_ascii=False) if payload else "")
@@ -6285,12 +6302,12 @@ class MainWindow(QMainWindow):
             reactor.callFromThread(client.openFile, path, True)
         elif self.video.mpv is not None:
             try:
-                if start:
-                    self.video.mpv.command("loadfile", path, "replace", "start=0")
-                else:
-                    self.video.mpv.command("loadfile", path, "replace", "pause=yes")
+                # mpv 0.38+ takes the playlist index before per-file options.
+                self.video.mpv.command("loadfile", path, "replace", -1,
+                                       "start=0" if start else "pause=yes")
             except Exception:
-                pass
+                self._arm_play = self._hold_pause = None
+                self._set_status(tr_error(206))
         self._refresh_files()
         self._refresh_youtube(video_url(path))
 
@@ -6402,11 +6419,19 @@ class MainWindow(QMainWindow):
                 continue
             fixed += max(item.minimumSize().height(), item.heightForWidth(width) if item.hasHeightForWidth() else 0)
         panel_height = self._panel_rect().height()
-        available = panel_height - margins.top() - margins.bottom() - fixed - layout.spacing() * max(0, len(visible) - 1)
+        available = panel_height - margins.top() - margins.bottom() - fixed
+        gaps = max(0, len(visible) - 1)
         chat_min = min(chat_max, max(self.chat.minimumSizeHint().height(), QFontMetrics(self.chat.font()).lineSpacing() * 3 + 12))
         row_h = max(24, QFontMetrics(self.files.font()).height() + 12)
         frame = self.files.frameWidth() * 2
-        rows = min(12, max(3, self.files.count()), max(0, (available - chat_min - frame) // row_h))
+        # Tighten gaps before dropping rows on short screens with tall fonts.
+        needed = 3 * row_h + frame + min(chat_max, self.chat.minimumSizeHint().height())
+        spacing = 8 if available >= needed + 8 * gaps else 6
+        if layout.spacing() != spacing:
+            layout.setSpacing(spacing)
+        available -= spacing * gaps
+        minimum = 3 if available >= needed else 1
+        rows = min(12, max(3, self.files.count()), max(minimum, (available - chat_min - frame) // row_h))
         height = rows * row_h + frame
         changed = self.files.height() != height
         self.files.setFixedHeight(height)
@@ -6652,6 +6677,11 @@ class MainWindow(QMainWindow):
                 self._on_users(event)
             elif kind == "proxy":
                 self._on_proxy(event)
+            elif kind == "share-result":
+                if event.get("sent"):
+                    self._add_chat("", trf(203, self._shared_youtube_label(event["url"])))
+                else:
+                    self._add_chat("", tr_error(204))
             elif kind == "shared-youtube":
                 self._on_shared_youtube(event)
             elif kind == "youtube-error":
@@ -6665,7 +6695,7 @@ class MainWindow(QMainWindow):
         self._proxy_text = event.get("text") or ""
         proxy_mgr = getattr(self.app, "proxy", None)
         if proxy_mgr is not None and self.ctl is not None:
-            self._set("ytdl-raw-options", playback_options(_proxy_url(proxy_mgr)))
+            self._apply_proxy_options(_proxy_url(proxy_mgr))
         self._refresh_banner()
 
     def _on_conn(self, event):
@@ -6678,11 +6708,19 @@ class MainWindow(QMainWindow):
             self._alone_pending = False
             self._alone_until = 0.0
             self._alone_users_received = False
+            self._users = []
+            self._known_names = None
+            self._room_names.clear()
+            self._ready_until.clear()
+            self._room_was_ready = False
+            self.ready.setChecked(False)
+            self._paint_users()
         elif not was:
             self._alone_pending = True
             self._alone_until = 0.0
             if self._alone_users_received:
                 self._check_alone_on_entry()
+                self._start_when_everyone_ready(self._users)
         self._failed = state == "failed"
         if state == "failed":
             self._set_status(event.get("text") or "")
@@ -6783,7 +6821,8 @@ class MainWindow(QMainWindow):
         if line:
             self._notify_background("yucha", line)
         self._paint_users()
-        self._start_when_everyone_ready(people)
+        if self._connected:
+            self._start_when_everyone_ready(people)
 
     def _check_alone_on_entry(self):
         if not self._alone_users_received:
@@ -6890,7 +6929,7 @@ class MainWindow(QMainWindow):
         self._add_chat("", tr_error(173, detail))
 
     def _add_chat(self, user, text):
-        if not text or _hidden_line(text):
+        if not text or (not user and _hidden_line(text)):
             return
         if (not user and self.video.youtube_auth_failed and
                 text.strip().rstrip(".").casefold() == "failed to recognize file format"):

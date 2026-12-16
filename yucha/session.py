@@ -16,7 +16,7 @@ from pathlib import Path
 from twisted.application.internet import ClientService
 from twisted.internet import reactor
 from twisted.internet.defer import CancelledError, Deferred
-from twisted.internet.endpoints import HostnameEndpoint
+from twisted.internet.endpoints import HostnameEndpoint, wrapClientTLS
 from twisted.internet.interfaces import IStreamClientEndpoint
 from twisted.internet.protocol import Factory, Protocol
 from zope.interface import implementer
@@ -27,6 +27,7 @@ from syncplay.messages import getMessage, setLanguage
 from syncplay.players.mpv import MpvPlayer
 from yucha.configstore import port_number
 from yucha.i18n import tr_error
+from yucha.proxy import proxy_authorization
 from yucha.youtube import video_url
 
 
@@ -162,7 +163,7 @@ class RoomClient(SyncplayClient):
             urls = [url for url in (video_url(item) for item in (files or [])) if url]
             if urls and (not me or username != me):
                 self.playlist._playlist = list(files or [])
-                self.ui.bridge.emit({
+                self._event_bridge.emit({
                     "e": "shared-youtube",
                     "url": urls[-1],
                     "user": str(username),
@@ -219,6 +220,7 @@ def make_client(ui, store):
     config["fastforwardOnDesync"] = bool(look.get("fastforwardOnDesync", True))
     config["slowOnDesync"] = bool(look.get("slowOnDesync", True))
     client = RoomClient(MpvPlayer, ui, config)
+    client._event_bridge = ui.bridge
     _keep_window_on_login_failure(client)
     return client
 
@@ -297,21 +299,54 @@ def submit_login(client, host, port, name, room, password):
     connect_network(client, host, port)
 
 
+class _NestedTLSTransport:
+    """Let Syncplay start its own TLS session inside an HTTPS CONNECT tunnel."""
+
+    def __init__(self, tunnel):
+        self._tunnel = tunnel
+        self._transport = tunnel.transport
+
+    def __getattr__(self, name):
+        return getattr(self._transport, name)
+
+    def startTLS(self, contextFactory, normal=True):
+        from twisted.protocols.tls import TLSMemoryBIOFactory, TLSMemoryBIOProtocol
+
+        factory = TLSMemoryBIOFactory(contextFactory, normal, Factory())
+        inner = TLSMemoryBIOProtocol(factory, self._tunnel._inner, _connectWrapped=False)
+        self._tunnel._inner = inner
+        self._transport = inner
+        inner.makeConnection(self._tunnel.transport)
+
+
 @implementer(IStreamClientEndpoint)
 class ProxyEndpoint(object):
     """Twisted stream endpoint tunneling TCP (and subsequent STARTTLS) over SOCKS5 or HTTP CONNECT."""
 
-    def __init__(self, reactor_obj, scheme, proxy_host, proxy_port, target_host, target_port):
+    def __init__(self, reactor_obj, scheme, proxy_host, proxy_port, target_host, target_port,
+                 username="", password=""):
         self._reactor = reactor_obj
         self._scheme = scheme
         self._proxy_host = proxy_host
         self._proxy_port = int(proxy_port)
         self._target_host = target_host
         self._target_port = int(target_port)
+        self._username = username
+        self._password = password
 
     def connect(self, protocolFactory):
-        result = Deferred()
         outer = self
+        tunnel = None
+        pending = None
+
+        def cancel(_):
+            if tunnel is not None:
+                tunnel.transport.abortConnection()
+            elif pending is not None:
+                pending.cancel()
+
+        result = Deferred(cancel)
+        result.addTimeout(12, self._reactor)
 
         class TunnelProtocol(Protocol):
             def __init__(self):
@@ -320,13 +355,23 @@ class ProxyEndpoint(object):
                 self._inner = None
 
             def connectionMade(self):
+                nonlocal tunnel
+                tunnel = self
+                if result.called:
+                    self.transport.abortConnection()
+                    return
                 if outer._scheme == "socks5":
                     self._stage = "socks_auth"
-                    self.transport.write(b"\x05\x01\x00")
+                    self._method = 2 if outer._username or outer._password else 0
+                    self.transport.write(bytes([5, 1, self._method]))
                 else:
                     self._stage = "http"
-                    target = f"{outer._target_host}:{outer._target_port}".encode("ascii")
-                    self.transport.write(b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+                    host = outer._target_host
+                    host = f"[{host}]" if ":" in host else host
+                    target = host.encode("idna") + f":{outer._target_port}".encode()
+                    auth = proxy_authorization(outer._username, outer._password)
+                    self.transport.write(b"CONNECT " + target + b" HTTP/1.1\r\nHost: "
+                                         + target + b"\r\n" + auth + b"\r\n")
 
             def _complete(self, leftover=b""):
                 proto = protocolFactory.buildProtocol(self.transport.getPeer())
@@ -336,8 +381,11 @@ class ProxyEndpoint(object):
                         result.errback(RuntimeError("Protocol factory refused connection"))
                     return
                 self._inner = proto
-                self.transport.protocol = proto
-                proto.makeConnection(self.transport)
+                if outer._scheme == "https":
+                    proto.makeConnection(_NestedTLSTransport(self))
+                else:
+                    self.transport.protocol = proto
+                    proto.makeConnection(self.transport)
                 if not result.called:
                     result.callback(proto)
                 if leftover:
@@ -352,15 +400,36 @@ class ProxyEndpoint(object):
                 if self._inner is not None:
                     self._inner.dataReceived(data)
                     return
+                if result.called:
+                    return
                 self._buf += data
                 if self._stage == "socks_auth":
                     if len(self._buf) < 2:
                         return
                     ver, method = self._buf[0], self._buf[1]
                     self._buf = self._buf[2:]
-                    if ver != 5 or method != 0:
+                    if ver != 5 or method != self._method:
                         self._fail("SOCKS5 auth failed")
                         return
+                    if method == 2:
+                        user, password = outer._username.encode(), outer._password.encode()
+                        if not (0 < len(user) <= 255 and 0 < len(password) <= 255):
+                            self._fail("Invalid SOCKS5 credentials")
+                            return
+                        self._stage = "socks_password"
+                        self.transport.write(b"\x01" + bytes([len(user)]) + user
+                                             + bytes([len(password)]) + password)
+                        return
+                    self._stage = "socks_target"
+                if self._stage == "socks_password":
+                    if len(self._buf) < 2:
+                        return
+                    if self._buf[:2] != b"\x01\x00":
+                        self._fail("SOCKS5 login failed")
+                        return
+                    self._buf = self._buf[2:]
+                    self._stage = "socks_target"
+                if self._stage == "socks_target":
                     host_bytes = outer._target_host.encode("idna")
                     if len(host_bytes) > 255:
                         self._fail("Target hostname too long")
@@ -375,12 +444,14 @@ class ProxyEndpoint(object):
                 elif self._stage == "http":
                     idx = self._buf.find(b"\r\n\r\n")
                     if idx < 0:
+                        if len(self._buf) > 65536:
+                            self._fail("Invalid HTTP proxy response")
                         return
                     head = self._buf[:idx].decode("latin1", "replace")
                     leftover = self._buf[idx + 4:]
                     self._buf = b""
                     status_line = head.splitlines()[0] if head else ""
-                    if " 200 " not in status_line and not status_line.endswith(" 200"):
+                    if not status_line.startswith("HTTP/") or status_line.split()[1:2] != ["200"]:
                         self._fail("HTTP proxy CONNECT failed: " + status_line)
                         return
                     self._complete(leftover)
@@ -417,8 +488,11 @@ class ProxyEndpoint(object):
 
         factory = Factory.forProtocol(TunnelProtocol)
         endpoint = HostnameEndpoint(self._reactor, self._proxy_host, self._proxy_port)
-        d = endpoint.connect(factory)
-        d.addErrback(lambda f: result.errback(f) if not result.called else None)
+        if self._scheme == "https":
+            from twisted.internet.ssl import optionsForClientTLS
+            endpoint = wrapClientTLS(optionsForClientTLS(self._proxy_host), endpoint)
+        pending = endpoint.connect(factory)
+        pending.addErrback(lambda f: result.errback(f) if not result.called else None)
         return result
 
 
@@ -433,9 +507,13 @@ def connect_network(client, host, port):
         host = host.strip("[]")
     port = int(port)
     proxy = getattr(client, "_proxy_spec", None)
-    if isinstance(proxy, (tuple, list)) and len(proxy) == 3:
-        p_scheme, p_host, p_port = proxy
-        client._endpoint = ProxyEndpoint(reactor, p_scheme, p_host, p_port, host, port)
+    if proxy is False:
+        client._running = False
+        client.ui.showErrorMessage(tr_error(177, "unreachable"), True)
+        return
+    if isinstance(proxy, (tuple, list)):
+        p_scheme, p_host, p_port, *auth = proxy
+        client._endpoint = ProxyEndpoint(reactor, p_scheme, p_host, p_port, host, port, *auth)
     else:
         client._endpoint = HostnameEndpoint(reactor, host, port)
     options = load_client_tls(host, SSL_CERT_FILE)
@@ -457,22 +535,19 @@ def connect_network(client, host, port):
 
     def retry(retries):
         if getattr(client, "_reconnectingService", None) is not service or not client._running:
-            return None
+            return 3.2
         client._performRetryStateReset()
-        if retries == 0:
+        if retries == 1:
             client.onDisconnect()
         if retries > constants.RECONNECT_RETRIES:
-            reactor.callLater(0.1, fail_attempt)
-            return None
+            reactor.callLater(0, fail_attempt)
+            return 3.2
         return 0.1 * (2 ** min(retries, 5))
 
     service = ClientService(
         client._endpoint, client.protocolFactory, retryPolicy=retry)
     client._reconnectingService = service
-    try:
-        wait = service.whenConnected(failAfterFailures=1)
-    except TypeError:
-        wait = service.whenConnected()
+    wait = service.whenConnected()
     service.startService()
 
     def connected_now(protocol):

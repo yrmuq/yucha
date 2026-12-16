@@ -176,7 +176,8 @@ class EngineTests(unittest.TestCase):
                 engine.mpv.terminate()
             self.assertIn("libmpv [", output.getvalue())
             self.assertRegex(output.getvalue(), r"(?:Cannot|Failed to) open")
-            self.assertIn("missing.mp4", output.getvalue())
+            self.assertNotIn(runtime, output.getvalue())
+            self.assertNotIn("missing.mp4", output.getvalue())
 
     def test_yucha_stream_lua_resolves_and_streams_through_local_proxy(self):
         from yucha.stream_proxy import StreamProxyServer

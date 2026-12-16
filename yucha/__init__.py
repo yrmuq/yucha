@@ -54,10 +54,17 @@ def fetch_newer_stable(current, proxy_url=""):
         "https://api.github.com/repos/yrmuq/yucha/releases?per_page=30",
         headers={"Accept": "application/vnd.github+json", "User-Agent": "yucha"},
     )
-    handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})] if proxy_url else []
-    opener = urllib.request.build_opener(*handlers)
-    with opener.open(request, timeout=8) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    if proxy_url is None:
+        raise ConnectionError("Proxy unavailable")
+    if proxy_url:
+        from curl_cffi import CurlOpt, requests
+        response = requests.get(request.full_url, headers=dict(request.header_items()),
+                                proxy=proxy_url, curl_options={CurlOpt.NOPROXY: ""}, timeout=8)
+        response.raise_for_status()
+        payload = response.json()
+    else:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, list):
         raise ValueError("Invalid response from GitHub Releases")
     return newer_stable(current, payload)
