@@ -6,12 +6,17 @@ Sleep and notifications use the freedesktop session bus both desktops
 already provide. A second launch hands its files to the open window.
 """
 
+import fcntl
 import json
 import os
 import socket
 import threading
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+from jeepney import DBusAddress, MessageType, new_method_call
+from jeepney.io.blocking import open_dbus_connection
+from jeepney.low_level import MessageFlag
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtDBus import QDBus, QDBusConnection, QDBusMessage
@@ -47,7 +52,7 @@ def media_paths(argv):
 
 
 def _local_path(arg):
-    text = str(arg or "").strip()
+    text = str(arg or "")
     if text.startswith("file://"):
         return unquote(urlparse(text).path)
     return text
@@ -76,9 +81,8 @@ def join_line(names):
 
 def handoff(paths, socket_path, token="", timeout=1.0):
     """Give paths to a running yucha. False when nothing is listening."""
-    paths = [str(path) for path in paths if path]
-    if not paths:
-        return False
+    paths = [str(path) if "://" in str(path) else os.path.abspath(path)
+             for path in paths if path]
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         client.settimeout(timeout)
@@ -109,10 +113,12 @@ def _read_message(conn):
     try:
         message = json.loads(line.decode("utf-8"))
     except (UnicodeError, ValueError):
-        return [], ""
+        return None, ""
     if not isinstance(message, dict):
-        return [], ""
-    paths = [str(path) for path in message.get("paths") or [] if path]
+        return None, ""
+    if not isinstance(message.get("paths"), list):
+        return None, ""
+    paths = [str(path) for path in message["paths"] if path]
     token = str(message.get("token") or "")
     return paths, token
 
@@ -128,9 +134,27 @@ class FileBridge(QObject):
         self._stop = threading.Event()
         self._thread = None
         self._server = None
+        self._owner = None
+
+    def reserve(self):
+        """Own the runtime before any instance creates event or player files."""
+        if self._owner is not None:
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        owner = self.path.with_suffix(".lock").open("a")
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            owner.close()
+            return False
+        self._owner = owner
+        return True
 
     def start(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._server is not None:
+            return True
+        if self._owner is None and not self.reserve():
+            return False
         if self.path.exists():
             try:
                 self.path.unlink()
@@ -148,14 +172,14 @@ class FileBridge(QObject):
             pass
         server.listen(4)
         server.settimeout(0.4)
+        self._stop.clear()
         self._server = server
-        self._thread = threading.Thread(target=self._loop, name="yucha-open", daemon=True)
+        self._thread = threading.Thread(target=self._loop, args=(server,), name="yucha-open", daemon=True)
         self._thread.start()
         return True
 
-    def _loop(self):
-        server = self._server
-        while not self._stop.is_set():
+    def _loop(self, server):
+        while server is self._server and not self._stop.is_set():
             try:
                 conn, _addr = server.accept()
             except socket.timeout:
@@ -163,9 +187,11 @@ class FileBridge(QObject):
             except OSError:
                 break
             try:
+                conn.settimeout(1.0)
                 paths, token = _read_message(conn)
-                if paths:
-                    self.opened.emit(paths, token)
+                if paths is None:
+                    continue
+                self.opened.emit(paths, token)
                 conn.sendall(b"ok\n")
             except OSError:
                 pass
@@ -177,16 +203,41 @@ class FileBridge(QObject):
 
     def stop(self):
         self._stop.set()
-        server = self._server
+        server, self._server = self._server, None
         if server is not None:
+            server.close()
             try:
-                server.close()
+                self.path.unlink(missing_ok=True)
             except OSError:
                 pass
+        if self._owner is not None:
+            self._owner.close()
+            self._owner = None
+
+
+class DesktopBus:
+    """Keep the same D-Bus sender for Inhibit and release, with explicit wire types."""
+
+    def __init__(self):
+        self.connection = None
+
+    def call(self, service, path, interface, method, signature, *args, wait=True):
         try:
-            self.path.unlink()
-        except OSError:
-            pass
+            if self.connection is None:
+                self.connection = open_dbus_connection()
+            address = DBusAddress(path, bus_name=service, interface=interface)
+            message = new_method_call(address, method, signature, args)
+            if not wait:
+                message.header.flags |= MessageFlag.no_reply_expected
+                self.connection.send(message)
+                return
+            reply = self.connection.send_and_get_reply(message, timeout=0.8)
+            if reply.header.message_type == MessageType.method_return:
+                return reply.body
+        except (OSError, RuntimeError, TimeoutError, ValueError, KeyError, EOFError):
+            if self.connection is not None:
+                self.connection.close()
+                self.connection = None
 
 
 class SleepInhibit(object):
@@ -221,6 +272,7 @@ class SleepInhibit(object):
 
 class DBusSleep(object):
     def __init__(self):
+        self._bus = DesktopBus()
         self._portal = ""
         self._saver = None
 
@@ -232,26 +284,26 @@ class DBusSleep(object):
 
     def release(self):
         if self._portal:
-            _call(
+            self._bus.call(
                 "org.freedesktop.portal.Desktop",
                 self._portal,
                 "org.freedesktop.portal.Request",
                 "Close",
-                [],
+                "",
             )
             self._portal = ""
         if self._saver is not None:
             service, path, interface, cookie = self._saver
-            _call(service, path, interface, "UnInhibit", [cookie])
+            self._bus.call(service, path, interface, "UnInhibit", "u", cookie)
             self._saver = None
 
     def _inhibit_portal(self, reason):
-        reply = _call(
+        reply = self._bus.call(
             "org.freedesktop.portal.Desktop",
             "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.Inhibit",
             "Inhibit",
-            ["", _AWAKE_FLAGS, {"reason": reason}],
+            "sua{sv}", "", _AWAKE_FLAGS, {"reason": ("s", reason)},
         )
         if not reply:
             return False
@@ -263,7 +315,7 @@ class DBusSleep(object):
 
     def _inhibit_screensaver(self, app, reason):
         for service, path, interface in _SAVERS:
-            reply = _call(service, path, interface, "Inhibit", [app, reason])
+            reply = self._bus.call(service, path, interface, "Inhibit", "ss", app, reason)
             if not reply:
                 continue
             try:
@@ -280,32 +332,18 @@ class DBusSleep(object):
 class Notifier(object):
     def __init__(self, icon=""):
         self.icon = icon or ""
+        self._bus = DesktopBus()
 
     def show(self, summary, body):
         summary = str(summary or "")
         body = str(body or "")
         if not summary and not body:
             return
-        bus = QDBusConnection.sessionBus()
-        if not bus.isConnected():
-            return
-        msg = QDBusMessage.createMethodCall(
-            "org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "Notify",
+        self._bus.call(
+            "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
+            "yucha", 0, self.icon, summary, body, [], {}, 5000, wait=False,
         )
-        msg.setArguments([
-            "yucha",
-            0,
-            self.icon,
-            summary,
-            body,
-            [],
-            {},
-            5000,
-        ])
-        bus.asyncCall(msg)
 
 
 def show_window_menu():

@@ -55,7 +55,7 @@ class Guards(unittest.TestCase):
             self.assertEqual(original.strip(), shown.strip())
             self.assertNotIn(number.strip(), seen)
             seen.add(number.strip())
-        self.assertEqual(len(seen), 203)
+        self.assertEqual(len(seen), 206)
 
     def test_system_locale_and_format_fields_preserve_translation_safety(self):
         with patch.dict(os.environ, {"LANGUAGE": "de:ru-RU", "LC_ALL": "en_US.UTF-8"}):
@@ -261,7 +261,7 @@ class Guards(unittest.TestCase):
         fake = SimpleNamespace(
             playlist=SimpleNamespace(changePlaylist=base_playlist, _playlist=[]),
             userlist=SimpleNamespace(currentUser=SimpleNamespace(username="me")),
-            ui=SimpleNamespace(bridge=Mock()),
+            _event_bridge=Mock(),
             _base_change_playlist=base_playlist,
             _running=True,
             _protocol=SimpleNamespace(logged=True, setPlaylist=Mock()),
@@ -275,12 +275,12 @@ class Guards(unittest.TestCase):
         fake._protocol.setPlaylist.assert_called_once_with(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
 
         RoomClient._on_playlist_change(fake, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "me")
-        fake.ui.bridge.emit.assert_not_called()
+        fake._event_bridge.emit.assert_not_called()
 
         RoomClient._on_playlist_change(fake, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "friend")
         RoomClient._on_playlist_change(fake, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "friend")
-        self.assertEqual(fake.ui.bridge.emit.call_count, 2)
-        fake.ui.bridge.emit.assert_called_with({
+        self.assertEqual(fake._event_bridge.emit.call_count, 2)
+        fake._event_bridge.emit.assert_called_with({
             "e": "shared-youtube",
             "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "user": "friend",

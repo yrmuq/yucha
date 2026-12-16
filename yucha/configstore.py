@@ -36,10 +36,22 @@ def port_number(value):
     return None
 
 
+def boolean(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (str, int)):
+        text = str(value).strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
 def bounded_int(value, default, low, high):
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(low, min(high, number))
 
@@ -218,22 +230,34 @@ class ConfigStore(object):
             return
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(loaded, dict):
             return
         for section in ("connection", "appearance"):
             if isinstance(loaded.get(section), dict):
                 self.data[section].update(loaded[section])
+        conn = self.data["connection"]
+        for key in ("host", "name", "room", "password"):
+            if not isinstance(conn.get(key), str):
+                conn[key] = ""
+        conn["port"] = port_number(conn.get("port")) or DEFAULTS["connection"]["port"]
         look = self.data["appearance"]
+        for key in ("chatColor", "accentColor", "accentColor2"):
+            look[key] = hex_color(look.get(key), DEFAULTS["appearance"][key])
+        if not isinstance(look.get("language"), str):
+            look["language"] = "System"
+        look["volumeMax"] = bounded_int(look.get("volumeMax"), 100, 100, 200)
         look["youtubeQuality"] = youtube_quality(look.get("youtubeQuality"))
         look["uiFontSize"] = bounded_int(look.get("uiFontSize"), 13, 10, 16)
         look["chatFontSize"] = bounded_int(look.get("chatFontSize"), 17, 14, 20)
-        look["checkUpdates"] = bool(look.get("checkUpdates", True))
+        for key, default in DEFAULTS["appearance"].items():
+            if isinstance(default, bool):
+                look[key] = boolean(look.get(key), default)
         look["subFontSize"] = bounded_int(look.get("subFontSize"), 55, 52, 58)
         look["subColor"] = hex_color(look.get("subColor"), "#FFFFFF")
         look["subFont"] = font_name(look.get("subFont"))
         look["panelWidth"] = bounded_int(look.get("panelWidth"), 380, 240, 900)
-        look["devTab"] = bool(look.get("devTab", False))
-        look["debugMode"] = bool(look.get("debugMode", False))
         look["dev"] = dev_settings(look.get("dev"))
         if look.get("mainPanel") not in ("right", "left"):
             look["mainPanel"] = "right"

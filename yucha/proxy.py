@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import socket
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -20,7 +21,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from yucha.configstore import config_dir, runtime_dir
+from yucha.configstore import boolean, config_dir, runtime_dir
 from yucha.diagnostics import diag, sanitize_url
 from yucha.i18n import tr, tr_error
 
@@ -71,14 +72,14 @@ def normalize_proxy_settings(raw):
     data = default_proxy_settings()
     if not isinstance(raw, dict):
         return data
-    data["enabled"] = bool(raw.get("enabled", False))
+    data["enabled"] = boolean(raw.get("enabled"))
     mode = str(raw.get("mode") or "xray").strip().lower()
     data["mode"] = mode if mode in PROXY_MODES else "xray"
     data["link"] = str(raw.get("link") or "").strip()
     data["rawConfig"] = str(raw.get("rawConfig") or "").strip()
     data["manualUrl"] = str(raw.get("manualUrl") or "").strip()
     data["binaryPath"] = str(raw.get("binaryPath") or "").strip()
-    data["routeSyncplay"] = bool(raw.get("routeSyncplay", False))
+    data["routeSyncplay"] = boolean(raw.get("routeSyncplay"))
     return data
 
 
@@ -88,7 +89,7 @@ def load_proxy_settings():
         return default_proxy_settings()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return default_proxy_settings()
     return normalize_proxy_settings(raw)
 
@@ -153,6 +154,12 @@ def _normalize_manual_url(raw):
         raise ValueError("Unsupported manual proxy scheme")
     if not parts.hostname or not parts.port:
         raise ValueError("Proxy URL requires host and port")
+    if parts.path not in ("", "/") or parts.query or parts.fragment or any(c.isspace() for c in text):
+        raise ValueError("Invalid manual proxy URL")
+    parts.hostname.encode("idna")
+    if scheme == "socks5h" and (parts.username or parts.password):
+        if not all(0 < len(unquote(part or "").encode()) <= 255 for part in (parts.username, parts.password)):
+            raise ValueError("Invalid SOCKS5 credentials")
     return text
 
 
@@ -279,12 +286,12 @@ def parse_proxy_link(link):
         "pqv": params.get("pqv") or "",
         "flow": params.get("flow") or "",
         "encryption": params.get("encryption") or "none",
-        "path": unquote(params.get("path") or "/"),
-        "host_header": unquote(params.get("host") or ""),
+        "path": params.get("path") or "/",
+        "host_header": params.get("host") or "",
         "mode": params.get("mode") or "auto",
-        "extra": unquote(params.get("extra") or ""),
-        "service_name": unquote(params.get("serviceName") or ""),
-        "authority": unquote(params.get("authority") or ""),
+        "extra": params.get("extra") or "",
+        "service_name": params.get("serviceName") or "",
+        "authority": params.get("authority") or "",
         "header_type": params.get("headerType") or "none",
         "obfs": params.get("obfs") or "",
         "obfs_password": params.get("obfs-password") or "",
@@ -311,6 +318,8 @@ def _parse_vmess(text):
         payload = json.loads(_b64_decode(body).decode("utf-8"))
     except Exception as exc:
         raise ValueError("Invalid VMess payload") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid VMess object")
     host = str(payload.get("add") or "").strip()
     try:
         port = int(payload.get("port"))
@@ -337,7 +346,7 @@ def _parse_vmess(text):
         "sni": str(payload.get("sni") or payload.get("host") or ""),
         "fp": str(payload.get("fp") or ""),
         "alpn": _split_csv(payload.get("alpn")),
-        "insecure": bool(payload.get("insecure")),
+        "insecure": boolean(payload.get("insecure")),
         "path": str(payload.get("path") or "/"),
         "host_header": str(payload.get("host") or ""),
         "mode": str(payload.get("type") or "none"),
@@ -354,6 +363,8 @@ def _parse_ss(text):
     parsed = urlsplit(text)
     if parsed.hostname and parsed.port:
         userinfo = unquote(parsed.username or "")
+        if parsed.password is not None:
+            userinfo += ":" + unquote(parsed.password)
         if ":" not in userinfo:
             userinfo = _b64_decode(userinfo).decode("utf-8")
         method, password = userinfo.split(":", 1)
@@ -505,6 +516,20 @@ def _xray_outbound(info):
     return outbound
 
 
+def _raw_config(text):
+    try:
+        config = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid proxy JSON") from exc
+    if not isinstance(config, dict) or not config.get("outbounds"):
+        raise ValueError("Missing outbounds")
+    for field in ("inbounds", "outbounds"):
+        rows = config.get(field, [])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("Invalid " + field)
+    return config
+
+
 def build_xray_config(settings, socks_port):
     socks_inbound = {
         "tag": "yucha-socks-in",
@@ -515,12 +540,7 @@ def build_xray_config(settings, socks_port):
     }
     raw_json = str(settings.get("rawConfig") or "").strip()
     if raw_json:
-        try:
-            config = json.loads(raw_json)
-        except ValueError as exc:
-            raise ValueError("Invalid Xray JSON config") from exc
-        if not isinstance(config, dict) or not isinstance(config.get("outbounds"), list):
-            raise ValueError("Xray JSON config must define outbounds")
+        config = _raw_config(raw_json)
         inbounds = [
             item for item in (config.get("inbounds") or [])
             if isinstance(item, dict) and item.get("protocol") != "socks"
@@ -642,12 +662,7 @@ def build_singbox_config(settings, socks_port):
     }
     raw_json = str(settings.get("rawConfig") or "").strip()
     if raw_json:
-        try:
-            config = json.loads(raw_json)
-        except ValueError as exc:
-            raise ValueError("Invalid sing-box JSON config") from exc
-        if not isinstance(config, dict) or not isinstance(config.get("outbounds"), list):
-            raise ValueError("sing-box JSON config must define outbounds")
+        config = _raw_config(raw_json)
         inbounds = [
             item for item in (config.get("inbounds") or [])
             if isinstance(item, dict) and item.get("type") not in ("socks", "mixed")
@@ -795,20 +810,57 @@ def _free_local_port():
         return int(sock.getsockname()[1])
 
 
+def proxy_authorization(user, password):
+    if not user and not password:
+        return b""
+    credentials = base64.b64encode(f"{user}:{password}".encode())
+    return b"Proxy-Authorization: Basic " + credentials + b"\r\n"
+
+
 def _probe_proxy_port(proxy_url, timeout=2.0):
     parts = urlsplit(proxy_url)
-    host = parts.hostname or "127.0.0.1"
-    port = int(parts.port or 0)
-    if port <= 0:
+    host = parts.hostname
+    if not host or not parts.port:
         return False
-    scheme = parts.scheme.lower()
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        if scheme.startswith("socks5"):
-            sock.sendall(b"\x05\x01\x00")
-            reply = sock.recv(2)
-            return len(reply) == 2 and reply[0] == 5 and reply[1] in (0, 2)
-        return True
+    user = unquote(parts.username or "")
+    password = unquote(parts.password or "")
+    with socket.create_connection((host, parts.port), timeout=timeout) as raw:
+        sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if parts.scheme == "https" else raw
+        with sock, sock.makefile("rb") as reader:
+            if parts.scheme.startswith("socks5"):
+                method = b"\x02" if user or password else b"\x00"
+                sock.sendall(b"\x05\x01" + method)
+                if reader.read(2) != b"\x05" + method:
+                    return False
+                if method == b"\x00":
+                    return True
+                login, secret = user.encode(), password.encode()
+                if not (0 < len(login) <= 255 and 0 < len(secret) <= 255):
+                    return False
+                sock.sendall(b"\x01" + bytes([len(login)]) + login + bytes([len(secret)]) + secret)
+                return reader.read(2) == b"\x01\x00"
+            # Verify CONNECT support and credentials without sending account data.
+            sock.sendall(b"CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n"
+                         + proxy_authorization(user, password) + b"\r\n")
+            status = reader.readline(4096).split()
+            return len(status) >= 2 and status[0].startswith(b"HTTP/") and status[1] == b"200"
+
+
+def validate_proxy_settings(settings):
+    if not settings["enabled"]:
+        return
+    mode = settings["mode"]
+    if mode == "manual":
+        _normalize_manual_url(settings["manualUrl"])
+    else:
+        builder = build_xray_config if mode == "xray" else build_singbox_config
+        builder(settings, 1080)
+
+
+def _drain_stderr(pipe, tail):
+    with pipe:
+        while block := pipe.read1(4096):
+            tail[:] = (tail + block)[-512:]
 
 
 class ProxyManager(object):
@@ -840,7 +892,11 @@ class ProxyManager(object):
             return self._active_url if self._state in ("connecting", "connected") else ""
 
     def effective_url(self):
-        return self.active_url() or detect_system_proxy()
+        # Empty string means direct. None explicitly blocks this route.
+        with self._lock:
+            if self.settings["enabled"]:
+                return self._active_url or None
+        return detect_system_proxy()
 
     def syncplay_proxy(self):
         with self._lock:
@@ -848,15 +904,21 @@ class ProxyManager(object):
                 return None
             url = self._active_url if self._state in ("connecting", "connected") else ""
         if not url:
-            return None
+            return False
         parts = urlsplit(url)
-        if not parts.hostname or not parts.port:
-            return None
-        scheme = "socks5" if parts.scheme.lower().startswith("socks5") else "http"
-        return scheme, parts.hostname, int(parts.port)
+        scheme = "socks5" if parts.scheme.startswith("socks5") else parts.scheme
+        return (scheme, parts.hostname, parts.port,
+                unquote(parts.username or ""), unquote(parts.password or ""))
 
     def apply(self, new_settings):
-        cleaned = save_proxy_settings(new_settings)
+        cleaned = normalize_proxy_settings(new_settings)
+        try:
+            validate_proxy_settings(cleaned)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            if cleaned == self.settings:
+                self._set_state("failed", tr_error(175), "", self._generation)
+            return False
+        save_proxy_settings(cleaned)
         self.stop()
         with self._lock:
             self.settings = cleaned
@@ -922,7 +984,10 @@ class ProxyManager(object):
         with self._lock:
             self._proc = proc
         self._set_state("connecting", tr(191), url, gen)
-        self._start_monitor(gen, url, proc=proc)
+        tail = bytearray()
+        threading.Thread(target=_drain_stderr, args=(proc.stderr, tail),
+                         name="yucha-proxy-stderr", daemon=True).start()
+        self._start_monitor(gen, url, proc=proc, tail=tail)
 
     def start_if_enabled(self):
         if self.settings.get("enabled"):
@@ -943,30 +1008,25 @@ class ProxyManager(object):
             except Exception:
                 pass
 
-    def _start_monitor(self, gen, url, proc):
+    def _start_monitor(self, gen, url, proc, tail=None):
         self._stop_event.clear()
         worker = threading.Thread(
             target=self._watch,
-            args=(gen, url, proc),
+            args=(gen, url, proc, tail),
             name="yucha-proxy-watch",
             daemon=True,
         )
         self._monitor = worker
         worker.start()
 
-    def _watch(self, gen, url, proc):
+    def _watch(self, gen, url, proc, tail):
         deadline = time.monotonic() + 8.0
         while not self._stop_event.is_set():
             with self._lock:
                 if gen != self._generation:
                     return
             if proc is not None and proc.poll() is not None:
-                err = ""
-                try:
-                    raw = proc.stderr.read(512) if proc.stderr else b""
-                    err = " ".join(raw.decode("utf-8", "replace").split())
-                except Exception:
-                    pass
+                err = " ".join(bytes(tail).decode("utf-8", "replace").split())
                 self._set_state("failed", tr_error(177, err or f"exit {proc.returncode}"), "", gen)
                 return
             try:
@@ -980,7 +1040,9 @@ class ProxyManager(object):
                 return
             self._stop_event.wait(0.2)
 
-        while not self._stop_event.wait(3.0):
+        # A manual HTTP probe opens a real CONNECT tunnel, so probe it less often.
+        interval = 60.0 if url.startswith(("http://", "https://")) else 3.0
+        while not self._stop_event.wait(interval):
             with self._lock:
                 if gen != self._generation:
                     return

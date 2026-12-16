@@ -4,6 +4,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,7 @@ class App(object):
             proxy_getter=self.proxy.effective_url,
             on_error=self._on_youtube_error,
             prewarm_fn=self.stream_proxy.prewarm_urls,
+            activate_fn=self.stream_proxy.activate,
         )
         self.resolver.set_quality(self.store.data["appearance"].get("youtubeQuality"))
         self.stream_proxy.set_resolver(self.resolver)
@@ -147,8 +149,16 @@ class App(object):
                 reactor.callFromThread(self.client.sendChat, text)
         elif kind == "share-youtube":
             url = video_url(command.get("url"))
-            if url and self.client._running:
-                reactor.callFromThread(self.client.share_youtube, url)
+
+            def share():
+                try:
+                    sent = self.client.share_youtube(url)
+                except Exception:
+                    sent = False
+                self.bridge.emit({"e": "share-result", "url": url, "sent": sent})
+
+            if url:
+                reactor.callFromThread(share)
         elif kind == "appearance":
             appearance = self.store.data["appearance"]
             theme = command.get("theme")
@@ -214,7 +224,6 @@ class App(object):
             previous_sync = self.proxy.syncplay_proxy()
             self.proxy.apply(command.get("settings") or {})
             self.resolver.invalidate()
-            self.stream_proxy.clear_streams()
             new_sync = self.proxy.syncplay_proxy()
             self.client._proxy_spec = new_sync
             if new_sync != previous_sync and self.client._running and self.store.has_connection():
@@ -249,7 +258,8 @@ def main():
 
     paths = media_paths(sys.argv[1:])
     sock = runtime_dir() / "open.sock"
-    if paths and handoff(paths, sock, os.environ.get("XDG_ACTIVATION_TOKEN") or ""):
+    token = os.environ.get("XDG_ACTIVATION_TOKEN") or ""
+    if sock.exists() and handoff(paths, sock, token):
         return
 
     # Qt may contact the portal during construction; register the desktop ID first.
@@ -258,6 +268,14 @@ def main():
     # Keep libmpv's rendering context when moving the video between windows.
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     qt = QApplication([])
+    bridge = FileBridge(sock)
+    if not bridge.reserve():
+        # The owner may still be starting Qt and libmpv.
+        for _ in range(100):
+            if sock.exists() and handoff(paths, sock, token):
+                return
+            time.sleep(0.05)
+        raise SystemExit(tr_error(205))
     icon = Path(__file__).resolve().parent / "icon.png"
     if icon.is_file():
         qt.setWindowIcon(QIcon(str(icon)))
@@ -267,9 +285,9 @@ def main():
     app = App()
     window = MainWindow(app)
     window.show()
-    bridge = FileBridge(sock)
     bridge.opened.connect(window.accept_files)
-    bridge.start()
+    if not bridge.start():
+        raise SystemExit(tr_error(205))
     qt.processEvents()
     player = launch_player(app.client, app.runtime, window.video.ipc_path)
     window.set_player(player)

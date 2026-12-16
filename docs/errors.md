@@ -24,4 +24,8 @@
 | YUCHA-175 | The proxy share link or JSON configuration is invalid or unsupported. |
 | YUCHA-176 | Downloading the proxy core release failed or failed checksum verification. |
 | YUCHA-177 | The proxy failed to start or accept local connections. |
+| YUCHA-200 | The diagnostic log report could not be saved in the selected directory. |
+| YUCHA-204 | The room connection is unavailable or the video could not be sent. |
+| YUCHA-205 | The running instance did not acknowledge a file handoff or the listener could not start. |
+| YUCHA-206 | The embedded video player rejected the file load command. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

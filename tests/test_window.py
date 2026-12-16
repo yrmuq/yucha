@@ -707,10 +707,10 @@ class WindowTests(unittest.TestCase):
                 i18n.use(language)
                 window = self.window
                 window._osd = []
-                window._users = [{"name": "me", "ready": False, "file": "Episode.mkv", "size": 10000000, "duration": 120}]
+                users = [{"name": "me", "ready": False, "file": "Episode.mkv", "size": 10000000, "duration": 120}]
                 window._on_conn({"state": "connecting"})
                 window._on_conn({"state": "connected"})
-                window._on_users({"list": window._users})
+                window._on_users({"list": users})
                 window._add_chat("", "me is playing 'Episode.mkv' (02:00) in room: 'room'")
                 self.assertIn("Episode.mkv", window.chat.toPlainText())
                 self.assertFalse(window._osd)
@@ -917,6 +917,10 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(self.window._muted)
 
     def test_sidebar_separators_keep_empty_rows_and_people_at_the_top(self):
+        def pixel(image, x, y):
+            scale = image.devicePixelRatio()
+            return image.pixelColor(int(x * scale), int(y * scale))
+
         self.window.set_panel(True)
         for theme, border in (("dark", "#34363F"), ("light", "#D9D3C7"), ("dark", "#526478")):
             self.store.data["appearance"]["theme"] = theme
@@ -937,7 +941,7 @@ class WindowTests(unittest.TestCase):
                     for index in range(max(3, count) - 1):
                         y = (files.visualItemRect(files.item(index)).bottom() if index < count
                              else (index + 1) * max(24, QFontMetrics(files.font()).height() + 12) - 1)
-                        self.assertEqual(image.pixelColor(10, y), QColor(border))
+                        self.assertEqual(pixel(image, 10, y), QColor(border))
                     users = self.window.room_users
                     self.assertEqual(len(users._full_names), count)
                     if count:
@@ -947,10 +951,10 @@ class WindowTests(unittest.TestCase):
                     image = users.grab().toImage()
                     for index in range(1, max(2, count)):
                         y = lines.top + index * lines.row_h
-                        self.assertEqual(image.pixelColor(10, y), QColor(border))
+                        self.assertEqual(pixel(image, 10, y), QColor(border))
                     for x in (lines.split_x, lines.split2_x):
                         y = lines.top + 3
-                        self.assertEqual(image.pixelColor(x, y), QColor(border))
+                        self.assertEqual(pixel(image, x, y), QColor(border))
 
     def test_user_size_column_gives_its_saved_width_only_to_the_filename(self):
         self.window.set_panel(True)
@@ -2150,6 +2154,9 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(QLineEdit.text(field), "*****")
         field.setText("second")
         self.assertEqual(field.text(), "second")
+        field.setSelection(1, 2)
+        QTest.keyClicks(field, "x")
+        self.assertEqual(field.text(), "secondx")
         QTest.keySequence(field, QKeySequence.StandardKey.SelectAll)
         QTest.keyClick(field, Qt.Key.Key_Backspace)
         self.assertEqual(field.text(), "")
@@ -2227,6 +2234,37 @@ class WindowTests(unittest.TestCase):
         window.video.cached = lambda name: (True, "cached-val") if name == "media-title" else (False, None)
         self.assertEqual(window._get("media-title"), "cached-val")
 
+    def test_ready_before_connection_and_chat_filter(self):
+        window = self.window
+        people = [{"name": "me", "ready": True}, {"name": "friend", "ready": True}]
+        window._on_conn({"state": "connecting"})
+        with patch.object(window, "_play_for_room") as play:
+            window._on_users({"list": people})
+            play.assert_not_called()
+            window._on_conn({"state": "connected"})
+            window._on_users({"list": people})
+            play.assert_called_once()
+        window._on_conn({"state": "failed"})
+        self.assertFalse(window._users)
+        self.assertFalse(window.ready.isChecked())
+        self.assertFalse(window._ready_until)
+        self.assertFalse(window._room_was_ready)
+        window._add_chat("friend", "How do persistent rooms work?")
+        self.assertIn("persistent rooms", window.chat.toPlainText())
+
+    def test_cold_load_and_cached_title_during_insert(self):
+        window = self.window
+        window._playlist.clear()
+        window.video.mpv = Mock()
+        window._add_dropped(["movie10.mkv", "2.mkv", "movie2.mkv"])
+        self.assertEqual([item["name"] for item in window._playlist], ["2.mkv", "movie2.mkv", "movie10.mkv"])
+        window.video.mpv.command.assert_called_once_with("loadfile", "2.mkv", "replace", -1, "pause=yes")
+        self.app.resolver = Mock()
+        self.app.resolver.prefetch.side_effect = lambda url, on_title: on_title(url, "Warm title")
+        window._add_dropped(["https://youtu.be/jNQXAC9IVRw"])
+        self.assertEqual(window._playlist[-1]["name"], "Warm title")
+        self.assertEqual(window._current_path, "2.mkv")
+
     def test_volume_limit_200_and_share_youtube_room_button(self):
         from yucha.window import _volume_limit
 
@@ -2258,8 +2296,8 @@ class WindowTests(unittest.TestCase):
         other_url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
         with patch.object(window, "_play_path", wraps=window._play_path) as play_spy:
             window._on_shared_youtube({"e": "shared-youtube", "url": other_url, "user": "friend"})
-        play_spy.assert_called_once_with(other_url, start=False)
-        self.assertEqual(window._current_path, other_url)
+        play_spy.assert_not_called()
+        self.assertEqual(window._current_path, yt_url)
         self.assertTrue(any(item["path"] == other_url for item in window._playlist))
         self.assertIn("friend", window.chat.toPlainText())
 

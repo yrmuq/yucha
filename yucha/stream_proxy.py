@@ -83,6 +83,8 @@ def _curl_options(proxy_url):
     if CurlOpt is None:
         return None
     opts = {}
+    if proxy_url:
+        opts[CurlOpt.NOPROXY] = ""
     if not proxy_url and hasattr(CurlOpt, "IPRESOLVE"):
         opts[CurlOpt.IPRESOLVE] = 1
     if hasattr(CurlOpt, "CONNECTTIMEOUT"):
@@ -187,6 +189,8 @@ class _HttpPool(object):
         sessions.clear()
 
     def open_stream(self, url, headers, range_header=None, proxy_url="", timeout=90.0):
+        if proxy_url is None:
+            raise ConnectionError("Proxy unavailable")
         req_headers = dict(headers or {})
         if range_header:
             req_headers["Range"] = range_header
@@ -206,10 +210,9 @@ class _HttpPool(object):
                 self.reset_session()
                 raise
 
-        handlers = []
         if proxy_url:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        opener = urllib.request.build_opener(*handlers)
+            raise ConnectionError("Proxy transport unavailable")
+        opener = urllib.request.build_opener()
         request = urllib.request.Request(url, headers=req_headers)
         resp = opener.open(request, timeout=timeout)
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -593,6 +596,7 @@ class StreamProxyServer(object):
         self._pool = _PriorityPool(max_workers=MAX_WORKERS)
         self._lock = threading.Lock()
         self._entries = OrderedDict()
+        self._playing = {}
         self._url_tokens = {}
         self._server = None
         self._thread = None
@@ -607,6 +611,7 @@ class StreamProxyServer(object):
 
     def clear_streams(self):
         with self._lock:
+            self._playing.clear()
             self._entries.clear()
             self._url_tokens.clear()
 
@@ -614,11 +619,13 @@ class StreamProxyServer(object):
         lines = []
         with self._lock:
             items = list(self._entries.items())
-        lines.append(f"stream_proxy port={self.port} active_entries={len(items)} via={sanitize_url(self._proxy_getter()) or 'direct'}")
-        for token, entry in items[-8:]:
+        route = self._proxy_getter()
+        via = "blocked" if route is None else sanitize_url(route) or "direct"
+        lines.append(f"stream_proxy port={self.port} active_entries={len(items)} via={via}")
+        for index, (_, entry) in enumerate(items[-8:]):
             with entry.lock:
                 lines.append(
-                    f"stream_entry token={token[:8]} probed={entry.probed} range_ok={entry.range_supported} "
+                    f"stream_entry index={index} probed={entry.probed} range_ok={entry.range_supported} "
                     f"total={entry.total_size} cursor={entry.cursor} cached={len(entry.chunks)} "
                     f"running={sorted(entry.running)} host={sanitize_url(entry.url)}"
                 )
@@ -636,7 +643,10 @@ class StreamProxyServer(object):
                 pass
 
             def do_HEAD(self):
-                owner._handle_media(self, head_only=True)
+                if self.path.startswith("/s/"):
+                    owner._handle_media(self, head_only=True)
+                else:
+                    self.send_error(404)
 
             def do_GET(self):
                 if self.path.startswith("/resolve"):
@@ -688,10 +698,25 @@ class StreamProxyServer(object):
             if entry is not None:
                 entry.prewarm(count=chunks)
 
+    def activate(self, sources):
+        # Keep all tracks of the current file, including unopened subtitles.
+        # Cached EDLs may outlive the prefetch LRU, so restore missing entries.
+        with self._lock:
+            playing = {}
+            for local, (url, headers) in sources.items():
+                token = local.rsplit("/", 1)[-1]
+                entry = self._playing.get(token) or self._entries.get(token)
+                playing[token] = entry or _StreamEntry(
+                    url, headers, self._http, self._pool, self._proxy_getter
+                )
+            self._playing = playing
+
     def _entry_for(self, path):
         token = path.split("/s/", 1)[1].split("?", 1)[0].strip("/")
         with self._lock:
-            return self._entries.get(token)
+            if token in self._entries:
+                self._entries.move_to_end(token)
+            return self._playing.get(token) or self._entries.get(token)
 
     def _handle_resolve(self, handler):
         handler.close_connection = True
@@ -709,6 +734,8 @@ class StreamProxyServer(object):
             return
         t0 = time.monotonic()
         payload = resolver.resolve_payload(target_url)
+        if payload and hasattr(resolver, "activate"):
+            resolver.activate(payload)
         diag.log(
             "stream_proxy",
             "/resolve",

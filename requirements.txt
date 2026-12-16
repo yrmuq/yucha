@@ -5,3 +5,4 @@ service-identity==26.1.0
 PySide6_Essentials==6.12.1
 python-mpv==1.0.8
 yt-dlp[default,secretstorage,curl-cffi]==2026.12.12
+jeepney==0.9.0

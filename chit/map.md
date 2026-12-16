@@ -12,14 +12,14 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `yucha/diagnostics.py` — debug-mode ring buffer, stderr mirror, and sanitized log report exporter.
 - `yucha/proxy.py` — Xray (VLESS Reality/XHTTP/etc.), sing-box, and manual proxy config/lifecycle and core downloader.
 - `yucha/ytdl.py` — yt-dlp entry point; keeps extractor cookie changes in memory so it cannot overwrite imported sessions.
-- `yucha/session.py` — Syncplay client with optional SOCKS5/HTTP tunnel endpoint (`ProxyEndpoint`); `mpv --version`, then attach to the `libmpv` socket. Does not start a second player.
+- `yucha/session.py` — Syncplay client with optional authenticated SOCKS5, HTTP or HTTPS tunnel endpoint (`ProxyEndpoint`); `mpv --version`, then attach to the `libmpv` socket. Does not start a second player.
 - `yucha/player_ui.py` — methods Syncplay calls. Forwards them. Does not draw.
 - `yucha/bridge.py` — writes those calls to `events.jsonl` for the window.
 - `yucha/system.py` — open a file in an already running window, retrieve drops through the desktop portal, sleep inhibit, notifications, KDE window-menu activation.
 - `yucha/configstore.py` — saved host, room, and settings.
 - `yucha/i18n.py` — reads `languages/*.ini`. A line is `id = English original = text shown`.
 - `languages/` — English and Russian ini files. The id is a number.
-- `tests/test_guards.py`, `tests/test_system.py`, `tests/test_appimage.py`, `tests/test_color.py`, `tests/test_proxy.py` — config, system, packaging contract, room, proxy, and Range-stream checks.
+- `tests/test_regressions.py`, `tests/test_guards.py`, `tests/test_system.py`, `tests/test_appimage.py`, `tests/test_color.py`, `tests/test_proxy.py` — config, system, packaging contract, room, proxy, and Range-stream checks.
 - `tests/test_window.py`, `tests/test_engine.py`, `tests/test_youtube.py`, `tests/test_ytdl.py` — Qt UI, libmpv/Lua hook, YouTube resolver, and cookie guard regressions.
 
 ## Packaging and automation
@@ -30,13 +30,14 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `packaging/flatpak/` & `packaging/tests/` — Flatpak manifest (`org.yqhome.yucha.json`), builder, OSTree signature check, native X11/Wayland tests, and Gear Lever upgrade check.
 - `.github/workflows/` — thin callers to `yrmuq/.github@main` (`dev.yml`, `release.yml`, `check.yml`, `infra.yml`, `trivy.yml`, `sync-dev.yml`, `version.yml`, `verify-packages.yml`, `recover.yml`).
 - `renovate.json` — inherits shared policy `github>yrmuq/.github`.
-- `requirements.txt` — PySide6 Essentials, Twisted, python-mpv and yt-dlp with `curl-cffi` and `secretstorage` extras.
+- `requirements.txt` — PySide6 Essentials, Jeepney, Twisted, python-mpv and yt-dlp with `curl-cffi` and `secretstorage` extras.
 
 ## Libraries
 - `libmpv` — decodes and draws. Ubuntu package copied together with its FFmpeg libraries at build time.
 - `python-mpv` — the binding `engine.py` uses to call `libmpv`.
 - `yt-dlp` with `yt-dlp-ejs` and `Node.js` — resolve YouTube streams for `libmpv` and import browser cookies; `secretstorage` reads Chromium keys through Linux Secret Service. AppImage bundles the runtime and Python wheels.
 - `PySide6_Essentials` — the window. Used modules: QtCore, QtGui, QtWidgets, QtDBus, QtOpenGLWidgets.
+- Jeepney — typed D-Bus messages for notifications and sleep inhibition in `system.py`.
 - Twisted — the room connection in `session.py`.
 - Syncplay — unmodified tree in `third_party/syncplay`. Imported pieces: `client`, `messages`, `constants`, `players/mpv.py`. Its GUI is not started.
 

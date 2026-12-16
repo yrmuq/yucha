@@ -239,7 +239,7 @@ def edl_escape(text):
 def _safe_int(value):
     try:
         number = int(math.floor(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return number if -10**12 < number < 10**12 else 0
 
@@ -248,7 +248,11 @@ def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
     """Build an mpv edl:// payload from yt-dlp info, proxying media URLs if given."""
     if not isinstance(info, dict) or info.get("is_live"):
         return None
-    formats = info.get("formats") or []
+    formats = [
+        track for track in info.get("formats") or []
+        if isinstance(track, dict) and not track.get("fragments")
+        and isinstance(track.get("url"), str) and track["url"].startswith(("http://", "https://"))
+    ]
     if not formats:
         return None
 
@@ -259,19 +263,22 @@ def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
         track.get("tbr") and not track.get("abr") and not track.get("vbr")
         for track in formats
     )
-    has_video_only = any(
+    has_audio_only = any(
+        track.get("acodec") not in (None, "", "none")
+        and track.get("vcodec") in (None, "", "none") for track in formats
+    )
+    has_video_only = has_audio_only and any(
         track.get("vcodec") and track.get("vcodec") != "none"
         and (not track.get("acodec") or track.get("acodec") == "none")
         for track in formats
     )
 
     streams = []
+    has_video = False
     next_program_id = 0
     for index in range(len(formats) - 1, -1, -1):
         track = formats[index]
         raw_url = track.get("url")
-        if track.get("fragments") or not isinstance(raw_url, str) or not raw_url.startswith(("http://", "https://")):
-            continue
         vcodec = track.get("vcodec")
         acodec = track.get("acodec")
         tracks = []
@@ -286,6 +293,7 @@ def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
         if len(tracks) > 1 and has_video_only:
             continue
 
+        has_video |= any(kind == "video" for kind, _ in tracks)
         headers = track.get("http_headers") or info.get("http_headers") or {}
         target_url = register_stream_fn(raw_url, headers) if register_stream_fn is not None else raw_url
         is_default = track.get("format_id") in default_ids
@@ -326,7 +334,7 @@ def build_edl_payload(info, register_stream_fn=None, default_urls_out=None):
         hdr.append(edl_escape(target_url) + params)
         streams.append(";".join(hdr))
 
-    if not streams:
+    if not streams or not has_video:
         return None
 
     tags = []
@@ -394,16 +402,27 @@ class _YtdlLogger:
         diag.log("ytdl", "error: " + str(msg))
 
 
+class _ResolvedVideo(dict):
+    """Only dict fields go to mpv. Keep upstream sources private in Python."""
+
+    def __init__(self, payload, sources, default_urls):
+        super().__init__(payload)
+        self.sources = sources
+        self.default_urls = default_urls
+
+
 class YouTubeResolver(object):
     """In-process PlaybackYDL cache and background pre-resolver for YouTube links."""
 
     TTL = 1800.0
 
-    def __init__(self, register_stream_fn=None, proxy_getter=None, on_error=None, prewarm_fn=None):
+    def __init__(self, register_stream_fn=None, proxy_getter=None, on_error=None, prewarm_fn=None,
+                 activate_fn=None):
         self._register_stream = register_stream_fn
         self._proxy_getter = proxy_getter or (lambda: "")
         self._on_error = on_error
         self._prewarm = prewarm_fn
+        self._activate = activate_fn
         self._height = 720
         self._lock = threading.Lock()
         self._cache = {}
@@ -416,6 +435,7 @@ class YouTubeResolver(object):
             if value != self._height:
                 self._height = value
                 self._cache.clear()
+                self._futures.clear()
 
     def invalidate(self):
         with self._lock:
@@ -442,22 +462,79 @@ class YouTubeResolver(object):
     def _key(self, url):
         return (url, self._height, self._proxy_getter(), self._cookie_stamp())
 
+    def _start_locked(self, canonical, key, on_title=None):
+        current = self._futures.get(key)
+        if current is not None:
+            return current[1]
+        ticket = object()
+        future = self._executor.submit(self._resolve_job, canonical, key, ticket, on_title)
+        self._futures[key] = (ticket, future)
+        return future
+
+    def _resolve_job(self, canonical, key, ticket, on_title):
+        payload = None
+        failure = None
+        try:
+            payload = self._extract(canonical, key)
+        except Exception as exc:
+            failure = " ".join(str(exc).split())
+            lower = failure.casefold()
+            auth = "sign in to confirm" in lower and "not a bot" in lower
+            if auth:
+                payload = {"url": canonical, "abort": True, "error": failure}
+        finally:
+            # An invalidated task must never remove or overwrite its replacement.
+            with self._lock:
+                current = self._futures.get(key)
+                valid = current is not None and current[0] is ticket
+                if valid:
+                    self._futures.pop(key)
+                    if payload and not payload.get("abort"):
+                        self._cache[key] = {"ts": time.monotonic(), "payload": payload}
+                        while len(self._cache) > 64:
+                            self._cache.pop(next(iter(self._cache)))
+        if not valid:
+            return None
+        if failure is not None:
+            diag.log("ytdl", "extract failed", url=canonical, err=failure)
+            if self._on_error:
+                self._on_error(canonical, failure, auth)
+        if self._prewarm and isinstance(payload, _ResolvedVideo) and payload.default_urls:
+            try:
+                self._prewarm(payload.default_urls)
+            except Exception as exc:
+                diag.log("ytdl", "prewarm failed", err=exc)
+        if payload and on_title and payload.get("title"):
+            try:
+                on_title(canonical, payload["title"])
+            except RuntimeError:
+                pass  # The receiving window has closed.
+        return payload
+
+    def _cached_locked(self, key):
+        cached = self._cache.get(key)
+        if cached and time.monotonic() - cached["ts"] < self.TTL:
+            return cached["payload"]
+        self._cache.pop(key, None)
+        return None
+
+    def activate(self, payload):
+        if self._activate and isinstance(payload, _ResolvedVideo):
+            self._activate(payload.sources)
+        return payload
+
     def prefetch(self, url, on_title=None):
         canonical = video_url(url)
         if not canonical:
             return None
         key = self._key(canonical)
         with self._lock:
-            cached = self._cache.get(key)
-            if cached and (time.monotonic() - cached["ts"]) < self.TTL:
-                if on_title and cached["payload"].get("title"):
-                    on_title(canonical, cached["payload"]["title"])
-                return None
-            fut = self._futures.get(key)
-            if fut is None:
-                fut = self._executor.submit(self._extract, canonical, key, on_title)
-                self._futures[key] = fut
-            return fut
+            payload = self._cached_locked(key)
+            if not payload:
+                return self._start_locked(canonical, key, on_title)
+        if on_title and payload.get("title"):
+            on_title(canonical, payload["title"])
+        return None
 
     def get_cached_payload(self, url):
         canonical = video_url(url)
@@ -465,10 +542,8 @@ class YouTubeResolver(object):
             return None
         key = self._key(canonical)
         with self._lock:
-            cached = self._cache.get(key)
-            if cached and (time.monotonic() - cached["ts"]) < self.TTL:
-                return cached["payload"]
-        return None
+            payload = self._cached_locked(key)
+        return self.activate(payload)
 
     def resolve_payload(self, url, timeout=40.0):
         canonical = video_url(url)
@@ -476,22 +551,24 @@ class YouTubeResolver(object):
             return None
         key = self._key(canonical)
         with self._lock:
-            cached = self._cache.get(key)
-            if cached and (time.monotonic() - cached["ts"]) < self.TTL:
-                return cached["payload"]
-            fut = self._futures.get(key)
-            if fut is None:
-                fut = self._executor.submit(self._extract, canonical, key, None)
-                self._futures[key] = fut
-        try:
-            return fut.result(timeout=timeout)
-        except Exception:
-            return None
+            payload = self._cached_locked(key)
+            if not payload:
+                future = self._start_locked(canonical, key)
+        if not payload:
+            try:
+                payload = future.result(timeout=timeout)
+            except Exception as exc:
+                diag.log("ytdl", "resolve failed", err=exc)
+                return None
+        return payload
 
-    def _extract(self, canonical, key, on_title):
+    def _extract(self, canonical, key):
         from yucha.ytdl import PlaybackYDL
 
         _url, height, proxy_url, _stamp = key
+        if proxy_url is None:
+            from yucha.i18n import tr_error
+            return {"url": canonical, "abort": True, "error": tr_error(177, "unreachable")}
         sys_lang = QLocale.languageToCode(QLocale.system().language())
         opts = {
             "quiet": not diag.is_enabled(),
@@ -530,27 +607,21 @@ class YouTubeResolver(object):
             cookies=cfile.is_file(),
             node=bool(node),
         )
-        try:
-            with PlaybackYDL(opts) as ydl:
-                info = ydl.extract_info(canonical, download=False)
-        except Exception as exc:
-            msg = " ".join(str(exc or "").split())
-            diag.log("ytdl", "extract failed", url=canonical, ms=int((time.monotonic() - t0) * 1000), err=msg)
-            lower = msg.casefold()
-            if self._on_error is not None:
-                self._on_error(canonical, msg, "sign in to confirm" in lower and "not a bot" in lower)
-            with self._lock:
-                self._futures.pop(key, None)
-            if "sign in to confirm" in lower and "not a bot" in lower:
-                return {"url": canonical, "abort": True, "error": msg}
-            return None
+        with PlaybackYDL(opts) as ydl:
+            info = ydl.extract_info(canonical, download=False)
 
         default_urls = []
-        payload = build_edl_payload(info, self._register_stream, default_urls_out=default_urls)
+        sources = {}
+
+        def register(url, headers):
+            local = self._register_stream(url, headers)
+            sources[local] = (url, headers)
+            return local
+
+        payload = build_edl_payload(info, register if self._register_stream else None,
+                                    default_urls_out=default_urls)
         if payload is None:
             diag.log("ytdl", "extract returned no EDL", url=canonical, ms=int((time.monotonic() - t0) * 1000))
-            with self._lock:
-                self._futures.pop(key, None)
             return None
         req = (info.get("requested_formats") or []) if isinstance(info, dict) else []
         req_desc = ",".join(
@@ -566,22 +637,10 @@ class YouTubeResolver(object):
             prewarm=len(default_urls),
         )
         payload["url"] = canonical
-        if self._prewarm is not None and default_urls:
-            try:
-                self._prewarm(default_urls)
-            except Exception:
-                pass
-        if on_title and payload.get("title"):
-            try:
-                on_title(canonical, payload["title"])
-            except Exception:
-                pass
-        with self._lock:
-            self._futures.pop(key, None)
-            self._cache[key] = {"ts": time.monotonic(), "payload": payload}
-        return payload
+        return _ResolvedVideo(payload, sources, default_urls)
 
     def shutdown(self):
+        self.invalidate()
         try:
             self._executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
