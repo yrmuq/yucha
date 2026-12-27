@@ -9,6 +9,18 @@ sh packaging/install-deps.sh
 YUCHA_APPDIR_ONLY=1 CHANNEL="$CHANNEL" sh packaging/appimage/build.sh
 
 manifest=packaging/flatpak/org.yqhome.yucha.json
+app=org.yqhome.yucha
+if [ "$CHANNEL" = test ]; then
+    app=org.yqhome.yucha.Devel
+    draft=$(mktemp --suffix=.json packaging/flatpak/yucha-dev-XXXXXXXX)
+    trap 'rm -f "$draft"' EXIT
+    jq --arg app "$app" '
+        ."app-id" = $app |
+        .modules[0]."build-commands" |= map(gsub("org[.]yqhome[.]yucha"; $app)) |
+        .modules[0]."build-commands" += ["sed -i \"s/^Name=yucha$/Name=yucha dev/;s/^StartupWMClass=yucha$/StartupWMClass=yucha dev/\" /app/share/applications/"+$app+".desktop"]
+    ' "$manifest" > "$draft"
+    manifest=$draft
+fi
 if [ -n "${FREEDESKTOP_RUNTIME:-}" ]; then
     jq --arg version "$FREEDESKTOP_RUNTIME" '."runtime-version" = $version' "$manifest" > "$manifest.tmp"
     mv "$manifest.tmp" "$manifest"
@@ -24,5 +36,5 @@ flatpak-builder --user --arch="$ARCH" --force-clean --disable-rofiles-fuse \
     --default-branch="$CHANNEL" --repo=flatpak-repo \
     "flatpak-build/$ARCH" "$manifest"
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-    flatpak-repo "dist/Yucha-$ARCH.flatpak" org.yqhome.yucha "$CHANNEL" --arch="$ARCH"
+    flatpak-repo "dist/Yucha-$ARCH.flatpak" "$app" "$CHANNEL" --arch="$ARCH"
 rm -rf "flatpak-build/$ARCH"

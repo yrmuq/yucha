@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "third_party" / "syncplay"))
 
 from twisted.internet import reactor
 
+from yucha import APP_NAME, PROFILE
 from yucha.bridge import Bridge
 from yucha.configstore import ConfigStore, bounded_int, dev_settings, font_name, hex_color, port_number, runtime_dir, youtube_quality
 from yucha.diagnostics import diag, sanitize_url
@@ -263,8 +264,8 @@ def main():
         return
 
     # Qt may contact the portal during construction; register the desktop ID first.
-    QApplication.setApplicationName("yucha")
-    QGuiApplication.setDesktopFileName(os.environ.get("FLATPAK_ID") or "yucha")
+    QApplication.setApplicationName(APP_NAME)
+    QGuiApplication.setDesktopFileName(os.environ.get("FLATPAK_ID") or PROFILE)
     # Keep libmpv's rendering context when moving the video between windows.
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     qt = QApplication([])

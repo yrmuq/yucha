@@ -28,4 +28,15 @@
 | YUCHA-204 | The room connection is unavailable or the video could not be sent. |
 | YUCHA-205 | The running instance did not acknowledge a file handoff or the listener could not start. |
 | YUCHA-206 | The embedded video player rejected the file load command. |
+| YUCHA-300 | The connection to the Syncplay server failed or was closed. |
+| YUCHA-301 | The Syncplay connection attempt or room response timed out. |
+| YUCHA-302 | Room encryption negotiation failed or the peer certificate was rejected. |
+| YUCHA-303 | The proxy refused the tunnel or did not accept its credentials. |
+| YUCHA-304 | An outgoing room message exceeds the server line limit. |
+| YUCHA-305 | The server sent an invalid, incomplete or oversized protocol message. |
+| YUCHA-306 | The server rejected a login or command. |
+| YUCHA-307 | The shared link or playlist is invalid or too large. |
+| YUCHA-308 | A synchronization threshold or time offset is not a finite number. |
+| YUCHA-309 | Chat is unavailable in this room or the message cannot be sent. |
+| YUCHA-310 | The server does not support this action or the user lacks permission. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,3 +51,22 @@ Path(os.environ['TEST_RESULT']).write_text(json.dumps({
                 "LD_LIBRARY_PATH": library_dir + ":/existing libraries",
                 "YUCHA_LIBMPV": library_dir + "/libmpv.so.2",
             })
+
+    def test_dev_channel_cannot_reuse_stable_state(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(__file__).resolve().parents[1]
+            env = {**os.environ, "PYTHONPATH": str(root), "HOME": home,
+                   "XDG_DATA_HOME": home, "XDG_RUNTIME_DIR": home, "XDG_CONFIG_HOME": home}
+            for channel, profile, name in (("stable", "yucha", "yucha"),
+                                           ("draft", "yucha-dev", "yucha dev")):
+                script = """
+import json
+from yucha import APP_NAME
+from yucha.configstore import config_dir, runtime_dir
+from yucha.proxy import data_dir
+print(json.dumps([APP_NAME, *(str(p) for p in (config_dir(), runtime_dir(), data_dir()))]))
+"""
+                result = subprocess.check_output(
+                    [sys.executable, "-c", script], cwd=home, text=True,
+                    env={**env, "YUCHA_CHANNEL": channel})
+                self.assertEqual(json.loads(result), [name] + [str(Path(home) / profile)] * 3)

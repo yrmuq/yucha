@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """yucha — mpv window plus the Syncplay client, without Syncplay's window."""
 
+import os
 from pathlib import Path
+
+DEV_BUILD = os.environ.get("YUCHA_CHANNEL") in ("draft", "dev", "test")
+APP_NAME = "yucha dev" if DEV_BUILD else "yucha"
+PROFILE = "yucha-dev" if DEV_BUILD else "yucha"
 
 __version__ = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
 

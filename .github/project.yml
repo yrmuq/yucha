@@ -6,6 +6,12 @@ architectures: [x86_64]
 formats: [appimage, flatpak]
 versions: [VERSION]
 inputs:
+  - Cargo.toml
+  - Cargo.lock
+  - rust-toolchain.toml
+  - crates/syncplay-client/Cargo.toml
+  - crates/yucha-core/Cargo.toml
+  - crates/yucha-media/Cargo.toml
   - requirements.txt
   - packaging/appimage/build.sh
   - packaging/flatpak/build.sh

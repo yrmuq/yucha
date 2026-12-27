@@ -232,13 +232,19 @@ PYMPV
 )
 printf '%s\n' '#!/bin/sh' "echo \"mpv ${raw}\"" > "$APPDIR/mpv-launch"
 chmod +x "$APPDIR/AppRun" "$APPDIR/mpv-launch"
-ln -s ../../AppRun "$APPDIR/usr/bin/yucha"
-cp "$PACK/yucha.desktop" "$APPDIR/yucha.desktop"
-printf 'X-AppImage-Version=%s\n' "$(cat "$ROOT/VERSION")" >> "$APPDIR/yucha.desktop"
-cp "$APPDIR/yucha.desktop" "$APPDIR/usr/share/applications/yucha.desktop"
-cp "$PACK/yucha.png" "$APPDIR/yucha.png"
+launcher=yucha
+if [ "$channel" != stable ]; then launcher=yucha-dev; fi
+ln -s ../../AppRun "$APPDIR/usr/bin/$launcher"
+desktop="$APPDIR/$launcher.desktop"
+cp "$PACK/yucha.desktop" "$desktop"
+if [ "$channel" != stable ]; then
+    sed -i 's/^Name=yucha$/Name=yucha dev/;s/^Exec=yucha /Exec=yucha-dev /;s/^Icon=yucha$/Icon=yucha-dev/;s/^StartupWMClass=yucha$/StartupWMClass=yucha dev/' "$desktop"
+fi
+printf 'X-AppImage-Version=%s\n' "$(cat "$ROOT/VERSION")" >> "$desktop"
+cp "$desktop" "$APPDIR/usr/share/applications/$launcher.desktop"
+cp "$PACK/yucha.png" "$APPDIR/$launcher.png"
 cp "$PACK/yucha.png" "$APPDIR/.DirIcon"
-cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/yucha.png"
+cp "$PACK/yucha.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/$launcher.png"
 
 if [ "${YUCHA_APPDIR_ONLY:-0}" = 1 ]; then
     exit 0

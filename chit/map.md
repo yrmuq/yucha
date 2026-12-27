@@ -2,6 +2,13 @@
 
 Read only the row the task needs. Do not read `third_party/` or `packaging/appimage/build/` unless the user asked to update that tree.
 
+## Rust workspace
+
+- `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` — desktop libraries under development. The packaged application still starts the Python desktop.
+- `crates/syncplay-client` — Tokio room connection, proxy and STARTTLS, protocol, playback clock, shared lists, media privacy, controller roles and watched history. The caller owns playback. `tests/interoperability.rs` accepts a separately installed server over loopback.
+- `crates/yucha-media` — canonical YouTube watch URLs shared by room and desktop code.
+- `crates/yucha-core` — settings and separate dev profile, translations, playlist, shortcuts, timeline, participant changes and conversion between room events and player actions.
+
 ## Own code
 - `yucha/app.py` — starts Qt with shared OpenGL contexts for detached video, builds the client, calls `launch_player`.
 - `yucha/window.py` — playlist, chat, seek, volume, settings, Picture-in-Picture; `EdgeScroll` and `ScrollEdges` standardize external scrollbars. Large. Search a class. Do not read the whole file.

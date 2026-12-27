@@ -72,7 +72,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from yucha import __version__, fetch_newer_stable
+from yucha import APP_NAME, __version__, fetch_newer_stable
 from yucha.configstore import DEFAULTS, YOUTUBE_QUALITIES, dev_settings, font_name, hex_color, move_entry, wheel_rgb, youtube_quality
 from yucha.diagnostics import diag, sanitize_url
 from yucha.engine import Picture
@@ -3036,7 +3036,7 @@ class SettingsDialog(QDialog):
         self._logo.setCursor(Qt.CursorShape.PointingHandCursor)
         self._logo.installEventFilter(self)
         identity.addWidget(self._logo, 0, Qt.AlignmentFlag.AlignHCenter)
-        name = QLabel("yucha")
+        name = QLabel(APP_NAME)
         name.setObjectName("heading")
         identity.addWidget(name, 0, Qt.AlignmentFlag.AlignHCenter)
         identity.addStretch()
@@ -4302,7 +4302,7 @@ class PipWindow(QWidget):
                          Qt.WindowType.WindowStaysOnTopHint)
         self.owner = owner
         self.setObjectName("pipwindow")
-        self.setWindowTitle("yucha — " + tr(159))
+        self.setWindowTitle(APP_NAME + " — " + tr(159))
         self.setMinimumSize(320, 180)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -4567,7 +4567,7 @@ class MainWindow(QMainWindow):
         self._awake = SleepInhibit()
         icon = Path(__file__).resolve().parent / "icon.png"
         self._notes = Notifier(str(icon) if icon.is_file() else "")
-        self.setWindowTitle("yucha")
+        self.setWindowTitle(APP_NAME)
         self.resize(1280, 720)
         self.setMinimumSize(860, 520)
         self._build()
@@ -6513,7 +6513,7 @@ class MainWindow(QMainWindow):
         for button, phrase in ((self._pip_window.back, 162), (self._pip_window.forward, 163)):
             button.setToolTip(tr(phrase))
             button.setAccessibleName(tr(phrase))
-        self._pip_window.setWindowTitle("yucha — " + tr(159))
+        self._pip_window.setWindowTitle(APP_NAME + " — " + tr(159))
         self._pip_window.close_button.setToolTip(tr(140))
         self._pip_window.close_button.setAccessibleName(tr(140))
         self.panel_home.setToolTip(tr(114))
@@ -6727,7 +6727,7 @@ class MainWindow(QMainWindow):
         elif state in ("connected", "connecting", "disconnected"):
             self._set_status("")
         if self._connected and not was:
-            self._notify_background("yucha", tr(6))
+            self._notify_background(APP_NAME, tr(6))
         self._refresh_banner()
         if event.get("openPanel"):
             self.set_panel(True)
@@ -6819,7 +6819,7 @@ class MainWindow(QMainWindow):
         self._known_names, joined = people_joined(self._known_names, [person["name"] for person in people], me)
         line = join_line(joined)
         if line:
-            self._notify_background("yucha", line)
+            self._notify_background(APP_NAME, line)
         self._paint_users()
         if self._connected:
             self._start_when_everyone_ready(people)

@@ -20,6 +20,7 @@ case "$channel" in
         flatpak install --user --noninteractive yucha "$app//stable"
         ;;
     test)
+        app=org.yqhome.yucha.Devel
         runtime=$(jq -er '."runtime-version"' packaging/flatpak/org.yqhome.yucha.json)
         flatpak install --user --noninteractive flathub "org.freedesktop.Platform//$runtime"
         flatpak install --user --noninteractive --bundle dist/Yucha-x86_64.flatpak

@@ -5,3 +5,4 @@ squashfs-root/
 /dist/
 /packaging/appimage/build/
 /.ci-constraints.txt
+/target/

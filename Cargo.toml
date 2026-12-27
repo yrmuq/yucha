@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/syncplay-client", "crates/yucha-core", "crates/yucha-media"]
+resolver = "3"
