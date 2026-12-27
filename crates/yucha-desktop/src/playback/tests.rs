@@ -91,6 +91,13 @@ fn playback() {
     wait(&mut player, |p, _| p.position < 1. && !p.paused);
     player.apply(&Action::Stop).unwrap();
     assert!(!player.loaded && player.frame().is_none());
+    drop(player);
+    // Reopening clients must not unload code still used by retiring native threads.
+    for _ in 0..3 {
+        let next = Player::new(&ctx);
+        assert!(next.available());
+        drop(next);
+    }
 }
 
 #[test]

@@ -20,5 +20,6 @@
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.
 - Route Syncplay playback corrections to the same embedded libmpv instance, including while Picture-in-Picture is active.
+- Keep libmpv loaded until process exit. Its script threads can still be returning after the last client shuts down.
 - Compare local room media by size and duration, and YouTube media by canonical watch URL; direct expiring stream URLs must not become shared file identities.
 - Preserve the intentional ability to connect without TLS; if the certificate bundle cannot load, warn about the unencrypted connection and still connect.

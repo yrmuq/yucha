@@ -9,7 +9,7 @@ use libloading::Library;
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, LazyLock, Mutex, mpsc},
     thread,
 };
 
@@ -37,7 +37,7 @@ macro_rules! api {
         impl Api {
             fn load() -> Result<Self, libloading::Error> {
                 // SAFETY: signatures mirror libmpv v2 client.h and render.h.
-                // The library stays loaded until both handles have been destroyed.
+                // API keeps the library mapped for the lifetime of the process.
                 unsafe {
                     let lib = Library::new("libmpv.so.2")?;
                     Ok(Self {
@@ -95,8 +95,14 @@ fn string(s: &str) -> Result<CString, Error> {
     CString::new(s).map_err(|_| Error::Command)
 }
 
+// A built-in script thread can still be returning through libmpv after
+// mpv_terminate_destroy. Keep the code mapped, but release every client and
+// renderer normally so audio, files and callbacks are closed on time.
+static API: LazyLock<Result<Api, Error>> =
+    LazyLock::new(|| Api::load().map_err(|_| Error::Unavailable));
+
 pub(super) struct Client {
-    api: Arc<Api>,
+    api: &'static Api,
     handle: Handle,
     size: [usize; 2],
     surface: Arc<Mutex<Surface>>,
@@ -107,7 +113,7 @@ pub(super) struct Client {
 
 impl Client {
     pub fn open(ctx: &egui::Context) -> Result<Self, Error> {
-        let api = Arc::new(Api::load().map_err(|_| Error::Unavailable)?);
+        let api = API.as_ref().map_err(|&e| e)?;
         // SAFETY: the unique non-null handle is owned by Client immediately.
         let handle = unsafe { (api.mpv_create)() };
         if handle.is_null() {
@@ -127,7 +133,7 @@ impl Client {
     }
 
     fn init(&mut self, ctx: egui::Context, rx: mpsc::Receiver<()>) -> Result<(), Error> {
-        let lib = &self.api;
+        let lib = self.api;
         for (key, value) in [
             ("config", "no"),
             ("load-scripts", "no"),
@@ -172,10 +178,7 @@ impl Client {
         ok(unsafe {
             (lib.mpv_render_context_create)(&mut render, self.handle, params.as_mut_ptr())
         })?;
-        let renderer = Renderer {
-            api: lib.clone(),
-            render,
-        };
+        let renderer = Renderer { api: lib, render };
         let wake = ptr::from_ref(&*self.notify).cast_mut().cast();
         // SAFETY: callbacks only signal the bounded channel. Drop unregisters both.
         unsafe {
@@ -289,7 +292,7 @@ struct Surface {
 }
 
 struct Renderer {
-    api: Arc<Api>,
+    api: &'static Api,
     render: Handle,
 }
 
