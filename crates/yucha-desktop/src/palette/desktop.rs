@@ -31,6 +31,7 @@ pub(super) struct Reader {
 impl Reader {
     pub fn new() -> Self {
         let config = env::var_os("XDG_CONFIG_HOME")
+            .filter(|_| env::var_os("FLATPAK_ID").is_none())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")));

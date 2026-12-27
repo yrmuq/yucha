@@ -3,8 +3,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    fs, io,
-    path::Path,
     time::{Duration, Instant},
 };
 use syncplay_client::{Client, Command, Event, User};
@@ -38,24 +36,17 @@ pub struct Session {
     paused: Option<bool>,
 }
 
-fn direct_allowed(path: &Path) -> bool {
-    match fs::read(path) {
-        Ok(data) => serde_json::from_slice::<serde_json::Value>(&data)
-            .is_ok_and(|v| v.is_object() && (v["enabled"] != true || v["routeSyncplay"] != true)),
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
-    }
-}
-
 impl Session {
-    pub fn connect(&mut self, data: &Settings, dir: &Path, lang: &Catalog) {
-        let Some(login) = data.room_login(None) else {
+    pub fn connect(
+        &mut self,
+        data: &Settings,
+        proxy: Option<syncplay_client::Proxy>,
+        lang: &Catalog,
+    ) {
+        let Some(login) = data.room_login(proxy) else {
             self.warn(lang, 46);
             return;
         };
-        if !direct_allowed(&dir.join("proxy.json")) {
-            self.warn(lang, 9124);
-            return;
-        }
         let Ok(client) = Client::new() else {
             self.warn(lang, 166);
             return;
@@ -241,15 +232,5 @@ mod tests {
         assert_eq!(s.ready_since["A"], at);
         s.changed(Event::Disconnected, &lang);
         assert!(s.ready_since.is_empty() && s.users.is_empty());
-    }
-    #[test]
-    fn a_required_proxy_must_never_turn_into_a_direct_connection() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("proxy.json");
-        assert!(direct_allowed(&path));
-        fs::write(&path, br#"{"enabled":true,"routeSyncplay":true}"#).unwrap();
-        assert!(!direct_allowed(&path));
-        fs::write(&path, b"{").unwrap();
-        assert!(!direct_allowed(&path));
     }
 }

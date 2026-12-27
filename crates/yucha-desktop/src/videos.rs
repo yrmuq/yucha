@@ -1,0 +1,171 @@
+// Copyright (C) 2026 yrmuq
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::{
+    App, CHANNEL, video_url,
+    youtube::{Error, Resolver},
+};
+use egui::Context;
+use std::time::Duration;
+use syncplay_client::Command;
+
+pub struct Video {
+    resolver: Resolver,
+    pub height: u16,
+    qualities: Vec<u16>,
+    paused: bool,
+    switching: bool,
+    notified: bool,
+}
+
+impl Video {
+    pub fn new(ctx: &Context) -> Self {
+        Self {
+            resolver: Resolver::new(ctx),
+            height: 0,
+            qualities: vec![],
+            paused: true,
+            switching: false,
+            notified: false,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.resolver.invalidate();
+    }
+    pub fn clear(&mut self) {
+        self.resolver.cancel();
+        self.height = 0;
+        self.qualities.clear();
+        self.notified = false;
+        self.switching = false;
+    }
+}
+
+impl App {
+    pub fn is_youtube(&self) -> bool {
+        self.queue
+            .current()
+            .and_then(|item| video_url(&item.path))
+            .is_some()
+    }
+
+    pub fn video_busy(&self) -> bool {
+        self.video.resolver.pending()
+    }
+
+    pub fn quality(&self) -> u16 {
+        if self.video.height == 0 {
+            self.store.data().appearance.youtube_quality
+        } else {
+            self.video.height
+        }
+    }
+
+    pub fn qualities(&self) -> Vec<u16> {
+        self.video.qualities.clone()
+    }
+
+    pub fn share_video(&mut self) {
+        if let Some(url) = self
+            .queue
+            .share_url(self.session.connected, self.player.loaded)
+        {
+            self.session.send(Command::Share(url), &self.lang);
+        } else {
+            self.session.warn(&self.lang, 204);
+        }
+    }
+
+    pub fn set_quality(&mut self, height: u16) {
+        if self.is_youtube() && self.video.qualities.contains(&height) {
+            self.resolve_video(height, self.player.paused, true);
+        }
+    }
+
+    pub fn resolve_video(&mut self, height: u16, paused: bool, switching: bool) {
+        let Some(item) = self.queue.current() else {
+            return;
+        };
+        if self.services.starting(false) {
+            self.services.video_after_start = Some((height, paused));
+            return;
+        }
+        let Ok(route) = self.services.proxy(false) else {
+            self.video_error(Error::Proxy);
+            return;
+        };
+        self.video.notified = false;
+        self.video.switching = switching;
+        self.video.paused = paused;
+        let cookies = CHANNEL
+            .config_dir()
+            .ok()
+            .map(|dir| dir.join("youtube-cookies.txt"))
+            .filter(|p| p.is_file());
+        if let Err(e) = self
+            .video
+            .resolver
+            .request(&item.path, height, route, cookies)
+        {
+            self.video_error(e);
+        }
+    }
+
+    fn video_error(&mut self, error: Error) {
+        if !self.player.loaded {
+            self.queue.load_failed();
+        }
+        let id = match error {
+            Error::InvalidUrl => 9301,
+            Error::Proxy => 9310,
+            Error::Unavailable => 9302,
+            Error::MissingTool => 9303,
+            Error::Cookies => 9304,
+            Error::Playback => 9305,
+            Error::Timeout => 9306,
+        };
+        self.session.warn(&self.lang, id);
+    }
+
+    pub fn poll_video(&mut self, ctx: &Context) {
+        if !self.video_busy() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        if self.video.resolver.using_fallback() && !self.video.notified {
+            self.session
+                .say("", self.lang.tr(9307).into_owned(), "info");
+            self.video.notified = true;
+        }
+        match self.video.resolver.poll() {
+            Some(Ok(stream)) => {
+                let Some(item) = self.queue.current() else {
+                    return;
+                };
+                let (at, paused) = if self.video.switching && self.player.loaded {
+                    (self.player.position, self.player.paused)
+                } else {
+                    (0., self.video.paused)
+                };
+                if let Err(e) = self.player.stream(&stream, at, paused) {
+                    self.player_error(e);
+                    return;
+                }
+                self.queue.rename_video(&item.path.clone(), &stream.title);
+                self.video.height = stream.height;
+                self.video.qualities = stream.qualities;
+                let mut status = format!("YouTube  ·  {}p", stream.height);
+                if stream.fps > 0 {
+                    status.push_str(&format!("  ·  {} fps", stream.fps));
+                }
+                if stream.fallback {
+                    status.push_str("  ·  yt-dlp");
+                }
+                self.session.say("", status, "play");
+            }
+            Some(Err(e)) => self.video_error(e),
+            None => (),
+        }
+    }
+}

@@ -3,8 +3,8 @@
 
 use crate::{
     App,
-    chrome::{card, text, tool},
-    icons,
+    chrome::{text, tool},
+    icons, motion,
     overlay::person,
     palette::Palette,
     room::Session,
@@ -26,41 +26,73 @@ fn title(ui: &Ui, at: egui::Pos2, label: &str, c: Palette, size: f32) {
 }
 
 impl App {
-    pub fn sidebar(&mut self, ui: &mut Ui, c: Palette, free: &mut Rect) {
+    pub fn sidebar(&mut self, ui: &mut Ui, c: Palette, free: &mut Rect, t: f32) {
         let a = &self
             .dialog
             .draft()
             .unwrap_or_else(|| self.store.data())
             .appearance;
         let left = a.main_panel == "left";
-        let w = self
-            .panel_width
-            .clamp(266., (free.width() * 0.49).clamp(266., 900.));
-        let r = Rect::from_min_size(
-            pos2(
-                if left { free.left() } else { free.right() - w },
-                free.top(),
-            ),
-            vec2(w, free.height()),
-        );
-        if left {
-            free.min.x = r.right() + 20.;
+        let limit = (free.width() * 0.49).clamp(266., 900.);
+        let w = if self.dialog.draft().is_some() {
+            f32::from(a.panel_width)
         } else {
-            free.max.x = r.left() - 20.;
+            self.panel_width
         }
-        let mut panel = ui.new_child(UiBuilder::new().id_salt("sidebar").max_rect(r));
+        .clamp(266., limit);
+        let h = free.height().clamp(152., 728.);
+        let default_pos = pos2(
+            if left { free.left() } else { free.right() - w },
+            free.center().y - h * 0.5,
+        );
+        let max = pos2(
+            (free.right() - w).max(free.left()),
+            (free.bottom() - h).max(free.top()),
+        );
+        let origin = self
+            .motion
+            .panel_pos
+            .unwrap_or(default_pos)
+            .clamp(free.min, max);
+        let resting = Rect::from_min_size(origin, vec2(w, h));
+        let dock_left = resting.center().x < free.center().x;
+        let r = resting.translate(vec2(if dock_left { -30. } else { 30. }, 0.) * (1. - t));
+        if dock_left {
+            free.min.x += (resting.right() + 18. - free.left()) * t;
+        } else {
+            free.max.x -= (free.right() - resting.left() + 18.) * t;
+        }
+        let mut panel = ui.new_child(
+            UiBuilder::new()
+                .id_salt("sidebar")
+                .max_rect(r)
+                .sense(Sense::click()),
+        );
         let ui = &mut panel;
+        if !self.panel || self.modal_open() {
+            ui.disable();
+        }
+        ui.set_opacity(t);
         ui.set_clip_rect(r.expand(7.));
+        let left = dock_left;
         let edge = if left { r.right() } else { r.left() };
         let grip = Rect::from_center_size(pos2(edge, r.center().y), vec2(12., r.height() - 24.));
         let drag = ui
             .interact(grip, ui.scope_id().with("resize"), Sense::drag())
             .on_hover_cursor(CursorIcon::ResizeHorizontal);
-        card(ui, r, c, 21);
-        if drag.hovered() || drag.dragged() {
-            ui.painter()
-                .vline(edge, grip.y_range(), Stroke::new(2., c.accent));
-        }
+        ui.painter().rect(
+            r,
+            21,
+            c.surface.gamma_multiply(self.motion.panel_alpha),
+            Stroke::new(1., c.border),
+            StrokeKind::Inside,
+        );
+        let hot = motion::hot(&drag);
+        ui.painter().vline(
+            edge,
+            grip.y_range(),
+            Stroke::new(2., c.accent.gamma_multiply(hot)),
+        );
         if drag.dragged()
             && let Some(p) = drag.interact_pointer_pos()
         {
@@ -69,10 +101,11 @@ impl App {
             } else {
                 r.right() - p.x
             })
-            .clamp(
-                266.,
-                (ui.ctx().content_rect().width() * 0.46).clamp(266., 900.),
-            );
+            .clamp(266., limit);
+            if !left && self.motion.panel_pos.is_some() {
+                self.motion.panel_pos =
+                    Some(pos2(resting.right() - self.panel_width, resting.top()));
+            }
         }
         let font = a.ui_font_size as f32 + 2.;
         if drag.drag_stopped() {
@@ -93,7 +126,9 @@ impl App {
         } else {
             self.lang.tr(16).into_owned()
         };
-        let label = Rect::from_min_max(pos2(x, y), pos2(end - 75., y + 48.));
+        let moved = self.motion.panel_pos.is_some();
+        let tools = if moved { 112. } else { 75. };
+        let label = Rect::from_min_max(pos2(x, y), pos2(end - tools, y + 48.));
         text(
             ui,
             Rect::from_min_size(label.min, vec2(label.width(), 24.)),
@@ -126,12 +161,34 @@ impl App {
             font - 2.,
             c.muted,
         );
-        if ui
-            .interact(label, ui.scope_id().with("room"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-        {
+        let draggable = self.motion.panel_drag;
+        let action = ui.interact(
+            label,
+            ui.scope_id().with("room"),
+            if draggable {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            },
+        );
+        if draggable && action.dragged() {
+            self.motion.panel_pos = Some(origin + action.drag_delta());
+        }
+        if action.clicked() {
             self.dialog.room(self.store.data());
+        }
+        let cursor = if action.dragged() {
+            CursorIcon::Grabbing
+        } else if draggable {
+            CursorIcon::Grab
+        } else {
+            CursorIcon::PointingHand
+        };
+        action
+            .on_hover_cursor(cursor)
+            .on_hover_text(self.lang.tr(16));
+        if moved && tool(ui, c, pos2(end - 94., y + 22.), "home", &self.lang.tr(114)).clicked() {
+            self.motion.panel_pos = None;
         }
         let linked = self.session.connected || self.session.connecting;
         if tool(
@@ -163,39 +220,120 @@ impl App {
         {
             self.dialog.open(self.store.data(), false);
         }
-        let compact = inner.height() < 350.;
+        let compact = inner.height() < 420.;
         let mut top = y + 52.;
-        if !compact {
-            title(ui, pos2(x, top + 16.), &self.lang.tr(1), c, font + 2.);
-            top += 34.;
-            let h = (self.session.users.len().max(1) as f32 * 42. + 6.)
-                .min((inner.height() * 0.23).max(44.));
-            let people = Rect::from_min_size(pos2(x, top), vec2(inner.width(), h));
-            self.people(ui, people, c, font);
+        if compact {
+            let item_w = inner.width() / 3.;
+            for (index, (icon, id)) in [("folder", 2), ("users", 1), ("chat", 3)]
+                .into_iter()
+                .enumerate()
+            {
+                let cell = Rect::from_min_size(
+                    pos2(x + item_w * index as f32, top),
+                    vec2(item_w - 3., 31.),
+                );
+                let hit = ui
+                    .interact(cell, ui.scope_id().with(("compact", index)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(self.lang.tr(id));
+                if hit.clicked() {
+                    self.motion.compact_tab = index;
+                }
+                let active = self.motion.compact_tab == index;
+                let alpha = motion::ease(ui.ctx(), hit.id.with("focus"), active, 0.12);
+                ui.painter().rect_filled(
+                    cell,
+                    9,
+                    c.accent
+                        .gamma_multiply(0.14 * alpha + 0.07 * motion::hot(&hit)),
+                );
+                icons::paint(
+                    ui.painter(),
+                    icon,
+                    cell.center(),
+                    17.,
+                    c.muted.lerp_to_gamma(c.accent, alpha),
+                );
+            }
+            top += 39.;
+        }
+        if !compact || self.motion.compact_tab == 1 {
+            if !compact {
+                title(ui, pos2(x, top + 16.), &self.lang.tr(1), c, font + 2.);
+                top += 34.;
+            }
+            let h = if compact {
+                inner.bottom() - top
+            } else {
+                (self.session.users.len().max(1) as f32 * 42. + 6.)
+                    .min((inner.height() * 0.22).max(44.))
+            };
+            self.people(
+                ui,
+                Rect::from_min_size(pos2(x, top), vec2(inner.width(), h.max(18.))),
+                c,
+                font,
+            );
+            if compact {
+                return;
+            }
             top += h + 9.;
         }
-        title(ui, pos2(x, top + 17.), &self.lang.tr(2), c, font + 2.);
-        if tool(
-            ui,
-            c,
-            pos2(end - 16., top + 17.),
-            "plus",
-            &self.lang.tr(118),
-        )
-        .clicked()
-        {
-            self.choose(ui.ctx(), false);
+        if !compact || self.motion.compact_tab == 0 {
+            let bar = Rect::from_min_size(pos2(x, top), vec2((inner.width() - 108.).max(40.), 34.));
+            text(ui, bar, &self.lang.tr(2), font + 2., c.text);
+            if tool(
+                ui,
+                c,
+                pos2(end - 88., top + 17.),
+                "plus",
+                &self.lang.tr(118),
+            )
+            .clicked()
+            {
+                self.choose(ui.ctx(), false);
+            }
+            if tool(
+                ui,
+                c,
+                pos2(end - 52., top + 17.),
+                "link",
+                &self.lang.tr(119),
+            )
+            .clicked()
+            {
+                self.add_link();
+            }
+            if tool(
+                ui,
+                c,
+                pos2(end - 16., top + 17.),
+                "share",
+                &self.lang.tr(201),
+            )
+            .clicked()
+            {
+                self.share_video();
+            }
+            top += 36.;
+            let height = if compact {
+                inner.bottom() - top
+            } else {
+                (self.queue.entries().len().max(1) as f32 * 36. + 8.).min(inner.height() * 0.22)
+            };
+            let list = Rect::from_min_size(pos2(x, top), vec2(inner.width(), height.max(20.)));
+            self.playlist(ui, list, c, font);
+            if compact {
+                return;
+            }
+            top += height + 11.;
         }
-        top += 36.;
-        let height =
-            (self.queue.entries().len().max(1) as f32 * 36. + 8.).min(inner.height() * 0.22);
-        let list = Rect::from_min_size(pos2(x, top), vec2(inner.width(), height));
-        self.playlist(ui, list, c, font);
-        top += height + 11.;
         let input = Rect::from_min_size(pos2(x, inner.bottom() - 44.), vec2(inner.width(), 44.));
-        if input.top() > top + 31. {
-            title(ui, pos2(x, top + 13.), &self.lang.tr(3), c, font + 2.);
-            top += 33.;
+        if input.top() > top + if compact { 12. } else { 35. } {
+            if !compact {
+                title(ui, pos2(x, top + 13.), &self.lang.tr(3), c, font + 2.);
+                top += 33.;
+            }
             let history = Rect::from_min_max(pos2(x, top), pos2(end, input.top() - 5.));
             let mut log = ui.new_child(UiBuilder::new().max_rect(history).id_salt("log"));
             log.set_clip_rect(history);
@@ -325,6 +463,11 @@ impl App {
         let mut list = ui.new_child(UiBuilder::new().id_salt("queue").max_rect(r.shrink(4.)));
         list.set_clip_rect(r);
         let mut choice = None;
+        let mut slot = None;
+        let drop_point = ui
+            .ctx()
+            .pointer_interact_pos()
+            .filter(|pos| r.contains(*pos));
         ScrollArea::vertical().show_rows(
             &mut list,
             32.,
@@ -337,11 +480,36 @@ impl App {
                         ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
                     let (body, remove) = row.split_left_right_at_x(row.right() - 30.);
                     let item = ui
-                        .interact(body, ui.scope_id().with(("file", index)), Sense::click())
+                        .interact(
+                            body,
+                            ui.scope_id().with(("file", index)),
+                            Sense::click_and_drag(),
+                        )
                         .on_hover_cursor(CursorIcon::PointingHand);
-                    if selected || item.hovered() {
-                        ui.painter()
-                            .rect_filled(row, 8, c.accent.gamma_multiply(0.15));
+                    if item.drag_started() {
+                        self.motion.drag_from = Some(index);
+                    }
+                    if item.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    }
+                    let alpha = if selected {
+                        0.15
+                    } else {
+                        motion::hot(&item) * 0.1
+                    };
+                    ui.painter()
+                        .rect_filled(row, 8, c.accent.gamma_multiply(alpha));
+                    if self.motion.drag_from.is_some()
+                        && let Some(drop) = drop_point
+                        && row.expand2(vec2(0., 2.)).contains(drop)
+                    {
+                        let after = drop.y > row.center().y;
+                        slot = Some(index + usize::from(after));
+                        ui.painter().hline(
+                            row.x_range(),
+                            if after { row.bottom() } else { row.top() },
+                            Stroke::new(2., c.accent),
+                        );
                     }
                     if selected {
                         icons::paint(
@@ -382,12 +550,19 @@ impl App {
                         15.,
                         if x.hovered() { c.accent } else { c.muted },
                     );
-                    if item.clicked() || x.clicked() {
-                        choice = Some((index, x.clicked()));
+                    if item.clicked() || item.secondary_clicked() || x.clicked() {
+                        choice = Some((index, x.clicked() || item.secondary_clicked()));
                     }
+                    item.on_hover_text(&entry.name);
                 }
             },
         );
+        if ui.input(|i| i.pointer.primary_released())
+            && let Some(src) = self.motion.drag_from.take()
+            && let Some(dest) = slot
+        {
+            self.queue.move_before(src, dest);
+        }
         if let Some((i, remove)) = choice {
             let action = if remove {
                 self.queue.remove(i)

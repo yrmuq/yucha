@@ -11,34 +11,28 @@
     "--socket=wayland",
     "--socket=fallback-x11",
     "--socket=pulseaudio",
-    "--filesystem=xdg-videos:ro"
+    "--filesystem=xdg-videos:ro",
+    "--filesystem=xdg-pictures:ro",
+    "--filesystem=xdg-data/wallpapers:ro",
+    "--filesystem=xdg-config/kdeglobals:ro",
+    "--filesystem=xdg-config/plasma-org.kde.plasma.desktop-appletsrc:ro"
   ],
   "modules": [
     {
       "name": "yucha",
       "buildsystem": "simple",
       "build-commands": [
-        "install -d /app/lib /app/bin",
-        "cp -a packaging/appimage/build/AppDir /app/lib/yucha",
-        "printf '#!/bin/sh\\nexec /app/lib/yucha/AppRun \"$@\"\\n' > /app/bin/yucha",
-        "chmod 755 /app/bin/yucha",
-        "install -Dm644 packaging/appimage/yucha.png /app/share/icons/hicolor/256x256/apps/org.yqhome.yucha.png",
-        "install -Dm644 packaging/appimage/yucha.desktop /app/share/applications/org.yqhome.yucha.desktop",
-        "sed -i 's/^Icon=.*/Icon=org.yqhome.yucha/; s/^Exec=.*/Exec=yucha %F/' /app/share/applications/org.yqhome.yucha.desktop"
+        "install -d /app/lib/yucha /app/bin",
+        "cp -a usr AppRun /app/lib/yucha/",
+        "ln -s /app/lib/yucha/AppRun /app/bin/yucha",
+        "install -Dm644 org.yqhome.yucha.png /app/share/icons/hicolor/256x256/apps/org.yqhome.yucha.png",
+        "install -Dm644 org.yqhome.yucha.desktop /app/share/applications/org.yqhome.yucha.desktop",
+        "sed -i 's/^Exec=.*/Exec=yucha %F/; /^X-AppImage-Version=/d' /app/share/applications/org.yqhome.yucha.desktop"
       ],
       "sources": [
         {
           "type": "dir",
-          "path": "../..",
-          "skip": [
-            ".git",
-            "shared-ci",
-            "dist",
-            ".flatpak-builder",
-            "flatpak-build",
-            "flatpak-repo",
-            "packaging/appimage/build/cache"
-          ]
+          "path": "../appimage/build/AppDir"
         }
       ]
     }

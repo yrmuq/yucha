@@ -147,6 +147,97 @@ pub fn paint(p: &Painter, name: &str, center: Pos2, size: f32, color: Color32) {
             path(&[(12., 17.), (12., 21.)]);
             path(&[(7., 21.), (17., 21.)]);
         }
+        "home" => {
+            path(&[
+                (3., 10.),
+                (12., 3.),
+                (21., 10.),
+                (21., 21.),
+                (15., 21.),
+                (15., 14.),
+                (9., 14.),
+                (9., 21.),
+                (3., 21.),
+                (3., 10.),
+            ]);
+        }
+        "chat" => {
+            path(&[
+                (3., 4.),
+                (21., 4.),
+                (21., 17.),
+                (10., 17.),
+                (4., 21.),
+                (5., 17.),
+                (3., 17.),
+                (3., 4.),
+            ]);
+            path(&[(8., 10.), (16., 10.)]);
+        }
+        "link" => {
+            path(&[
+                (10., 7.),
+                (14., 3.),
+                (18., 3.),
+                (21., 6.),
+                (21., 10.),
+                (17., 14.),
+            ]);
+            path(&[
+                (7., 10.),
+                (3., 14.),
+                (3., 18.),
+                (6., 21.),
+                (10., 21.),
+                (14., 17.),
+            ]);
+            path(&[(8., 16.), (16., 8.)]);
+        }
+        "share" => {
+            for (x, y) in [(5., 12.), (18., 5.), (18., 19.)] {
+                circle(x, y, 3.);
+            }
+            path(&[(8., 10.5), (15., 6.5)]);
+            path(&[(8., 13.5), (15., 17.5)]);
+        }
+        "fullscreen" | "restore" => {
+            for dx in [-1., 1.] {
+                for dy in [-1., 1.] {
+                    let (outer, inner) = if name == "fullscreen" {
+                        (9., 4.)
+                    } else {
+                        (4., 9.)
+                    };
+                    path(&[
+                        (12. + dx * inner, 12. + dy * outer),
+                        (12. + dx * outer, 12. + dy * outer),
+                        (12. + dx * outer, 12. + dy * inner),
+                    ]);
+                }
+            }
+        }
+        "back" | "forward" => {
+            let sign = if name == "forward" { 1. } else { -1. };
+            let points = (0..=23)
+                .map(|i| {
+                    let angle = 1.1 + i as f32 * 0.215;
+                    (12. - 9. * sign * angle.cos(), 12. - 9. * angle.sin())
+                })
+                .collect::<Vec<_>>();
+            path(&points);
+            path(&[
+                (12. + sign * 2., 3.),
+                (12. + sign * 8., 4.),
+                (12. + sign * 8., -1.),
+            ]);
+            p.text(
+                center + vec2(0., 1.5),
+                egui::Align2::CENTER_CENTER,
+                "10",
+                egui::FontId::proportional(size * 0.42),
+                color,
+            );
+        }
         "wave" => {
             for (x, h) in [(3., 2.), (7.5, 6.), (12., 10.), (16.5, 5.), (21., 2.)] {
                 path(&[(x, 12. - h), (x, 12. + h)]);

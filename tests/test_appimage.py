@@ -26,31 +26,36 @@ class AppImageTests(unittest.TestCase):
         self.assertTrue((root / "packaging/tests/native-flatpak.sh").is_file())
         self.assertTrue((root / "packaging/tests/gear-lever.mjs").is_file())
 
-    def test_launcher_uses_the_package_runtime(self):
+        self.assertIn("ecosystem: cargo", project)
+        self.assertEqual(manifest["command"], "yucha")
+        self.assertEqual(manifest["modules"][0]["sources"],
+                         [{"type": "dir", "path": "../appimage/build/AppDir"}])
+        self.assertIn("--socket=wayland", manifest["finish-args"])
+        self.assertIn("--socket=fallback-x11", manifest["finish-args"])
+        self.assertFalse(any(permission.startswith(("--talk-name=", "--filesystem=home"))
+                             for permission in manifest["finish-args"]))
+        self.assertTrue(all(permission.endswith(":ro") for permission in manifest["finish-args"]
+                            if permission.startswith("--filesystem=")))
+
+    def test_launcher_uses_the_native_binary_in_both_channels(self):
         with tempfile.TemporaryDirectory(prefix="yucha appimage ") as directory:
             root = Path(directory)
-            (root / "python/bin").mkdir(parents=True)
+            (root / "usr/bin").mkdir(parents=True)
             shutil.copy(Path(__file__).resolve().parents[1] / "packaging/appimage/AppRun", root / "AppRun")
-            python = root / "python/bin/python3"
-            python.write_text('''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-keys = ('LD_LIBRARY_PATH', 'YUCHA_LIBMPV')
-Path(os.environ['TEST_RESULT']).write_text(json.dumps({
-    'args': sys.argv[1:], 'env': {key: os.environ.get(key) for key in keys}}))
-''')
-            python.chmod(0o700)
-            result = root / "result.json"
-            env = {**os.environ, "TEST_RESULT": str(result), "YUCHA_LIBMPV": "",
-                   "LD_LIBRARY_PATH": "/existing libraries"}
-            subprocess.run(["sh", str(root / "AppRun"), "/video with spaces.mkv"], env=env, check=True)
-            data = json.loads(result.read_text())
-            self.assertEqual(data["args"], ["-m", "yucha", "/video with spaces.mkv"])
-            library_dir = str(root / "usr/lib/yucha")
-            self.assertEqual(data["env"], {
-                "LD_LIBRARY_PATH": library_dir + ":/existing libraries",
-                "YUCHA_LIBMPV": library_dir + "/libmpv.so.2",
-            })
+            executable = root / "usr/bin/yucha-desktop"
+            executable.write_text("""#!/bin/sh
+printf '%s\\n' "$LD_LIBRARY_PATH" "$XDG_CACHE_HOME" "$@"
+""")
+            executable.chmod(0o700)
+            arguments = ["/video with spaces.mkv", "/фильм (1).mkv", "https://youtu.be/q?a=b&c=d"]
+            for launcher, cache in (("yucha", "/cache"), ("yucha-dev", "/cache/yucha-dev")):
+                link = root / "usr/bin" / launcher
+                link.symlink_to("../../AppRun")
+                env = {**os.environ, "LD_LIBRARY_PATH": "/existing libraries", "XDG_CACHE_HOME": "/cache"}
+                result = subprocess.check_output(["sh", str(link), *arguments], env=env, text=True)
+                self.assertEqual(result.splitlines(), [
+                    str(root / "usr/lib/yucha") + ":/existing libraries", cache, *arguments])
+                link.unlink()
 
     def test_dev_channel_cannot_reuse_stable_state(self):
         with tempfile.TemporaryDirectory() as home:

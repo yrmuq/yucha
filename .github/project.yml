@@ -1,10 +1,10 @@
 profile: desktop
 name: Yucha
 id: org.yqhome.yucha
-ecosystem: python
+ecosystem: cargo
 architectures: [x86_64]
 formats: [appimage, flatpak]
-versions: [VERSION]
+versions: [VERSION, Cargo.toml, Cargo.lock]
 inputs:
   - Cargo.toml
   - Cargo.lock
@@ -13,7 +13,13 @@ inputs:
   - crates/yucha-core/Cargo.toml
   - crates/yucha-desktop/Cargo.toml
   - crates/yucha-media/Cargo.toml
-  - requirements.txt
+  - packaging/appimage/bundle.py
+  - packaging/appimage/AppRun
+  - packaging/appimage/yucha.desktop
+  - packaging/appimage/BUNDLED.txt
+  - packaging/tests/native-flatpak.sh
+  - packaging/tests/profile.sh
+  - tests/test_appimage.py
   - packaging/appimage/build.sh
   - packaging/flatpak/build.sh
   - packaging/flatpak/org.yqhome.yucha.json
@@ -28,6 +34,7 @@ commands:
   upgrade: sh packaging/flatpak/check.sh
   gear: sh packaging/install-deps.sh && node packaging/tests/gear-lever.mjs
 desktop:
+  numbered_dev: true
   title: yucha
   manifest: packaging/flatpak/org.yqhome.yucha.json
   remote: yucha

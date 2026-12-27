@@ -18,25 +18,19 @@ Unmodified source snapshots are in this repository:
   third_party/mpv       mpv source. The version file in that tree
                         reads 0.41.0. yucha does not compile it and
                         does not patch it. The window plays through
-                        libmpv. Syncplay asks a separate program for
-                        a version; a source checkout uses PATH or
-                        YUCHA_MPV.
-  third_party/syncplay  Syncplay 1.7.7. yucha does not patch these
-                        files and does not start Syncplay's Qt window.
-                        yucha's own window, under yucha/, draws the
-                        controls.
+                        libmpv from the distribution package.
+  third_party/syncplay  Syncplay 1.7.7. These files are retained for
+                        reference and interoperability testing.
 
-  An AppImage built by packaging/appimage/build.sh bundles
-  CPython, the stripped install_only build pinned in that script from
-  python-build-standalone, and the unmodified
-  Syncplay client. It does not bundle a third-party mpv program.
-  The picture is drawn by libmpv copied from the build machine's
-  libmpv package, with the libraries that package needs.
-  Corresponding source for that library is the source of that
-  package. third_party/mpv is a source snapshot only; it is not
-  the tree that produced the packaged library. The image carries
-  the same statement in BUNDLED.txt. Syncplay's version question
-  is answered by a stub that prints the version of that libmpv.
+The AppImage and Flatpak launch the Rust desktop in crates/yucha-desktop.
+Its own Rust client connects to Syncplay servers. egui and eframe
+provide the interface. RustyPipe resolves YouTube videos. A separate
+yt-dlp installation may be used if the native lookup fails.
+
+The packages include libmpv and the shared libraries it needs.
+Corresponding source for libmpv is the source of the build machine's
+distribution package. The bundled notices identify the libraries and
+Rust dependencies. See packaging/appimage/BUNDLED.txt.
 
 Copyright headers and license files stay inside each snapshot.
 This notice stays with every copy of yucha.
@@ -70,8 +64,8 @@ official mpv player.
 Syncplay
 ------------------------------------------------------------------------
 
-Rooms, playback sync, chat, and the shared playlist come from the
-Syncplay client.
+The Rust implementation of rooms, playback sync, chat and shared
+playlists interoperates with the upstream Syncplay client.
 
   Project:   https://syncplay.pl/
   Source:    https://github.com/Syncplay/syncplay
@@ -93,7 +87,7 @@ the Apache-2.0 conditions that still apply to the Syncplay material:
   * the snapshot is unmodified, so there is no changed file inside it
     that needs a "yucha modified this file" line. The different behavior
     (no Syncplay window; the controls are yucha's own window) lives in
-    yucha/, which is yucha's own GPL-3.0-or-later code
+    crates/, which contains yucha's own GPL-3.0-or-later code
   * if Syncplay ships a NOTICE or third-party-notices file, reproduce
     the attributions it contains. That file is
     third_party/syncplay/syncplay/resources/third-party-notices.txt

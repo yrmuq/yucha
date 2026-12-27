@@ -3,8 +3,8 @@
 
 use crate::{
     App,
-    chrome::{card, text},
-    icons,
+    chrome::text,
+    icons, motion,
     palette::Palette,
     room::{FADE, NOTICE, READY},
 };
@@ -40,6 +40,17 @@ fn edge(age: Duration, lifetime: Duration) -> f32 {
 impl App {
     pub fn overlays(&mut self, ui: &Ui, free: Rect, c: Palette) {
         let now = Instant::now();
+        let animated = motion::enabled(ui.ctx());
+        let background = c.surface.gamma_multiply(self.motion.osd_alpha);
+        let card = |r: Rect| {
+            ui.painter().rect(
+                r,
+                13,
+                background,
+                egui::Stroke::new(1., c.border),
+                egui::StrokeKind::Inside,
+            );
+        };
         let a = &self
             .dialog
             .draft()
@@ -63,7 +74,7 @@ impl App {
                 .min(left_width);
             let r = Rect::from_min_size(pos2(free.left(), y), vec2(width, 47.));
             occupied = occupied.max(width);
-            card(ui, r, c, 13);
+            card(r);
             icons::paint(
                 ui.painter(),
                 icon,
@@ -100,7 +111,12 @@ impl App {
         for user in &s.users {
             let Some(ready) = user.ready else { continue };
             let opacity = if let Some(at) = s.ready_since.get(&user.username) {
-                edge(now.saturating_duration_since(*at), READY)
+                let age = now.saturating_duration_since(*at);
+                if animated {
+                    edge(age, READY)
+                } else {
+                    f32::from(age < READY)
+                }
             } else {
                 1.
             };
@@ -118,7 +134,7 @@ impl App {
                 pos2(free.left(), y),
                 vec2(w, row_height * rows.len() as f32 + 12.),
             );
-            card(ui, outer, c, 13);
+            card(outer);
             let status_width = (w * 0.49).clamp(48., 110.);
             for (i, (user, ready, opacity)) in rows.into_iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -162,8 +178,9 @@ impl App {
                 }
             }
         }
-        s.notices
-            .retain(|m| now.saturating_duration_since(m.at) < NOTICE + FADE);
+        s.notices.retain(|m| {
+            now.saturating_duration_since(m.at) < if animated { NOTICE + FADE } else { NOTICE }
+        });
         let width = (free.width() - occupied - 16.).min(520.);
         if width < 100. {
             return;
@@ -200,7 +217,11 @@ impl App {
         let mut y = free.top() + 6.;
         for (m, galley, dims) in lines.into_iter().rev() {
             let age = now.saturating_duration_since(m.at);
-            let alpha = edge(age, NOTICE).min((age.as_secs_f32() / 0.14).clamp(0., 1.));
+            let alpha = if animated {
+                edge(age, NOTICE).min((age.as_secs_f32() / 0.14).clamp(0., 1.))
+            } else {
+                1.
+            };
             let rect =
                 Rect::from_min_size(pos2(free.right() - dims.x + (1. - alpha) * 22., y), dims);
             let mut p = ui.painter().with_clip_rect(free);
@@ -208,7 +229,7 @@ impl App {
             p.rect(
                 rect,
                 13,
-                c.surface.gamma_multiply(0.95),
+                background,
                 egui::Stroke::new(1., c.border),
                 egui::StrokeKind::Inside,
             );
@@ -220,7 +241,7 @@ impl App {
                 galley,
                 c.text,
             );
-            y += dims.y + 9.;
+            y += (dims.y + 9.) * if animated { edge(age, NOTICE) } else { 1. };
             if alpha < 1. {
                 ui.ctx().request_repaint();
             } else {

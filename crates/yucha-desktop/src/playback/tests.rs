@@ -92,3 +92,88 @@ fn playback() {
     player.apply(&Action::Stop).unwrap();
     assert!(!player.loaded && player.frame().is_none());
 }
+
+#[test]
+#[ignore = "public YouTube playback with libmpv, optionally a separately installed yt-dlp"]
+fn online() {
+    let ctx = Context::default();
+    let mut player = Player::new(&ctx);
+    let mut resolver = crate::youtube::Resolver::new(&ctx);
+    let url = std::env::var("YUCHA_TEST_URL")
+        .unwrap_or_else(|_| "https://youtu.be/aqz-KE-bpKQ".to_owned());
+    assert!(player.available());
+    for (quality, position) in [(720, 5.), (1080, 0.)] {
+        let start = Instant::now();
+        resolver.request(&url, quality, None, None).unwrap();
+        let stream = loop {
+            if let Some(result) = resolver.poll() {
+                break result.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let resume = if position == 0. {
+            player.position
+        } else {
+            position
+        };
+        eprintln!(
+            "{}p {}fps, external={}, position={resume:.2}, resolution {:?}",
+            stream.height,
+            stream.fps,
+            stream.fallback,
+            start.elapsed()
+        );
+        player.stream(&stream, resume, false).unwrap();
+        let loading = Instant::now();
+        loop {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let events = player.poll(ui.ctx(), egui::vec2(640., 360.));
+                assert!(
+                    !events.iter().any(|e| matches!(e, Event::Failed(_))),
+                    "{events:?}"
+                );
+            });
+            output.textures_delta.clear();
+            if player.loaded && player.frame().is_some() && player.position > resume + 0.3 {
+                assert!(
+                    player
+                        .tracks
+                        .iter()
+                        .any(|track| !track.subtitle && track.selected)
+                );
+                assert!(
+                    player
+                        .client()
+                        .unwrap()
+                        .get("audio-params/samplerate")
+                        .is_some()
+                );
+                eprintln!(
+                    "decoded both after {:?}, position={:.2}",
+                    start.elapsed(),
+                    player.position
+                );
+                break;
+            }
+            assert!(
+                loading.elapsed() < Duration::from_secs(30),
+                "loaded={}, time={}, tracks={:?}",
+                player.loaded,
+                player.position,
+                player.tracks
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+#[test]
+fn buffered_ranges_are_clipped_without_filling_gaps() {
+    let state = r#"{"seekable-ranges":[{"start":-0.1,"end":3.5},{"start":9,"end":7},{"start":14,"end":55}],"cache-end":55}"#;
+    assert_eq!(cache_ranges(Some(state), 4., 50.), [(0., 3.5), (14., 50.)]);
+    assert_eq!(
+        cache_ranges(Some(r#"{"cache-end":22}"#), 15., 50.),
+        [(15., 22.)]
+    );
+    assert!(cache_ranges(None, 0., 0.).is_empty());
+}

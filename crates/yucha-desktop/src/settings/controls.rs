@@ -45,13 +45,23 @@ impl View<'_> {
             Look::Flat => (Color32::TRANSPARENT, p.text),
             _ => (Color32::TRANSPARENT, p.muted),
         };
-        if response.hovered() {
-            bg = if bg == Color32::TRANSPARENT {
-                p.raised
+        let glow = crate::motion::hot(&response);
+        if matches!(look, Look::Tab { .. } | Look::Segment(_)) {
+            let selected = matches!(look, Look::Tab { selected: true, .. } | Look::Segment(true));
+            let amount =
+                crate::motion::ease(ui.ctx(), response.id.with("selected"), selected, 0.12);
+            let fill = if matches!(look, Look::Tab { .. }) {
+                p.surface.lerp_to_gamma(p.accent, 0.12)
             } else {
-                bg.lerp_to_gamma(fg, 0.09)
+                p.raised
             };
+            bg = fill.gamma_multiply(amount);
         }
+        bg = if bg == Color32::TRANSPARENT {
+            p.raised.gamma_multiply(glow)
+        } else {
+            bg.lerp_to_gamma(fg, 0.08 * glow)
+        };
         let painter = ui.painter();
         let radius = if matches!(look, Look::Icon) { 16 } else { 9 };
         painter.rect_filled(rect, radius, bg);
@@ -170,7 +180,7 @@ impl View<'_> {
             hit.widget_info(|| {
                 WidgetInfo::selected(Role::CheckBox, true, *value, self.lang.tr(id))
             });
-            let t = ui.ctx().animate_bool(hit.id, *value);
+            let t = crate::motion::ease(ui.ctx(), hit.id, *value, 0.135);
             let back = self.p.muted.lerp_to_gamma(self.p.accent, t);
             let knob = self.p.surface.lerp_to_gamma(self.p.on_accent, t);
             ui.painter().rect_filled(rect, 12, back);

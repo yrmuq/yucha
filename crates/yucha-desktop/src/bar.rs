@@ -1,6 +1,6 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::palette::Palette;
+use crate::{motion, palette::Palette};
 use egui::{
     Align2, Color32 as C, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
     vec2,
@@ -36,6 +36,7 @@ impl Media {
 }
 pub struct State {
     pub colors: Palette,
+    pub alpha: f32,
     pub media: Media,
     pub position: u32,
     pub duration: u32,
@@ -166,7 +167,7 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State, out: &mut Response) {
         state.popup == id
     };
     let response = ui.interact(rect, ui.scope_id().with(id as u8), Sense::click());
-    if state.popup == id {
+    if state.popup == id || response.clicked() {
         out.popup_position = Some(rect.center_top());
     }
     if response.hovered() {
@@ -176,13 +177,26 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State, out: &mut Response) {
         out.action = id;
     }
     let p = ui.painter();
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if id != Control::Play && (active || id == Control::Quality || response.hovered()) {
-        let color = if response.hovered() {
-            state.colors.raised
-        } else {
-            state.colors.accent.gamma_multiply(0.17)
-        };
+    let highlight = motion::hot(&response);
+    let selected = motion::ease(
+        ui.ctx(),
+        response.id.with("active"),
+        active || id == Control::Quality,
+        0.15,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if id == Control::Play {
+        p.circle_filled(
+            rect.center(),
+            18. + 3. * highlight,
+            state.colors.accent.gamma_multiply(highlight * 0.30),
+        );
+    } else {
+        let color = state
+            .colors
+            .accent
+            .gamma_multiply(0.17 * selected)
+            .lerp_to_gamma(state.colors.raised, highlight);
         p.rect_filled(
             rect.shrink2(vec2(1., if id == Control::Quality { 5. } else { 2. })),
             8,
@@ -192,14 +206,14 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State, out: &mut Response) {
     icon(p, rect.center(), id, state, active);
 }
 /// Call once per frame in a 57-point-high strip, at least 500 points wide.
-pub fn show(ui: &mut Ui, state: &State) -> Response {
+pub fn show(ui: &mut Ui, state: &State, buffered: &[(f64, f64)]) -> Response {
     let mut out = Response::default();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
     let p = ui.painter();
     p.rect_filled(
         rect.shrink(0.5),
         15,
-        state.colors.surface.gamma_multiply(0.96),
+        state.colors.surface.gamma_multiply(state.alpha),
     );
     p.rect_stroke(
         rect.shrink(0.5),
@@ -259,24 +273,33 @@ pub fn show(ui: &mut Ui, state: &State) -> Response {
         out.seek_to =
             Some((((pt.x - x0) / (x1 - x0)).clamp(0., 1.) * state.duration as f32).round() as u32);
     }
+    let active = motion::hot(&response);
+    if state.duration > 0
+        && let Some(at) = response.hover_pos()
+    {
+        let fraction = ((at.x - x0) / (x1 - x0)).clamp(0., 1.);
+        response.on_hover_text_at_pointer(clock(fraction as f64 * state.duration as f64));
+    }
     let thumb =
         x0 + (x1 - x0) * out.seek_to.unwrap_or(elapsed) as f32 / state.duration.max(1) as f32;
     let track = |l, r, col| {
         p.rect_filled(hit((l + r) * 0.5, r - l).shrink2(vec2(0., 16.5)), 3, col);
     };
     track(x0, x1, state.colors.border);
+    if state.media.youtube && state.duration > 0 {
+        let project = |t: f64| x0 + (x1 - x0) * (t as f32 / state.duration as f32).clamp(0., 1.);
+        for &(start, end) in buffered {
+            let from = project(start);
+            let to = project(end);
+            if to > from {
+                track(from, to, egui::Color32::from_gray(154));
+            }
+        }
+    }
     if thumb > x0 {
         track(x0, thumb, state.colors.accent)
     }
-    p.circle_filled(
-        at(thumb),
-        if out.hovered == Control::Seek {
-            7.5
-        } else {
-            6.
-        },
-        state.colors.accent,
-    );
+    p.circle_filled(at(thumb), 6. + 1.5 * active, state.colors.accent);
     out
 }
 #[cfg(test)]

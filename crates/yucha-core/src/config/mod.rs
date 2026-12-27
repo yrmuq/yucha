@@ -135,6 +135,7 @@ pub fn port_number(text: &str) -> Option<u16> {
 pub struct Appearance {
     pub theme: String,
     pub material_you: bool,
+    pub animations: bool,
     /// An empty path follows the desktop wallpaper.
     pub material_image: String,
     pub chat_color: String,
@@ -183,6 +184,7 @@ impl Appearance {
             .unwrap_or(720);
         Self {
             theme,
+            animations: flag(fields.remove("animations"), true),
             material_you: flag(fields.remove("materialYou"), false),
             material_image: text(fields.remove("materialImage"), ""),
             chat_color: color(fields.remove("chatColor"), "#F4F1EA"),

@@ -135,6 +135,10 @@ impl Client {
             ("access-references", "no"),
             ("demuxer-lavf-o", "protocol_whitelist=file"),
             ("vo", "libmpv"),
+            ("cache-pause-initial", "no"),
+            ("cache-pause-wait", "1"),
+            ("cache-secs", "30"),
+            ("demuxer-max-bytes", "96MiB"),
             #[cfg(test)]
             ("ao", "null"),
             ("keep-open", "yes"),

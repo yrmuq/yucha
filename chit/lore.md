@@ -3,7 +3,7 @@
 ## Protected Areas
 - Retain the historical allocations in `.github/allocated-versions.txt` so retired releases cannot cause version reuse.
 - Treat `third_party/mpv` and `third_party/syncplay` as upstream snapshots; do not edit them without an explicit request to update those trees.
-- Keep Qt limited to `PySide6_Essentials`; do not introduce add-ons, WebEngine, or PDF modules.
+- Ship the native Rust desktop with libmpv. Keep the Qt and Python compatibility fixtures out of AppImage and Flatpak.
 
 ## Required Behavior
 - Keep the dev profile separate from stable so testing cannot change the viewer’s room, session or preferences.
@@ -19,6 +19,6 @@
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.
-- Syncplay must attach to the embedded libmpv socket; its mpv version probe must report the bundled library version without starting another player.
+- Route Syncplay playback corrections to the same embedded libmpv instance, including while Picture-in-Picture is active.
 - Compare local room media by size and duration, and YouTube media by canonical watch URL; direct expiring stream URLs must not become shared file identities.
 - Preserve the intentional ability to connect without TLS; if the certificate bundle cannot load, warn about the unencrypted connection and still connect.

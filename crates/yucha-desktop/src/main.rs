@@ -5,14 +5,22 @@
 
 mod bar;
 mod chrome;
+mod desktop;
+mod engine;
 mod icons;
+mod instance;
+mod motion;
+mod network;
 mod overlay;
 mod palette;
 #[allow(unsafe_code)]
 mod playback;
 mod room;
+mod services;
 mod settings;
 mod sidebar;
+mod videos;
+mod youtube;
 
 use egui::{Context, Key, Ui, ViewportCommand};
 use std::{
@@ -25,7 +33,7 @@ use yucha_core::{
     config::{Channel, ConfigStore, Settings},
     i18n::Catalog,
     player::{Action, Key as Shortcut, Shortcuts, clock},
-    playlist::Playlist,
+    playlist::{Playlist, video_url},
 };
 
 use palette::{ThemeError, ThemeWatcher};
@@ -33,18 +41,59 @@ use playback::Player;
 use room::Session;
 use settings::{Dialog, DialogAction};
 
-const DEV: Channel = Channel::Dev;
+const CHANNEL: Channel = if cfg!(feature = "stable") {
+    Channel::Stable
+} else {
+    Channel::Dev
+};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_ID: &str = if cfg!(feature = "stable") {
+    "org.yqhome.yucha"
+} else {
+    "org.yqhome.yucha.Devel"
+};
 const ICON: &[u8] = include_bytes!("../../../assets/icon.png");
 
 fn main() -> std::process::ExitCode {
     let lang = Catalog::bundled("System");
-    let Ok(store) = ConfigStore::for_channel(DEV) else {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if let Some(first) = args.peek() {
+        if first == "--version" {
+            println!("{} {VERSION}", CHANNEL.display_name());
+            return std::process::ExitCode::SUCCESS;
+        }
+        if first == "--self-test" {
+            return if CHANNEL.config_dir().is_ok()
+                && CHANNEL.runtime_dir().is_ok()
+                && Player::new(&Context::default()).available()
+            {
+                std::process::ExitCode::SUCCESS
+            } else {
+                eprintln!("YUCHA-9106 · {}", lang.tr(9106));
+                std::process::ExitCode::FAILURE
+            };
+        }
+    }
+    let separate = args.peek().is_some_and(|s| s == "--window");
+    if separate {
+        args.next();
+    }
+    let files = instance::inputs(args);
+    let primary = match instance::Instance::start(separate, &files) {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return std::process::ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("YUCHA-205 · {}", lang.tr(205));
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let Ok(store) = ConfigStore::for_channel(CHANNEL) else {
         eprintln!("YUCHA-9122 · {}", lang.tr(9122));
         return std::process::ExitCode::FAILURE;
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(DEV.display_name())
-        .with_app_id("org.yqhome.yucha.dev.egui")
+        .with_title(CHANNEL.display_name())
+        .with_app_id(APP_ID)
         .with_inner_size([1440., 900.])
         .with_min_inner_size([640., 400.])
         .with_decorations(false);
@@ -56,9 +105,9 @@ fn main() -> std::process::ExitCode {
         ..Default::default()
     };
     let result = eframe::run_native(
-        DEV.display_name(),
+        CHANNEL.display_name(),
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, store)))),
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, store, primary, files)))),
     );
     if result.is_err() {
         eprintln!("YUCHA-9134 · {}", lang.tr(9134));
@@ -67,12 +116,24 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Media,
+    Image,
+    Cookies,
+}
+
 struct Picker {
-    image: bool,
+    kind: Pick,
     result: mpsc::Receiver<Vec<PathBuf>>,
 }
 
 struct App {
+    motion: motion::Motion,
+    desktop: desktop::Desktop,
+    video: videos::Video,
+    services: services::Services,
+    instance: instance::Instance,
     store: ConfigStore,
     lang: Catalog,
     language: String,
@@ -96,7 +157,12 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &Context, store: ConfigStore) -> Self {
+    fn new(
+        ctx: &Context,
+        store: ConfigStore,
+        instance: instance::Instance,
+        files: Vec<PathBuf>,
+    ) -> Self {
         let a = &store.data().appearance;
         let icon = image::load_from_memory(ICON)
             .expect("bundled icon")
@@ -107,6 +173,11 @@ impl App {
             icon.as_raw(),
         );
         let mut app = Self {
+            motion: motion::Motion::default(),
+            desktop: desktop::Desktop::default(),
+            video: videos::Video::new(ctx),
+            services: services::Services::new(),
+            instance,
             language: a.language.clone(),
             lang: Catalog::bundled(&a.language),
             panel_width: a.panel_width.into(),
@@ -128,7 +199,9 @@ impl App {
             eof: false,
             shown_theme: None,
         };
-        let files = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        if app.store.data().connection.configured() {
+            app.connect();
+        }
         app.add_files(files);
         app
     }
@@ -138,7 +211,7 @@ impl App {
         }
         let files: Vec<_> = files
             .into_iter()
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file() || p.to_str().and_then(video_url).is_some())
             .filter_map(|p| p.into_os_string().into_string().ok())
             .collect();
         if files.is_empty() {
@@ -150,17 +223,33 @@ impl App {
         }
     }
     fn choose(&mut self, ctx: &Context, image: bool) {
+        self.pick(ctx, if image { Pick::Image } else { Pick::Media });
+    }
+    fn pick(&mut self, ctx: &Context, kind: Pick) {
         if self.picker.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let title = self.lang.tr(if image { 9102 } else { 9135 }).into_owned();
+        let title = self
+            .lang
+            .tr(match kind {
+                Pick::Image => 9102,
+                Pick::Media => 9135,
+                Pick::Cookies => 9300,
+            })
+            .into_owned();
         let ctx = ctx.clone();
         let result = std::thread::Builder::new()
             .name("file-dialog".into())
             .spawn(move || {
                 let dialog = rfd::FileDialog::new().set_title(&title);
-                let files = if image {
+                let files = if kind == Pick::Cookies {
+                    dialog
+                        .add_filter(&title, &["txt"])
+                        .pick_file()
+                        .into_iter()
+                        .collect()
+                } else if kind == Pick::Image {
                     dialog
                         .add_filter(&title, &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
                         .pick_file()
@@ -173,7 +262,7 @@ impl App {
                 ctx.request_repaint();
             });
         if result.is_ok() {
-            self.picker = Some(Picker { image, result: rx });
+            self.picker = Some(Picker { kind, result: rx });
         } else {
             self.session.warn(&self.lang, 9132);
         }
@@ -187,15 +276,22 @@ impl App {
                 .collect::<Vec<_>>()
         });
         let mut image = self.dialog.theme_open();
-        if self.dialog.draft().is_some() && !image {
+        if self.modal_open() && !image {
             files.clear();
         }
         if let Some(picker) = &self.picker {
             match picker.result.try_recv() {
                 Ok(picked) => {
-                    files = picked;
-                    image = picker.image;
+                    let kind = picker.kind;
                     self.picker = None;
+                    if kind == Pick::Cookies {
+                        if let Some(file) = picked.first() {
+                            self.cookies(Some(file));
+                        }
+                        return;
+                    }
+                    files = picked;
+                    image = kind == Pick::Image;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.session.warn(&self.lang, 9132);
@@ -217,23 +313,43 @@ impl App {
         if !self.player.loaded {
             return None;
         }
+        if self.is_youtube() {
+            return self
+                .queue
+                .room_media(0, self.player.duration, self.video.height);
+        }
         let size = std::fs::metadata(&self.queue.current()?.path).ok()?.len();
         self.queue.room_media(size, self.player.duration, 0)
     }
     fn connect(&mut self) {
         self.session = Session::default();
         self.chat.clear();
-        let Ok(dir) = DEV.config_dir() else {
+        if self.services.starting(true) {
+            self.services.connect_after_start = true;
+            return;
+        }
+        let Ok(proxy) = self.services.proxy(true) else {
             self.session.warn(&self.lang, 9124);
             return;
         };
-        self.session.connect(self.store.data(), &dir, &self.lang);
+        self.session.connect(self.store.data(), proxy, &self.lang);
         self.session.send(Command::Media(self.media()), &self.lang);
     }
     fn apply(&mut self, action: Action) {
         if matches!(action, Action::Load { .. } | Action::Stop) {
             self.session.send(Command::Media(None), &self.lang);
             self.eof = false;
+            self.services.video_after_start = None;
+            self.video.clear();
+            if let Action::Load {
+                ref path, paused, ..
+            } = action
+                && video_url(path).is_some()
+            {
+                let _ = self.player.apply(&Action::Stop);
+                self.resolve_video(self.store.data().appearance.youtube_quality, paused, false);
+                return;
+            }
         }
         if let Err(e) = self.player.apply(&action) {
             if matches!(action, Action::Load { .. }) {
@@ -273,6 +389,10 @@ impl App {
             Action::TogglePip => self.pip = !self.pip,
             Action::CycleRepeat => {
                 self.queue.cycle_repeat();
+            }
+            Action::TogglePause if self.video_busy() && !self.player.loaded => {}
+            Action::TogglePause if !self.player.loaded && !self.eof && self.is_youtube() => {
+                self.resolve_video(self.store.data().appearance.youtube_quality, false, false)
             }
             Action::TogglePause if !self.player.loaded && !self.eof => self.choose(ctx, false),
             Action::TogglePause if self.eof => {
@@ -319,6 +439,12 @@ impl App {
         }
     }
     fn events(&mut self, ctx: &Context) {
+        if let Some(files) = self.instance.receive(ctx) {
+            self.add_files(files);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        self.poll_video(ctx);
         for event in self.player.poll(ctx, ctx.content_rect().size()) {
             let ended = match event {
                 playback::Event::Failed(e) => {
@@ -347,6 +473,8 @@ impl App {
                 }
             }
         }
+        self.desktop
+            .playing(self.player.loaded && !self.player.paused && !self.eof);
         if self.session.client.is_none() {
             return;
         }
@@ -354,6 +482,12 @@ impl App {
             let Some(event) = self.session.client.as_ref().and_then(|c| c.try_recv().ok()) else {
                 break;
             };
+            if let Event::Chat { ref user, ref text } = event
+                && user != &self.session.name
+                && !ctx.input(|i| i.focused)
+            {
+                self.desktop.notify(user, text);
+            }
             match event {
                 Event::Player(_) => {
                     if self.player.loaded
@@ -362,9 +496,21 @@ impl App {
                         self.apply(action);
                     }
                 }
-                Event::Shared { user, .. } => {
-                    self.session
-                        .say(&user, self.lang.tr(9125).into_owned(), "info")
+                Event::Shared { ref user, ref url } => {
+                    if video_url(url).is_some() {
+                        self.session
+                            .say("", self.lang.trf(202, &[user, url]), "info");
+                        if let Some(action) = self.queue.room_action(&event) {
+                            self.apply(action);
+                        }
+                    }
+                }
+                Event::ShareResult { url, sent } => {
+                    if sent {
+                        self.session.say("", self.lang.trf(203, &[&url]), "info");
+                    } else {
+                        self.session.warn(&self.lang, 204);
+                    }
                 }
                 _ => self.session.changed(event, &self.lang),
             }
@@ -384,7 +530,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &Context) {
-        if self.dialog.draft().is_some() {
+        if self.modal_open() {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -425,6 +571,7 @@ impl App {
             if mods.command {
                 match k {
                     Key::O => self.choose(ctx, false),
+                    Key::L => self.add_link(),
                     Key::Comma | Key::T => self.dialog.open(self.store.data(), k == Key::T),
                     _ => {}
                 }
@@ -457,7 +604,7 @@ impl App {
         }
     }
 
-    fn save_settings(&mut self, mut data: Settings) {
+    fn save_settings(&mut self, mut data: Settings, force: bool) {
         let previous = &self.store.data().appearance;
         let a = &mut data.appearance;
         if !a.material_image.is_empty()
@@ -470,7 +617,7 @@ impl App {
             }
             a.material_image.clone_from(&previous.material_image);
         }
-        let connect = data.connection != self.store.data().connection;
+        let connect = force || data.connection != self.store.data().connection;
         if self.store.save(&data).is_err() {
             self.dialog.retry(data, true);
             return;
@@ -530,7 +677,17 @@ impl eframe::App for App {
             .show(&ctx, &colors, &self.lang, error.as_deref())
         {
             Some(DialogAction::PickImage) => self.choose(&ctx, true),
-            Some(DialogAction::Save(draft)) => self.save_settings(*draft),
+            Some(DialogAction::Save(draft)) => self.save_settings(*draft, false),
+            Some(DialogAction::Connect(draft)) => self.save_settings(*draft, true),
+            Some(DialogAction::Proxy) => self.services.open_proxy(),
+            Some(DialogAction::Youtube) => self.pick(&ctx, Pick::Cookies),
+            Some(DialogAction::RemoveYoutube) => self.cookies(None),
+            Some(DialogAction::Update) => self.services.update(&ctx),
+            Some(DialogAction::ResetDev) => {
+                if self.store.reset_dev().is_err() {
+                    self.dialog.retry(self.store.data().clone(), true);
+                }
+            }
             Some(DialogAction::Reset) => {
                 if self.store.reset_general().is_err() {
                     self.dialog.retry(self.store.data().clone(), true);
@@ -540,5 +697,6 @@ impl eframe::App for App {
             }
             None => {}
         }
+        self.service_dialogs(&ctx);
     }
 }

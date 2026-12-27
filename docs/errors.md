@@ -50,4 +50,13 @@
 | YUCHA-9124 | A required room proxy was unavailable or its configuration was unreadable. |
 | YUCHA-9132 | The desktop file picker could not be started. |
 | YUCHA-9134 | The native window could not open. |
+| YUCHA-9301 | The link does not identify a YouTube video. |
+| YUCHA-9302 | YouTube did not return a playable stream. |
+| YUCHA-9303 | The native lookup failed and the optional external yt-dlp command was unavailable. |
+| YUCHA-9304 | The exported YouTube session is invalid, missing, or could not be saved or removed. |
+| YUCHA-9305 | Video or audio delivery failed. |
+| YUCHA-9306 | The YouTube request timed out. |
+| YUCHA-9308 | Yucha cannot read the proxy settings. Save a valid profile before connecting. |
+| YUCHA-9309 | Invalid proxy address or configuration. |
+| YUCHA-9310 | The selected proxy is unavailable. Yucha blocks the requested connection. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

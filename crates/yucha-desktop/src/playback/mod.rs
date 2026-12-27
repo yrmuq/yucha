@@ -5,9 +5,13 @@
 
 mod mpv;
 
+use crate::youtube::Stream;
 use egui::{Context, TextureHandle, TextureOptions, Vec2};
 use mpv::{Change, Client};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use yucha_core::{config::Appearance, player::Action};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +39,9 @@ pub struct Track {
 
 pub struct Player {
     client: Option<Client>,
+    stream: Option<Stream>,
+    next_cache_poll: Instant,
+    buffered: Vec<(f64, f64)>,
     texture: Option<TextureHandle>,
     ended: bool,
     pub loaded: bool,
@@ -113,6 +120,9 @@ impl Player {
     pub fn new(ctx: &Context) -> Self {
         Self {
             client: Client::open(ctx).ok(),
+            stream: None,
+            next_cache_poll: Instant::now(),
+            buffered: Vec::new(),
             texture: None,
             loaded: false,
             ended: false,
@@ -128,6 +138,10 @@ impl Player {
 
     pub fn available(&self) -> bool {
         self.client.is_some()
+    }
+
+    pub fn buffered_ranges(&self) -> &[(f64, f64)] {
+        &self.buffered
     }
 
     pub fn frame(&self) -> Option<&TextureHandle> {
@@ -151,8 +165,10 @@ impl Player {
                 }
                 Change::Failed => {
                     self.loaded = false;
+                    self.stream = None;
                     self.texture = None;
                     self.tracks.clear();
+                    self.buffered.clear();
                     events.push(Event::Failed(Error::Playback));
                 }
                 Change::Ended | Change::Property("eof-reached") => {
@@ -179,6 +195,15 @@ impl Player {
             self.tracks = track_list(client);
         }
         if self.loaded {
+            let now = Instant::now();
+            if now >= self.next_cache_poll {
+                self.next_cache_poll = now + Duration::from_millis(500);
+                let state = client.get("demuxer-cache-state");
+                self.buffered = cache_ranges(state.as_deref(), self.position, self.duration);
+                if self.stream.is_some() && self.paused {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
             let pixels = resolution(
                 size,
                 ctx.pixels_per_point(),
@@ -203,7 +228,34 @@ impl Player {
         self.client.as_ref().ok_or(Error::Unavailable)
     }
 
+    /// Only a live, validated relay can supply a network source.
+    pub fn stream(&mut self, stream: &Stream, position: f64, paused: bool) -> Result<(), Error> {
+        if !position.is_finite() {
+            return Err(Error::Command);
+        }
+        let client = self.client()?;
+        client.set("pause", switch(paused))?;
+        client.set("start", &position.max(0.).to_string())?;
+        // Only our generated two-track EDL needs references. Local files
+        // continue to reject external playlists and network redirects.
+        client.command(&[
+            "loadfile",
+            stream.source(),
+            "replace",
+            "-1",
+            "access-references=yes",
+        ])?;
+        self.clear();
+        self.stream = Some(stream.clone());
+        self.position = position.max(0.);
+        self.paused = paused;
+        Ok(())
+    }
+
     fn clear(&mut self) {
+        self.stream = None;
+        self.buffered.clear();
+        self.next_cache_poll = Instant::now();
         self.loaded = false;
         self.ended = false;
         self.texture = None;
@@ -217,6 +269,7 @@ impl Player {
         match action {
             Action::Load { path, paused, .. } => {
                 let file = local_file(path)?;
+                client.set("start", "none")?;
                 client.set("pause", switch(*paused))?;
                 client.command(&["loadfile", &file, "replace"])?;
                 self.clear();
@@ -292,6 +345,30 @@ impl Player {
             },
         )
     }
+}
+
+fn cache_ranges(json: Option<&str>, position: f64, duration: f64) -> Vec<(f64, f64)> {
+    let Some(state) = json.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else {
+        return Vec::new();
+    };
+    let clip = |a: f64, b: f64| {
+        let start = a.max(0.);
+        let end = b.min(duration);
+        (start < end).then_some((start, end))
+    };
+    let mut ranges: Vec<_> = state["seekable-ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| clip(row["start"].as_f64()?, row["end"].as_f64()?))
+        .collect();
+    if ranges.is_empty()
+        && let Some(end) = state["cache-end"].as_f64()
+        && let Some(range) = clip(position, end)
+    {
+        ranges.push(range);
+    }
+    ranges
 }
 
 fn number(client: &Client, key: &str, fallback: f64) -> f64 {

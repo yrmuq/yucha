@@ -9,18 +9,18 @@
 ---
 
 > [!NOTE]
-> The Rust desktop under development uses egui and plays local files. Its Theme tab (Ctrl+T) can follow the system or use fixed light or dark colors. Material You uses the KDE wallpaper or a selected local image. The packaged Qt application remains the default during this transition.
+> AppImage and Flatpak builds from this branch run the Rust desktop. Development builds use a separate profile. You can try them alongside your stable player without changing its settings or room.
 >
 > yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving the `Room` connection. Both Reset buttons save immediately; `Cancel` does not undo a reset.
 
 ---
 
 > [!WARNING]
-> yucha incorporates an unmodified `Syncplay` client and bundles `libmpv`. Redistribution must retain the applicable license and attribution notices and provide corresponding source where required by the GPL. See the [third-party notices](NOTICE).
+> yucha bundles `libmpv`. Redistribution must retain the applicable license and attribution notices and provide corresponding source where required by the GPL. See the [third-party notices](NOTICE).
 
 ---
 
-yucha is a Linux media player for synchronized viewing of local files and YouTube videos. It embeds `libmpv` for playback and the `Syncplay` client for rooms, playlists, and chat, keeping playback and room controls in one Qt window.
+yucha is a Linux media player for watching local files and YouTube together. Its Rust client speaks the Syncplay protocol. The egui window combines video, playback controls, the playlist, and room chat.
 
 <p align="center">
   <img src="assets/screenshot.webp" alt="screenshot" width="59%">
@@ -31,14 +31,15 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 ## Features
 
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
-- Shared playlist, chat, readiness states, and playback synchronization in one window.
-- YouTube quality selection from `480p`, audio-language selection, and subtitles in the system language and English.
-- Browser-session import for YouTube; imported cookies are stored locally and can be removed.
-- Buffered YouTube ranges displayed in gray on the seek bar.
-- Optional proxy for YouTube, update checks and room connections. If the selected proxy fails, requests routed through it stop. Manual HTTP and HTTPS proxies are checked with a CONNECT request to `www.youtube.com:443`.
+- Share YouTube links in a room, chat, signal readiness, and synchronize playback.
+- Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
+- Import an exported YouTube cookies file locally and remove the saved copy from Settings.
+- RustyPipe opens YouTube videos directly. If a video fails, yucha can try an external `yt-dlp` available in its environment. Neither package includes Python or yt-dlp.
+- Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Persistent appearance settings, system/light/dark themes, and system or manual interface language selection.
-- Background notifications and prevention of automatic sleep during playback.
+- Desktop notifications for background chat and sleep inhibition during playback.
+- Toggle animations in General and Material You in Theme. Use the KDE wallpaper or your own image with System, Light or Dark mode.
 
 ---
 
@@ -48,7 +49,7 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 | Input | Action |
 | --- | --- |
 | `Drag & Drop` / `Open With` / playlist `+` | Add local media. The first item opens paused; later additions leave playback unchanged. |
-| Playlist link icon | Add a YouTube URL. Each room participant needs the same video. |
+| `Ctrl+L` / playlist link icon | Add a YouTube video. |
 | Share icon | Send the current YouTube link to the room. Incoming links open paused in an empty playlist and leave existing playback unchanged. |
 | `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
 | `Right Click` on main video / playback button | Toggle playback. |
@@ -62,15 +63,15 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 | `Enter` | Open chat; send the message on the next press. |
 | Tracks icon / quality label | Choose audio language, subtitles, or YouTube quality. |
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
-| `Settings` → `Room` → `Connect YouTube` | Import cookies from a detected browser or selected profile; remove the imported copy with `Remove session`. |
+| `Settings` → `Room` → `Connect YouTube` | Select a Netscape cookies file for the optional yt-dlp fallback. `Remove session` deletes the private copy. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
 | Fullscreen screen edge | Toggle the side panel. |
 
 Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. YouTube session import does not verify access to a particular video. If YouTube reports that the saved session has expired or was rejected, import cookies again through `Connect YouTube`. Imported cookies and saved configuration use `0600` permissions.
 
-When Flatpak needs permission to open a dropped video, choose its folder in the system dialog. If the file manager did not provide a usable path, select the video in the file chooser.
+If a file manager cannot pass a dropped file to Flatpak, open it with `Ctrl+O` using the system file picker.
 
-Update controls are in `About`. Click its logo five times to show or hide `Dev`, which contains `Forward if behind` and `Slow if ahead`. `Dev` stores explicit overrides only; its `Reset` clears those overrides and restores the advanced synchronization switches without changing ordinary appearance settings.
+In `About`, check for updates or enable the `Dev` tab. Its reset button clears advanced synchronization and display overrides while preserving ordinary appearance settings.
 
 </details>
 
@@ -96,7 +97,7 @@ Feature releases use `X.Y.0`. Weekly automated dependency and security releases 
 
 ### AppImage
 
-Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage requires `glibc 2.43` or newer and working OpenGL graphics drivers. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
+Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage requires `glibc 2.43` or newer, working OpenGL graphics drivers, and the system libraries for JACK, PipeWire and libusb 1.0. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
 
 <details>
 <summary>Terminal launch and systems without FUSE</summary>
@@ -123,13 +124,9 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | Component | Upstream | License | Integration Details |
 | --- | --- | --- | --- |
 | `libmpv` | [mpv-player/mpv](https://github.com/mpv-player/mpv) | `GPL-2.0-or-later` | Copied from the build machine. `third_party/mpv` is not built or shipped. |
-| `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` | Unmodified source snapshot in `third_party/syncplay` (including `ISC`, `BSD`, and `MIT` submodules). |
-| `yt-dlp` / `yt-dlp-ejs` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp), [yt-dlp/ejs](https://github.com/yt-dlp/ejs) | `Unlicense` | Resolve YouTube streams and their available tracks. |
-| `CPython` | [python/cpython](https://github.com/python/cpython) | `PSF-2.0` | Bundled interpreter from python-build-standalone. |
-| `PySide6_Essentials` | [pyside/pyside-setup](https://github.com/pyside/pyside-setup) | `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only` | Qt widgets and embedded OpenGL rendering. |
-| `python-mpv` | [jaseg/python-mpv](https://github.com/jaseg/python-mpv) | `GPL-2.0-or-later OR LGPL-2.1-or-later` | Python binding to libmpv. |
-| `Jeepney` | [takluyver/jeepney](https://gitlab.com/takluyver/jeepney) | `MIT` | Desktop notifications and sleep inhibition over D-Bus. |
-| `Twisted` | [twisted/twisted](https://github.com/twisted/twisted) | `MIT` | Syncplay networking and TLS. |
-| `Node.js` | [nodejs/node](https://github.com/nodejs/node) | `MIT` and bundled notices | Runs the YouTube challenge solver. |
+| `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` and upstream component notices | Protocol reference and preserved source snapshot. |
+| `egui` and `eframe` | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Native window and interface. |
+| `RustyPipe` | [ThetaDev/RustyPipe](https://codeberg.org/ThetaDev/rustypipe) | `GPL-3.0` | YouTube streams. |
+| `yt-dlp` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `Unlicense` | Optional external fallback. |
 
 *Copyright (C) 2026 yrmuq.*
