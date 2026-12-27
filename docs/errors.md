@@ -39,4 +39,15 @@
 | YUCHA-308 | A synchronization threshold or time offset is not a finite number. |
 | YUCHA-309 | Chat is unavailable in this room or the message cannot be sent. |
 | YUCHA-310 | The server does not support this action or the user lacks permission. |
+| YUCHA-9103 | The selected palette image cannot be opened, decoded or sampled. |
+| YUCHA-9104 | Neither a usable wallpaper nor a desktop accent is available. |
+| YUCHA-9105 | The native settings file could not be saved. |
+| YUCHA-9106 | The media library could not be loaded or initialized. |
+| YUCHA-9107 | The local file was unavailable or failed to play. |
+| YUCHA-9108 | The embedded player rejected a playback or track command. |
+| YUCHA-9122 | The native player could not safely read the profile. |
+| YUCHA-9123 | The room command queue was closed or full. |
+| YUCHA-9124 | A required room proxy was unavailable or its configuration was unreadable. |
+| YUCHA-9132 | The desktop file picker could not be started. |
+| YUCHA-9134 | The native window could not open. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

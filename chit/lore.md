@@ -15,6 +15,7 @@
 - Save only explicit Dev overrides; opening Dev must not seed its defaults, and resetting Dev clears its overrides and advanced synchronization switches while preserving ordinary appearance settings.
 - Preserve manual side-panel placement until its reset arrow is used, dragging is disabled, or the app restarts; movement must respect the bottom controls.
 - Detach the same video widget into a separate frameless Picture-in-Picture window; keep the main window usable, preserve playback and room connection, and show its controls immediately on return.
+- Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. A custom image takes precedence over wallpaper changes.
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.

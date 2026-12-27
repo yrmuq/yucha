@@ -1,0 +1,159 @@
+// Copyright (C) 2026 yrmuq
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+use egui::Color32;
+use image::{Rgba, RgbaImage};
+use std::fs;
+
+fn save(path: &Path, rgba: [u8; 4]) {
+    RgbaImage::from_pixel(16, 16, Rgba(rgba))
+        .save(path)
+        .unwrap();
+}
+
+#[test]
+fn material_responds_to_the_selected_mode_and_system_changes() {
+    let pair = Pair::from_seed(Rgb::new(0, 164, 120));
+    let mut a = Appearance::default();
+    a.material_you = true;
+    let mut state = State {
+        dark: Some(false),
+        material: Some(Ok(pair)),
+    };
+    assert_eq!(state.palette(&a, None), pair.light);
+    state.dark = Some(true);
+    assert_eq!(state.palette(&a, None), pair.dark);
+    a.theme = "light".into();
+    assert_eq!(state.palette(&a, None), pair.light);
+    a.theme = "dark".into();
+    state.dark = Some(false);
+    assert_eq!(state.palette(&a, None), pair.dark);
+    a.theme = "auto".into();
+    state.dark = None;
+    assert_eq!(state.palette(&a, Some(egui::Theme::Light)), pair.light);
+    assert_eq!(state.palette(&a, Some(egui::Theme::Dark)), pair.dark);
+    a.material_you = false;
+    a.accent_color = "#ABCD42".into();
+    assert_eq!(
+        state.palette(&a, None).accent,
+        Color32::from_rgb(0xab, 0xcd, 0x42)
+    );
+}
+
+#[test]
+fn different_images_and_atomic_replacements_change_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.png");
+    let other = dir.path().join("new.png");
+    let mut cache = Cache::default();
+    let src = path.to_str();
+    save(&path, [229, 42, 44, 255]);
+    let first = cache
+        .read(src, Desktop::default())
+        .material
+        .unwrap()
+        .unwrap();
+    assert!(first.light.accent.r() > first.light.accent.b());
+    save(&other, [16, 32, 240, 255]);
+    fs::rename(&other, &path).unwrap();
+    let second = cache
+        .read(src, Desktop::default())
+        .material
+        .unwrap()
+        .unwrap();
+    assert!(second.dark.accent.b() > second.dark.accent.r());
+    assert_ne!(first.light.bg, second.light.bg);
+    assert_ne!(first.dark.bg, second.dark.bg);
+    save(&other, [110, 110, 110, 255]);
+    let gray = cache
+        .read(other.to_str(), Desktop::default())
+        .material
+        .unwrap()
+        .unwrap();
+    assert_eq!(gray.dark.accent.r(), gray.dark.accent.b());
+}
+
+#[test]
+fn invalid_picture_is_reported_and_auto_can_use_the_system_accent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cache = Cache::default();
+    let path = dir.path().join("empty.png");
+    let color = Rgb::new(37, 45, 98);
+    let system = || Desktop {
+        wallpaper: Some(path.clone()),
+        accent: Some(color),
+        dark: Some(true),
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            cache.read(path.to_str(), system()).material,
+            Some(Err(ThemeError::Image))
+        );
+        assert_eq!(
+            cache.read(Some(""), system()).material,
+            Some(Ok(Pair::from_seed(color)))
+        );
+        save(&path, [0, 0, 0, 0]);
+    }
+    fs::write(&path, b"wrong format").unwrap();
+    assert_eq!(
+        cache.read(path.to_str(), system()).material,
+        Some(Err(ThemeError::Image))
+    );
+    assert_eq!(
+        cache.read(Some(""), Desktop::default()).material,
+        Some(Err(ThemeError::Desktop))
+    );
+    assert!(cache.read(None, system()).material.is_none());
+}
+
+#[test]
+fn stale_picture_does_not_override_a_new_user_selection() {
+    let (send, input) = mpsc::channel();
+    let (output, receive) = mpsc::channel();
+    let mut watcher = ThemeWatcher {
+        state: State::default(),
+        request: None,
+        send,
+        receive,
+    };
+    let mut a = Appearance::default();
+    a.material_you = true;
+    let ctx = Context::default();
+    watcher.update(&ctx, &a);
+    let (old, _) = input.recv().unwrap();
+    a.material_image = "/tmp/picture".into();
+    let stale = State {
+        dark: Some(false),
+        material: Some(Err(ThemeError::Desktop)),
+    };
+    output.send((old, stale)).unwrap();
+    watcher.update(&ctx, &a);
+    assert_eq!(watcher.error(), None);
+    assert!(!watcher.validated_image(&a.material_image));
+    let (fresh, _) = input.recv().unwrap();
+    output
+        .send((
+            fresh.clone(),
+            State {
+                material: Some(Err(ThemeError::Image)),
+                ..State::default()
+            },
+        ))
+        .unwrap();
+    watcher.update(&ctx, &a);
+    assert!(!watcher.validated_image(&a.material_image));
+    output
+        .send((
+            fresh,
+            State {
+                material: Some(Ok(Pair::from_seed(Rgb::new(0, 164, 120)))),
+                ..State::default()
+            },
+        ))
+        .unwrap();
+    watcher.update(&ctx, &a);
+    assert!(watcher.validated_image(&a.material_image));
+    assert!(!watcher.validated_image("/tmp/other-picture"));
+}

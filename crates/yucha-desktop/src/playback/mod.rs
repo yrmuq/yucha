@@ -1,0 +1,306 @@
+// Copyright (C) 2026 yrmuq
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! One embedded player shared by the main window and picture-in-picture.
+
+mod mpv;
+
+use egui::{Context, TextureHandle, TextureOptions, Vec2};
+use mpv::{Change, Client};
+use std::path::Path;
+use yucha_core::{config::Appearance, player::Action};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Unavailable,
+    InvalidFile,
+    Command,
+    Playback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Loaded,
+    Ended,
+    Failed(Error),
+}
+
+#[derive(Debug)]
+pub struct Track {
+    pub id: i64,
+    pub subtitle: bool,
+    pub selected: bool,
+    pub title: String,
+}
+
+pub struct Player {
+    client: Option<Client>,
+    texture: Option<TextureHandle>,
+    ended: bool,
+    pub loaded: bool,
+    pub paused: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub speed: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub tracks: Vec<Track>,
+}
+
+fn switch(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+fn local_file(path: &str) -> Result<String, Error> {
+    if path.contains("://") {
+        return Err(Error::InvalidFile);
+    }
+    let file = Path::new(path)
+        .canonicalize()
+        .map_err(|_| Error::InvalidFile)?;
+    if !file.is_file() {
+        return Err(Error::InvalidFile);
+    }
+    file.into_os_string()
+        .into_string()
+        .map_err(|_| Error::InvalidFile)
+}
+
+fn track_list(client: &Client) -> Vec<Track> {
+    let count = client
+        .get("track-list/count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_default();
+    (0..count.min(256))
+        .filter_map(|index| {
+            let field = |key| client.get(&format!("track-list/{index}/{key}"));
+            let subtitle = match field("type")?.as_str() {
+                "sub" => true,
+                "audio" => false,
+                _ => return None,
+            };
+            let id = field("id")?.parse().ok()?;
+            let title = [field("lang"), field("title")]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Some(Track {
+                id,
+                subtitle,
+                selected: field("selected").as_deref() == Some("yes"),
+                title: if title.is_empty() {
+                    format!("#{id}")
+                } else {
+                    title
+                },
+            })
+        })
+        .collect()
+}
+
+// Bound the software buffer on large or unusually shaped displays.
+fn resolution(points: Vec2, density: f32, limit: usize) -> [usize; 2] {
+    let side = limit.clamp(16, 3840) as f32;
+    let scale = density
+        .min(side / points.max_elem())
+        .min((8_294_400.0 / (points.x * points.y)).sqrt());
+    [points.x, points.y].map(|v| ((v * scale).round() as usize).clamp(16, side as usize))
+}
+
+impl Player {
+    pub fn new(ctx: &Context) -> Self {
+        Self {
+            client: Client::open(ctx).ok(),
+            texture: None,
+            loaded: false,
+            ended: false,
+            paused: true,
+            position: 0.,
+            duration: 0.,
+            speed: 1.,
+            volume: 100.,
+            muted: false,
+            tracks: Vec::new(),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        self.client.is_some()
+    }
+
+    pub fn frame(&self) -> Option<&TextureHandle> {
+        self.texture.as_ref()
+    }
+
+    pub fn poll(&mut self, ctx: &Context, size: Vec2) -> Vec<Event> {
+        let mut events = Vec::new();
+        let Some(client) = &mut self.client else {
+            return events;
+        };
+        let mut read_tracks = false;
+        while let Some(change) = client.next() {
+            match change {
+                Change::Loaded => {
+                    self.loaded = true;
+                    self.ended = false;
+                    read_tracks = true;
+                    self.duration = number(client, "duration", 0.);
+                    events.push(Event::Loaded);
+                }
+                Change::Failed => {
+                    self.loaded = false;
+                    self.texture = None;
+                    self.tracks.clear();
+                    events.push(Event::Failed(Error::Playback));
+                }
+                Change::Ended | Change::Property("eof-reached") => {
+                    let end = matches!(change, Change::Ended)
+                        || client.get("eof-reached").as_deref() == Some("yes");
+                    if self.loaded && end && !self.ended {
+                        events.push(Event::Ended);
+                    }
+                    self.ended = end;
+                }
+                Change::Property(key) => match key {
+                    "duration" => self.duration = number(client, key, self.duration),
+                    "time-pos" => self.position = number(client, key, self.position),
+                    "speed" => self.speed = number(client, key, self.speed),
+                    "volume" => self.volume = number(client, key, self.volume),
+                    "pause" => self.paused = client.get(key).as_deref() == Some("yes"),
+                    "mute" => self.muted = client.get(key).as_deref() == Some("yes"),
+                    "track-list" => read_tracks = true,
+                    _ => (),
+                },
+            }
+        }
+        if read_tracks && self.loaded {
+            self.tracks = track_list(client);
+        }
+        if self.loaded {
+            let pixels = resolution(
+                size,
+                ctx.pixels_per_point(),
+                ctx.input(|i| i.max_texture_side),
+            );
+            match client.frame(pixels) {
+                Some(Ok(image)) => {
+                    if let Some(texture) = &mut self.texture {
+                        texture.set(image, TextureOptions::LINEAR);
+                    } else {
+                        self.texture = Some(ctx.load_texture("mpv", image, TextureOptions::LINEAR));
+                    }
+                }
+                Some(Err(error)) => events.push(Event::Failed(error)),
+                None => (),
+            }
+        }
+        events
+    }
+
+    fn client(&self) -> Result<&Client, Error> {
+        self.client.as_ref().ok_or(Error::Unavailable)
+    }
+
+    fn clear(&mut self) {
+        self.loaded = false;
+        self.ended = false;
+        self.texture = None;
+        self.tracks.clear();
+        self.position = 0.;
+        self.duration = 0.;
+    }
+
+    pub fn apply(&mut self, action: &Action) -> Result<(), Error> {
+        let client = self.client()?;
+        match action {
+            Action::Load { path, paused, .. } => {
+                let file = local_file(path)?;
+                client.set("pause", switch(*paused))?;
+                client.command(&["loadfile", &file, "replace"])?;
+                self.clear();
+                self.paused = *paused;
+            }
+            Action::Restart => {
+                client.command(&["seek", "0", "absolute+exact"])?;
+                client.set("pause", "no")?;
+                self.paused = false;
+                self.ended = false;
+            }
+            Action::Stop => {
+                client.command(&["stop"])?;
+                self.clear();
+                self.paused = true;
+            }
+            Action::TogglePause if self.ended => return self.apply(&Action::Restart),
+            Action::TogglePause => return self.apply(&Action::SetPaused(!self.paused)),
+            Action::SetPaused(paused) => {
+                client.set("pause", switch(*paused))?;
+                self.paused = *paused;
+            }
+            Action::ToggleMute => {
+                client.set("mute", switch(!self.muted))?;
+                self.muted = !self.muted;
+            }
+            Action::VolumeStep(step) => return self.set_volume(self.volume + *step as f64),
+            Action::SetSpeed(speed) if speed.is_finite() && *speed > 0. => {
+                client.set("speed", &speed.to_string())?;
+                self.speed = *speed;
+            }
+            Action::SeekAbsolute(seconds) | Action::SeekRelative(seconds)
+                if seconds.is_finite() =>
+            {
+                let mode = if matches!(action, Action::SeekAbsolute(_)) {
+                    "absolute+exact"
+                } else {
+                    "relative+exact"
+                };
+                client.command(&["seek", &seconds.to_string(), mode])?;
+            }
+            _ => return Err(Error::Command),
+        }
+        Ok(())
+    }
+
+    pub fn set_volume(&mut self, volume: f64) -> Result<(), Error> {
+        if !volume.is_finite() {
+            return Err(Error::Command);
+        }
+        let volume = volume.clamp(0., 200.);
+        self.client()?.set("volume", &volume.to_string())?;
+        self.volume = volume;
+        Ok(())
+    }
+
+    pub fn select(&mut self, subtitle: bool, id: Option<i64>) -> Result<(), Error> {
+        let value = id.map_or_else(|| "no".to_owned(), |id| id.to_string());
+        self.client()?
+            .set(if subtitle { "sid" } else { "aid" }, &value)
+    }
+
+    pub fn subtitles(&mut self, a: &Appearance) -> Result<(), Error> {
+        let client = self.client()?;
+        client.set("sub-color", &a.sub_color)?;
+        client.set("sub-font-size", &a.sub_font_size.to_string())?;
+        client.set(
+            "sub-font",
+            if a.sub_font.is_empty() {
+                "sans-serif"
+            } else {
+                &a.sub_font
+            },
+        )
+    }
+}
+
+fn number(client: &Client, key: &str, fallback: f64) -> f64 {
+    client
+        .get(key)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod tests;

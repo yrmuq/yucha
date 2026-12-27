@@ -4,10 +4,13 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 
 ## Rust workspace
 
-- `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` — desktop libraries under development. The packaged application still starts the Python desktop.
+- `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` — native desktop and libraries under development. The packaged application still starts the Python desktop.
 - `crates/syncplay-client` — Tokio room connection, proxy and STARTTLS, protocol, playback clock, shared lists, media privacy, controller roles and watched history. The caller owns playback. `tests/interoperability.rs` accepts a separately installed server over loopback.
 - `crates/yucha-media` — canonical YouTube watch URLs shared by room and desktop code.
 - `crates/yucha-core` — settings and separate dev profile, translations, playlist, shortcuts, timeline, participant changes and conversion between room events and player actions.
+- `crates/yucha-desktop` — native egui development player. `main.rs` connects the room client, video backend, settings and file picker. `chrome.rs`, `bar.rs`, `sidebar.rs` and `overlay.rs` draw the player, controls, room and notices.
+- `crates/yucha-desktop/src/settings` — live settings draft. `palette` follows KDE, reads desktop preferences and extracts a light and dark Material You palette from a local image on a worker thread.
+- `crates/yucha-desktop/src/playback` — runtime-loaded libmpv, a shared video texture for both windows and local media commands.
 
 ## Own code
 - `yucha/app.py` — starts Qt with shared OpenGL contexts for detached video, builds the client, calls `launch_player`.

@@ -11,6 +11,7 @@ inputs:
   - rust-toolchain.toml
   - crates/syncplay-client/Cargo.toml
   - crates/yucha-core/Cargo.toml
+  - crates/yucha-desktop/Cargo.toml
   - crates/yucha-media/Cargo.toml
   - requirements.txt
   - packaging/appimage/build.sh

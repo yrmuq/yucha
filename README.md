@@ -9,6 +9,8 @@
 ---
 
 > [!NOTE]
+> The Rust desktop under development uses egui and plays local files. Its Theme tab (Ctrl+T) can follow the system or use fixed light or dark colors. Material You uses the KDE wallpaper or a selected local image. The packaged Qt application remains the default during this transition.
+>
 > yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving the `Room` connection. Both Reset buttons save immediately; `Cancel` does not undo a reset.
 
 ---

@@ -202,3 +202,32 @@ fn installed_catalogs_validate_placeholders_bom_and_paths() {
         "YUCHA-173: Не удалось загрузить видео с YouTube: {arg}"
     );
 }
+
+#[test]
+fn material_you_is_independent_of_brightness_and_does_not_replace_manual_colors() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(
+        &path,
+        br##"{"appearance":{"theme":"auto","accentColor":"#147ABC"}}"##,
+    )
+    .unwrap();
+    let mut store = ConfigStore::open(&path).unwrap();
+    let mut draft = store.data().clone();
+    assert!(!draft.appearance.material_you);
+    assert!(draft.appearance.material_image.is_empty());
+    draft.appearance.material_you = true;
+    draft.appearance.material_image = "/Картинки/Вода и лёд.webp".to_owned();
+    for mode in ["auto", "dark", "light"] {
+        draft.appearance.theme = mode.to_owned();
+        store.save(&draft).unwrap();
+        let other = ConfigStore::open(&path).unwrap();
+        assert!(other.data().appearance == draft.appearance);
+        assert_eq!(other.data().appearance.accent_color, "#147ABC");
+    }
+    store.reset_dev().unwrap();
+    assert!(store.data().appearance.material_you);
+    store.reset_general().unwrap();
+    assert!(!store.data().appearance.material_you);
+    assert!(store.data().appearance.material_image.is_empty());
+}

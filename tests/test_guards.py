@@ -55,7 +55,11 @@ class Guards(unittest.TestCase):
             self.assertEqual(original.strip(), shown.strip())
             self.assertNotIn(number.strip(), seen)
             seen.add(number.strip())
-        self.assertEqual(len(seen), 206)
+        expected = set(range(1, 207)) | set(range(9000, 9014)) | set(range(9100, 9137))
+        self.assertEqual({int(code) for code in seen}, expected)
+        russian = (i18n.FOLDER / "Russian.ini").read_text(encoding="utf-8-sig")
+        codes = [int(line.split("=", 1)[0]) for line in russian.splitlines() if line[:1].isdigit()]
+        self.assertCountEqual(codes, expected)
 
     def test_system_locale_and_format_fields_preserve_translation_safety(self):
         with patch.dict(os.environ, {"LANGUAGE": "de:ru-RU", "LC_ALL": "en_US.UTF-8"}):

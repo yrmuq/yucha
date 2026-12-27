@@ -134,6 +134,9 @@ pub fn port_number(text: &str) -> Option<u16> {
 #[serde(rename_all = "camelCase")]
 pub struct Appearance {
     pub theme: String,
+    pub material_you: bool,
+    /// An empty path follows the desktop wallpaper.
+    pub material_image: String,
     pub chat_color: String,
     pub accent_color: String,
     pub accent_color2: String,
@@ -180,6 +183,8 @@ impl Appearance {
             .unwrap_or(720);
         Self {
             theme,
+            material_you: flag(fields.remove("materialYou"), false),
+            material_image: text(fields.remove("materialImage"), ""),
             chat_color: color(fields.remove("chatColor"), "#F4F1EA"),
             accent_color: color(fields.remove("accentColor"), "#9A3A52"),
             accent_color2: color(fields.remove("accentColor2"), "#1F6A8A"),

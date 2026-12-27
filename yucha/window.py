@@ -2782,7 +2782,7 @@ class SettingsDialog(QDialog):
         self._keep_side(theme_form)
         self._name_forms.append(theme_form)
         self.theme = QComboBox()
-        self.theme.addItem(tr(57), "auto")
+        self.theme.addItem(tr(143), "auto")
         self.theme.addItem(tr(23), "dark")
         self.theme.addItem(tr(24), "light")
         current = appearance.get("theme") or "auto"
@@ -4234,7 +4234,7 @@ class SettingsDialog(QDialog):
         for label, number in self._tr_rows:
             label.setText(tr(number))
         for combo, labels in (
-            (self.theme, {"auto": 57, "dark": 23, "light": 24}),
+            (self.theme, {"auto": 143, "dark": 23, "light": 24}),
             (self.style_pick, {"classic": 72, "modern": 73}),
             (self.overlay, {"horizontal": 36, "vertical": 37}),
             (self.main_panel, {"right": 116, "left": 117}),
