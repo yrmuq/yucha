@@ -25,53 +25,139 @@ pub(super) struct Desktop {
 pub(super) struct Reader {
     bus: Option<(Runtime, Connection)>,
     config: Option<PathBuf>,
+    state: Option<PathBuf>,
+    data_dirs: Vec<PathBuf>,
     plasma: bool,
+}
+
+// In Flatpak these XDG variables describe the app's private directories.
+// Only the existing read-only host mounts can supply the desktop settings.
+fn xdg_home(name: &str, fallback: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|_| env::var_os("FLATPAK_ID").is_none())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(fallback)))
 }
 
 impl Reader {
     pub fn new() -> Self {
-        let config = env::var_os("XDG_CONFIG_HOME")
-            .filter(|_| env::var_os("FLATPAK_ID").is_none())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")));
+        let config = xdg_home("XDG_CONFIG_HOME", ".config");
         let plasma = env::var("XDG_CURRENT_DESKTOP").map_or_else(
             |_| {
                 config
                     .as_ref()
                     .is_some_and(|p| p.join("kdeglobals").is_file() || p.join(APPLETS).is_file())
             },
-            |v| v.split(':').any(|s| s.eq_ignore_ascii_case("KDE")),
+            |v| {
+                v.split(':')
+                    .any(|s| s.eq_ignore_ascii_case("KDE") || s.eq_ignore_ascii_case("Plasma"))
+            },
         ) || env::var_os("KDE_FULL_SESSION").is_some();
+        let home = xdg_home("XDG_DATA_HOME", ".local/share");
+        let system = env::var_os("XDG_DATA_DIRS")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         Self {
             bus: connect(),
             config,
+            state: xdg_home("XDG_STATE_HOME", ".local/state"),
+            data_dirs: home
+                .into_iter()
+                .chain(env::split_paths(&system).filter(|p| p.is_absolute()))
+                .collect(),
             plasma,
         }
     }
 
     pub fn read(&self, image: bool) -> Desktop {
         let mut state = match &self.bus {
-            Some((rt, bus)) => rt.block_on(query(bus, self.plasma, image)),
+            Some((rt, bus)) => rt.block_on(portal(bus, image && !self.plasma)),
             None => Desktop::default(),
         };
-        if self.plasma
-            && let Some(base) = &self.config
-        {
-            if state.dark.is_none() || (image && state.accent.is_none()) {
-                state.merge_globals(&read(base, "kdeglobals"));
-            }
-            if image && state.wallpaper.is_none() {
-                let activity = read(base, "kactivitymanagerdrc");
-                let current = key(&activity, "main", "currentActivity");
-                state.wallpaper = plasma_image(&read(base, APPLETS), current);
-            }
+        if !self.plasma {
+            return state;
         }
-        if let Some(path) = state.wallpaper.as_ref().filter(|p| p.is_dir()) {
-            state.wallpaper = package_image(path, state.dark == Some(true));
+        let config = |name| {
+            self.config
+                .as_deref()
+                .map(|base| read(base, name))
+                .unwrap_or_default()
+        };
+        let globals = config("kdeglobals");
+        let use_system_accent = state.merge_globals(&globals);
+        if image && !use_system_accent {
+            let current = self
+                .bus
+                .as_ref()
+                .and_then(|(rt, bus)| rt.block_on(plasma_wallpaper(bus)));
+            let dark = state.dark == Some(true);
+            state.wallpaper = current
+                .as_deref()
+                .and_then(|v| self.wallpaper(v, dark))
+                .or_else(|| {
+                    // Recent Activity Manager versions moved currentActivity out of config.
+                    let state = self
+                        .state
+                        .as_deref()
+                        .map(|dir| read(dir, "kactivitymanagerdstaterc"))
+                        .unwrap_or_default();
+                    let legacy = config("kactivitymanagerdrc");
+                    let current = key(&state, "main", "currentActivity")
+                        .or_else(|| key(&legacy, "main", "currentActivity"))
+                        .filter(|id| !id.is_empty());
+                    let applets = config(APPLETS);
+                    match plasma_image(&applets, current) {
+                        Wallpaper::Image(value) => self.wallpaper(value, dark),
+                        Wallpaper::Default => self.default_wallpaper(&globals, dark),
+                        Wallpaper::Other => None,
+                    }
+                });
         }
         state
     }
+
+    fn default_wallpaper(&self, globals: &str, dark: bool) -> Option<PathBuf> {
+        let theme = key(globals, "KDE", "LookAndFeelPackage")
+            .filter(|name| package_name(name))
+            .unwrap_or("org.kde.breeze.desktop");
+        self.data_dirs
+            .iter()
+            .find_map(|dir| {
+                let folder = dir.join("plasma/look-and-feel").join(theme);
+                let defaults = read(&folder, "contents/defaults");
+                self.wallpaper(key(&defaults, "Wallpaper", "Image")?, dark)
+            })
+            .or_else(|| self.wallpaper("Next", dark))
+    }
+
+    fn wallpaper(&self, value: &str, dark: bool) -> Option<PathBuf> {
+        // Plasma can pin the wallpaper to a different variant from the UI.
+        // Split before percent-decoding so an encoded '#' remains in the filename.
+        let (source, dark) = match value.rsplit_once('#') {
+            Some((src, "dark")) => (src, true),
+            Some((src, "light")) => (src, false),
+            Some((src, "day-night")) => (src, dark),
+            _ => (value, dark),
+        };
+        let path = if package_name(source) {
+            self.data_dirs
+                .iter()
+                .map(|dir| dir.join("wallpapers").join(source))
+                .find(|path| path.is_dir())?
+        } else {
+            local_image(source)?
+        };
+        if path.is_dir() {
+            package_image(&path, dark)
+        } else {
+            path.is_file().then_some(path)
+        }
+    }
+}
+
+fn package_name(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', ':'])
 }
 
 fn connect() -> Option<(Runtime, Connection)> {
@@ -91,10 +177,10 @@ fn connect() -> Option<(Runtime, Connection)> {
 
 type Dict = HashMap<String, OwnedVariant>;
 
-async fn query(bus: &Connection, plasma: bool, image: bool) -> Desktop {
+async fn portal(bus: &Connection, image: bool) -> Desktop {
     let mut state = Desktop::default();
     let mut groups = vec!["org.freedesktop.appearance"];
-    if image && !plasma {
+    if image {
         groups.push("org.gnome.desktop.background");
     }
     if let Ok(msg) = bus
@@ -142,25 +228,24 @@ async fn query(bus: &Connection, plasma: bool, image: bool) -> Desktop {
             .or_else(|| uri("picture-uri"));
         }
     }
-    if image
-        && plasma
-        && let Ok(msg) = bus
-            .call_method(
-                Some("org.kde.plasmashell"),
-                "/PlasmaShell",
-                Some("org.kde.PlasmaShell"),
-                "wallpaper",
-                &(0_u32,),
-            )
-            .await
-        && let Ok(config) = msg.body().deserialize::<Dict>()
-    {
-        state.wallpaper = config
-            .get("Image")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .and_then(local_image);
-    }
     state
+}
+
+async fn plasma_wallpaper(bus: &Connection) -> Option<String> {
+    let msg = bus
+        .call_method(
+            Some("org.kde.plasmashell"),
+            "/PlasmaShell",
+            Some("org.kde.PlasmaShell"),
+            "wallpaper",
+            &(0_u32,),
+        )
+        .await
+        .ok()?;
+    let config = msg.body().deserialize::<Dict>().ok()?;
+    <&str>::try_from(config.get("Image")?)
+        .ok()
+        .map(str::to_owned)
 }
 
 fn local_image(value: &str) -> Option<PathBuf> {
@@ -233,58 +318,129 @@ fn key<'a>(data: &'a str, group: &str, name: &str) -> Option<&'a str> {
 }
 
 fn rgb(text: &str) -> Option<Rgb> {
-    if text.starts_with('#') {
-        return text.parse().ok();
+    if let Some(hex) = text.strip_prefix('#') {
+        return match hex.len() {
+            8 if hex.is_ascii() && !hex.starts_with("00") => hex[2..].parse().ok(),
+            6 => hex.parse().ok(),
+            3 => hex
+                .parse::<Rgb>()
+                .ok()
+                .map(|c| Rgb::new(c.red * 17, c.green * 17, c.blue * 17)),
+            _ => None,
+        };
     }
     let mut c = text.split(',');
     let mut component = || c.next()?.trim().parse::<u8>().ok();
-    Some(Rgb::new(component()?, component()?, component()?))
+    let rgb = Rgb::new(component()?, component()?, component()?);
+    // KDE stores the disabled accent as transparent black.
+    (component() != Some(0)).then_some(rgb)
 }
 
 impl Desktop {
-    fn merge_globals(&mut self, data: &str) {
-        self.dark = self.dark.or_else(|| {
-            key(data, "Colors:Window", "BackgroundNormal")
-                .and_then(rgb)
-                .map(|c| c.as_lstar() < 50.0)
-                .or_else(|| {
-                    key(data, "General", "ColorScheme")
-                        .map(|s| s.to_ascii_lowercase().contains("dark"))
-                })
-        });
-        self.accent = self.accent.or_else(|| {
-            key(data, "General", "AccentColor")
-                .and_then(rgb)
-                .or_else(|| key(data, "Colors:Selection", "BackgroundNormal").and_then(rgb))
-        });
+    /// True if KDE already supplied the wallpaper seed or a Material You primary.
+    fn merge_globals(&mut self, data: &str) -> bool {
+        let general = |name| key(data, "General", name);
+        let scheme = general("ColorScheme")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        self.dark = key(data, "Colors:Window", "BackgroundNormal")
+            .and_then(rgb)
+            // Same qGray threshold as xdg-desktop-portal-kde.
+            .map(|c| (11 * c.red as u16 + 16 * c.green as u16 + 5 * c.blue as u16) / 32 < 192)
+            .or_else(|| scheme.contains("dark").then_some(true))
+            .or_else(|| scheme.contains("light").then_some(false))
+            .or(self.dark);
+        let selection = key(data, "Colors:Selection", "BackgroundNormal").and_then(rgb);
+        let accent = general("AccentColor").and_then(rgb);
+        let wallpaper_accent = general("accentColorFromWallpaper")
+            .or_else(|| general("AccentColorFromWallpaper"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let material = scheme.starts_with("materialyou") || scheme.starts_with("material you");
+        self.accent = if material {
+            selection.or(accent).or(self.accent)
+        } else {
+            accent.or(self.accent).or(selection)
+        };
+        (material && self.accent.is_some()) || (wallpaper_accent && accent.is_some())
     }
 }
 
-fn plasma_image(data: &str, activity: Option<&str>) -> Option<PathBuf> {
-    entries(data).find_map(|(group, kind, value)| {
-        let (parent, plugin) = group.split_once("][Wallpaper][")?;
-        let plugin = plugin.strip_suffix("][General")?;
-        if kind != "Image"
-            || !parent.starts_with("Containments][")
-            || parent.contains("][Applets][")
-        {
-            return None;
+enum Wallpaper<'a> {
+    Image(&'a str),
+    Default,
+    Other,
+}
+
+fn plasma_image<'a>(data: &'a str, activity: Option<&str>) -> Wallpaper<'a> {
+    #[derive(Default)]
+    struct Containment<'a> {
+        activity: Option<&'a str>,
+        screen: Option<&'a str>,
+        plugin: Option<&'a str>,
+        images: Vec<(&'a str, &'a str)>,
+    }
+
+    // A containment retains configuration for previously used plugins. Resolve
+    // the activity and primary screen before considering any saved Image key.
+    let mut desktops = std::collections::BTreeMap::<_, Containment>::new();
+    for (group, kind, value) in entries(data) {
+        let Some(group) = group.strip_prefix("Containments][") else {
+            continue;
+        };
+        let (id, suffix) = group.split_once("][").unwrap_or((group, ""));
+        let desktop = desktops.entry(id).or_default();
+        match (suffix, kind) {
+            ("", "activityId") if !value.is_empty() => desktop.activity = Some(value),
+            ("", "lastScreen") => desktop.screen = Some(value),
+            ("", "wallpaperplugin") => desktop.plugin = Some(value),
+            (group, "Image") => {
+                if let Some(plugin) = group
+                    .strip_prefix("Wallpaper][")
+                    .and_then(|s| s.strip_suffix("][General"))
+                {
+                    desktop.images.push((plugin, value));
+                }
+            }
+            _ => {}
         }
-        if key(data, parent, "wallpaperplugin").is_some_and(|p| p != plugin)
-            || key(data, parent, "lastScreen").is_some_and(|s| s != "0")
-            || activity.is_some_and(|id| {
-                key(data, parent, "activityId").is_some_and(|v| !v.is_empty() && v != id)
-            })
-        {
-            return None;
-        }
-        local_image(value)
-    })
+    }
+    let current = desktops
+        .into_values()
+        .filter(|d| d.plugin.is_some() || !d.images.is_empty())
+        .filter(|d| d.screen.is_none_or(|s| s == "0"))
+        .filter(|d| d.activity.zip(activity).is_none_or(|(a, b)| a == b))
+        .max_by_key(|d| {
+            (
+                activity.is_some() && d.activity == activity,
+                d.screen == Some("0"),
+            )
+        });
+    let Some(current) = current else {
+        return Wallpaper::Default;
+    };
+    let plugin = current.plugin.unwrap_or("org.kde.image");
+    match current.images.into_iter().find(|(p, _)| *p == plugin) {
+        Some((_, value)) if !value.is_empty() => Wallpaper::Image(value),
+        _ if plugin == "org.kde.image" => Wallpaper::Default,
+        _ => Wallpaper::Other,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::{Cache, Pair};
+
+    fn plasma(base: &Path) -> Reader {
+        Reader {
+            bus: None,
+            config: Some(base.to_path_buf()),
+            state: Some(base.to_path_buf()),
+            data_dirs: vec![base.to_path_buf()],
+            plasma: true,
+        }
+    }
+
     #[test]
     fn plasma_uses_active_plugin_primary_monitor_and_current_activity() {
         let config = "[Containments][9]
@@ -295,6 +451,8 @@ Image=file:///second.png
 activityId=wrong
 [Containments][10][Wallpaper][org.kde.image][General]
 Image=/inactive.png
+[Containments][1][Wallpaper][org.kde.image][General]
+Image=/stale.png
 [Containments][11]
 lastScreen=0
 activityId=current
@@ -303,8 +461,11 @@ wallpaperplugin=org.kde.image
 Image=/unused.png
 [Containments][11][Wallpaper][org.kde.image][General]
 Image[$e]=file:///home/user/my%20photo%231.png";
+        let Wallpaper::Image(uri) = plasma_image(config, Some("current")) else {
+            panic!("no active wallpaper")
+        };
         assert_eq!(
-            plasma_image(config, Some("current")),
+            local_image(uri),
             Some(PathBuf::from("/home/user/my photo#1.png"))
         );
         assert!(local_image("file://remote.invalid/file").is_none());
@@ -312,14 +473,139 @@ Image[$e]=file:///home/user/my%20photo%231.png";
     }
 
     #[test]
+    fn kde_material_and_wallpaper_accent_follow_changes_without_resampling() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let reader = plasma(base);
+        let path = base.join("manual.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([7, 45, 202]))
+            .save(&path)
+            .unwrap();
+        fs::write(
+            base.join(APPLETS),
+            format!(
+                "[Containments][8][Wallpaper][org.kde.image][General]\nImage={}\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+        let mut cache = Cache::default();
+        let manual = cache
+            .read(path.to_str(), reader.read(true))
+            .material
+            .unwrap()
+            .unwrap();
+        for (settings, dark, seed) in [
+            (
+                "ColorScheme=MaterialYouDark2\nAccentColor=0,0,0,0\n[Colors:Selection]\nBackgroundNormal=218,130,84",
+                true,
+                Rgb::new(218, 130, 84),
+            ),
+            (
+                "ColorScheme=MaterialYouLight\n[Colors:Selection]\nBackgroundNormal=#226048",
+                false,
+                Rgb::new(34, 96, 72),
+            ),
+            (
+                "ColorScheme=BreezeDark\naccentColorFromWallpaper=true\nAccentColor=237,40,78",
+                true,
+                Rgb::new(237, 40, 78),
+            ),
+        ] {
+            let globals = format!("[General]\n{settings}\n");
+            let mut portal = Desktop {
+                dark: Some(!dark),
+                accent: Some(Rgb::new(45, 54, 255)),
+                ..Desktop::default()
+            };
+            assert!(portal.merge_globals(&globals));
+            assert_eq!(portal.dark, Some(dark));
+            assert_eq!(portal.accent, Some(seed));
+            fs::write(base.join("kdeglobals"), globals).unwrap();
+            let state = cache.read(Some(""), reader.read(true));
+            assert_eq!(state.dark, Some(dark));
+            assert_eq!(state.material, Some(Ok(Pair::from_seed(seed))));
+            assert_eq!(
+                cache.read(path.to_str(), reader.read(true)).material,
+                Some(Ok(manual))
+            );
+        }
+        fs::write(
+            base.join("kdeglobals"),
+            "[General]\nColorScheme=BreezeLight\nAccentColor=18,210,90\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cache.read(Some(""), reader.read(true)).material,
+            Some(Ok(manual))
+        );
+    }
+
+    #[test]
+    fn plasma_uses_current_activity_and_pinned_package_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let reader = plasma(base);
+        let package = base.join("wallpapers/Forest");
+        let make = |name| {
+            let file = package.join("contents").join(name).join("1920x1080.png");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, []).unwrap();
+            file
+        };
+        let day = make("images");
+        let night = make("images_dark");
+        let defaults = base.join("plasma/look-and-feel/test/contents");
+        fs::create_dir_all(&defaults).unwrap();
+        fs::write(defaults.join("defaults"), "[Wallpaper]\nImage=Forest\n").unwrap();
+        fs::write(
+            base.join("kdeglobals"),
+            "[KDE]\nLookAndFeelPackage=test\n[General]\nColorScheme=BreezeLight\n",
+        )
+        .unwrap();
+        assert_eq!(reader.read(true).wallpaper.as_ref(), Some(&day));
+        let applets = format!(
+            "[Containments][1]
+lastScreen=0
+activityId=work
+[Containments][1][Wallpaper][org.kde.image][General]
+Image=Forest#dark
+[Containments][2]
+lastScreen=0
+activityId=home
+wallpaperplugin=org.kde.slideshow
+[Containments][2][Wallpaper][org.kde.slideshow][General]
+Image={}#light",
+            Url::from_directory_path(&package).unwrap()
+        );
+        fs::write(base.join(APPLETS), applets).unwrap();
+        fs::write(
+            base.join("kactivitymanagerdrc"),
+            "[main]\ncurrentActivity=work\n",
+        )
+        .unwrap();
+        assert_eq!(reader.read(true).wallpaper, Some(night));
+        fs::write(
+            base.join("kdeglobals"),
+            "[General]\nColorScheme=BreezeDark\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("kactivitymanagerdstaterc"),
+            "[main]\ncurrentActivity=home\n",
+        )
+        .unwrap();
+        let state = reader.read(true);
+        assert_eq!(state.wallpaper, Some(day));
+        assert_eq!(state.dark, Some(true));
+        assert!(reader.wallpaper("../wallpapers/Forest", false).is_none());
+    }
+
+    #[test]
     fn kde_settings_and_wallpaper_packages_track_the_desktop_lightness() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let reader = Reader {
-            bus: None,
-            config: Some(base.to_path_buf()),
-            plasma: true,
-        };
+        let reader = plasma(base);
         let package = |folder| base.join("contents").join(folder).join("1920x1080.png");
         for folder in ["images", "images_dark"] {
             fs::create_dir_all(package(folder).parent().unwrap()).unwrap();

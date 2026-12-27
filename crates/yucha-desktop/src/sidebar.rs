@@ -7,7 +7,6 @@ use crate::{
     icons, motion,
     overlay::person,
     palette::Palette,
-    room::Session,
 };
 use egui::{
     Align2, CursorIcon, FontId, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2,
@@ -126,9 +125,7 @@ impl App {
         } else {
             self.lang.tr(16).into_owned()
         };
-        let moved = self.motion.panel_pos.is_some();
-        let tools = if moved { 112. } else { 75. };
-        let label = Rect::from_min_max(pos2(x, y), pos2(end - tools, y + 48.));
+        let label = Rect::from_min_max(pos2(x, y), pos2(end - 40., y + 48.));
         text(
             ui,
             Rect::from_min_size(label.min, vec2(label.width(), 24.)),
@@ -184,31 +181,18 @@ impl App {
         } else {
             CursorIcon::PointingHand
         };
+        if self.motion.panel_pos.is_some() {
+            action.context_menu(|ui| {
+                if ui.button(self.lang.tr(114).as_ref()).clicked() {
+                    self.motion.panel_pos = None;
+                    ui.close();
+                }
+            });
+        }
         action
             .on_hover_cursor(cursor)
             .on_hover_text(self.lang.tr(16));
-        if moved && tool(ui, c, pos2(end - 94., y + 22.), "home", &self.lang.tr(114)).clicked() {
-            self.motion.panel_pos = None;
-        }
         let linked = self.session.connected || self.session.connecting;
-        if tool(
-            ui,
-            c,
-            pos2(end - 56., y + 22.),
-            if linked { "minus" } else { "rotate-ccw" },
-            &self.lang.tr(if linked { 9130 } else { 21 }),
-        )
-        .clicked()
-        {
-            if linked {
-                self.session = Session::default();
-                self.chat.clear();
-            } else if self.store.data().connection.configured() {
-                self.connect();
-            } else {
-                self.dialog.room(self.store.data());
-            }
-        }
         if tool(
             ui,
             c,

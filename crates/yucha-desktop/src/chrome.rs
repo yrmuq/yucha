@@ -354,7 +354,7 @@ impl App {
                 header.disable();
             }
             header.set_opacity(bars);
-            self.header(&mut header, c);
+            self.header(&header, c);
         } else if !visible {
             ctx.set_cursor_icon(CursorIcon::None);
         }
@@ -396,8 +396,8 @@ impl App {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, c: Palette) {
-        let ctx = &ui.ctx().clone();
+    fn header(&self, ui: &Ui, c: Palette) {
+        let ctx = ui.ctx();
         let r = ui.max_rect();
         let y = r.top() + 44.;
         let tools = Rect::from_center_size(pos2(r.right() - 89., y), vec2(130., 44.));
@@ -432,7 +432,6 @@ impl App {
             }
         }
         let x = r.left() + 25.;
-        let edge = tools.left() - 10.;
         let video = self.player.loaded && !self.pip;
         let fg = if video { C::WHITE } else { c.text };
         let logo = Rect::from_center_size(pos2(x + 18., y), vec2(38., 38.));
@@ -444,7 +443,7 @@ impl App {
         );
         let title = self.queue.current().map_or("", |entry| entry.name.as_str());
         let brand = Rect::from_min_max(pos2(x + 41., y - 17.), pos2(x + 149., y + 17.));
-        let name = Rect::from_min_max(pos2(x + 164., y - 17.), pos2(edge - 201., y + 17.));
+        let name = Rect::from_min_max(pos2(x + 164., y - 17.), pos2(header.right(), y + 17.));
         if video {
             for area in [brand, name] {
                 text(
@@ -468,49 +467,6 @@ impl App {
                 Stroke::new(1., fg.gamma_multiply(0.5)),
             );
             text(ui, name, title, 19., fg);
-        }
-        let reveal =
-            !video || handle.hovered() || ctx.pointer_hover_pos().is_some_and(|p| p.y < 78.);
-        let slide = motion::ease(ctx, ui.scope_id().with("extra-tools"), reveal, 0.125);
-        if slide > 0. {
-            let mut tools_ui = ui.new_child(UiBuilder::new().id_salt("extra-tools"));
-            if !reveal {
-                tools_ui.disable();
-            }
-            tools_ui.set_opacity(ui.opacity() * slide);
-            let ui = &tools_ui;
-            let count = if self.player.loaded { 5. } else { 3. };
-            card(
-                ui,
-                Rect::from_min_max(pos2(edge - count * 38. - 6., y - 22.), pos2(edge, y + 22.)),
-                c,
-                14,
-            );
-            if tool(ui, c, pos2(edge - 22., y), "settings", &self.lang.tr(15)).clicked() {
-                self.dialog.open(self.store.data(), false);
-            }
-            if tool(ui, c, pos2(edge - 60., y), "folder", &self.lang.tr(118)).clicked() {
-                self.choose(ctx, false);
-            }
-            if tool(ui, c, pos2(edge - 98., y), "link", &self.lang.tr(119)).clicked() {
-                self.add_link();
-            }
-            if self.player.loaded
-                && tool(ui, c, pos2(edge - 136., y), "pip", &self.lang.tr(159)).clicked()
-            {
-                self.pip = !self.pip;
-            }
-            if self.player.loaded {
-                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                let (glyph, id) = if full {
-                    ("restore", 9206)
-                } else {
-                    ("fullscreen", 9205)
-                };
-                if tool(ui, c, pos2(edge - 174., y), glyph, &self.lang.tr(id)).clicked() {
-                    fullscreen(ctx);
-                }
-            }
         }
     }
 

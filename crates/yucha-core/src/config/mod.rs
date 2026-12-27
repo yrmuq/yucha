@@ -4,6 +4,7 @@
 //! Read the same config.json as the Python client. Keep edit previews separate from committed data.
 
 mod dev;
+mod rooms;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -79,6 +80,8 @@ fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
 #[derive(Clone, PartialEq, Serialize, Default)]
 pub struct Settings {
     pub connection: Connection,
+    #[serde(rename = "savedRooms", skip_serializing_if = "Vec::is_empty")]
+    saved_rooms: Vec<Connection>,
     pub appearance: Appearance,
     #[serde(flatten)]
     extra: Fields,
@@ -296,9 +299,13 @@ impl Settings {
             Some(Value::Object(map)) => map,
             _ => Fields::new(),
         };
+        let connection = Connection::from_fields(section("connection"));
+        let appearance = Appearance::from_fields(section("appearance"));
+        let saved_rooms = rooms::read(root.remove("savedRooms"), &connection)?;
         Ok(Self {
-            connection: Connection::from_fields(section("connection")),
-            appearance: Appearance::from_fields(section("appearance")),
+            connection,
+            saved_rooms,
+            appearance,
             extra: root,
         })
     }

@@ -59,4 +59,6 @@
 | YUCHA-9308 | Yucha cannot read the proxy settings. Save a valid profile before connecting. |
 | YUCHA-9309 | Invalid proxy address or configuration. |
 | YUCHA-9310 | The selected proxy is unavailable. Yucha blocks the requested connection. |
+| YUCHA-9410 | Another saved profile already has the same server, port, username and room. |
+| YUCHA-9411 | The server did not confirm the new session or room switch within 20 seconds. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

@@ -11,7 +11,7 @@
 > [!NOTE]
 > AppImage and Flatpak builds from this branch run the Rust desktop. Development builds use a separate profile. You can try them alongside your stable player without changing its settings or room.
 >
-> yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving the `Room` connection. Both Reset buttons save immediately; `Cancel` does not undo a reset.
+> yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving saved rooms. Both Reset buttons save immediately. `Cancel` does not undo a reset.
 
 ---
 
@@ -39,7 +39,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Persistent appearance settings, system/light/dark themes, and system or manual interface language selection.
 - Desktop notifications for background chat and sleep inhibition during playback.
-- Toggle animations in General and Material You in Theme. Use the KDE wallpaper or your own image with System, Light or Dark mode.
+- Toggle animations in General and Material You in Theme. System, Light and Dark modes can use the Plasma Material You colors, the desktop wallpaper or your own image. Drop an image on the Theme tab to override the desktop colors.
 
 ---
 
@@ -48,7 +48,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 
 | Input | Action |
 | --- | --- |
-| `Drag & Drop` / `Open With` / playlist `+` | Add local media. The first item opens paused; later additions leave playback unchanged. |
+| `Drag & Drop` / `Open With` / playlist `+` | Add local media on Wayland or X11. The first item opens paused. Later additions leave playback unchanged. |
 | `Ctrl+L` / playlist link icon | Add a YouTube video. |
 | Share icon | Send the current YouTube link to the room. Incoming links open paused in an empty playlist and leave existing playback unchanged. |
 | `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
@@ -63,11 +63,15 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | `Enter` | Open chat; send the message on the next press. |
 | Tracks icon / quality label | Choose audio language, subtitles, or YouTube quality. |
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
+| `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
+| `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
 | `Settings` → `Room` → `Connect YouTube` | Select a Netscape cookies file for the optional yt-dlp fallback. `Remove session` deletes the private copy. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
 | Fullscreen screen edge | Toggle the side panel. |
 
 Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. YouTube session import does not verify access to a particular video. If YouTube reports that the saved session has expired or was rejected, import cookies again through `Connect YouTube`. Imported cookies and saved configuration use `0600` permissions.
+
+Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the side panel header to open Room or right-click it to reset the panel position after dragging.
 
 If a file manager cannot pass a dropped file to Flatpak, open it with `Ctrl+O` using the system file picker.
 

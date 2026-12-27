@@ -11,11 +11,11 @@
 - Open the first added playlist item paused. Later additions, including links shared by room participants, must leave current playback unchanged.
 - If an enabled proxy fails, block YouTube and update requests to avoid silently switching to a direct connection. Apply this to Syncplay only when room traffic is routed through that proxy.
 - In a connected room, Space marks an unready user ready without directly toggling playback; once ready, Space toggles playback.
-- Preserve room credentials when resetting general settings; both Reset buttons save immediately and Cancel does not undo them.
+- Preserve all saved rooms when resetting general settings. Room changes and resets save independently of appearance previews. Wait for server confirmation before changing the startup room. Disconnect keeps the profile and disables auto-join.
 - Save only explicit Dev overrides; opening Dev must not seed its defaults, and resetting Dev clears its overrides and advanced synchronization switches while preserving ordinary appearance settings.
-- Preserve manual side-panel placement until its reset arrow is used, dragging is disabled, or the app restarts; movement must respect the bottom controls.
+- Preserve manual side-panel placement until reset from the header context menu, dragging is disabled, or the app restarts. Movement must respect the bottom controls.
 - Detach the same video widget into a separate frameless Picture-in-Picture window; keep the main window usable, preserve playback and room connection, and show its controls immediately on return.
-- Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. A custom image takes precedence over wallpaper changes.
+- Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. Prefer a custom image, then Plasma's Material You or wallpaper accent, then the active wallpaper.
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.

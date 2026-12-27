@@ -6,9 +6,11 @@
 mod bar;
 mod chrome;
 mod desktop;
+mod drop_files;
 mod engine;
 mod icons;
 mod instance;
+mod join;
 mod motion;
 mod network;
 mod overlay;
@@ -134,12 +136,14 @@ struct App {
     video: videos::Video,
     services: services::Services,
     instance: instance::Instance,
+    drops: drop_files::Drops,
     store: ConfigStore,
     lang: Catalog,
     language: String,
     theme: ThemeWatcher,
     dialog: Dialog,
     session: Session,
+    joining: join::Joining,
     player: Player,
     queue: Playlist,
     logo: egui::TextureHandle,
@@ -178,6 +182,7 @@ impl App {
             video: videos::Video::new(ctx),
             services: services::Services::new(),
             instance,
+            drops: drop_files::Drops::default(),
             language: a.language.clone(),
             lang: Catalog::bundled(&a.language),
             panel_width: a.panel_width.into(),
@@ -185,6 +190,7 @@ impl App {
             theme: ThemeWatcher::new(),
             player: Player::new(ctx),
             session: Session::default(),
+            joining: join::Joining::default(),
             queue: Playlist::default(),
             store,
             logo: ctx.load_texture("yucha", texture, Default::default()),
@@ -267,18 +273,16 @@ impl App {
             self.session.warn(&self.lang, 9132);
         }
     }
-    fn file_events(&mut self, ctx: &Context) {
-        let mut files = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_owned())
-                .collect::<Vec<_>>()
-        });
+    fn file_events(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let mut image = self.dialog.theme_open();
-        if self.modal_open() && !image {
-            files.clear();
-        }
+        let mut files = match self.drops.poll(ctx, frame, image) {
+            _ if self.modal_open() && !image => Vec::new(),
+            Ok(files) => files,
+            Err(message) => {
+                self.session.warn(&self.lang, message);
+                Vec::new()
+            }
+        };
         if let Some(picker) = &self.picker {
             match picker.result.try_recv() {
                 Ok(picked) => {
@@ -482,6 +486,7 @@ impl App {
             let Some(event) = self.session.client.as_ref().and_then(|c| c.try_recv().ok()) else {
                 break;
             };
+            self.observe_join(&event);
             if let Event::Chat { ref user, ref text } = event
                 && user != &self.session.name
                 && !ctx.input(|i| i.focused)
@@ -604,7 +609,7 @@ impl App {
         }
     }
 
-    fn save_settings(&mut self, mut data: Settings, force: bool) {
+    fn save_settings(&mut self, mut data: Settings) {
         let previous = &self.store.data().appearance;
         let a = &mut data.appearance;
         if !a.material_image.is_empty()
@@ -617,21 +622,12 @@ impl App {
             }
             a.material_image.clone_from(&previous.material_image);
         }
-        let connect = force || data.connection != self.store.data().connection;
         if self.store.save(&data).is_err() {
             self.dialog.retry(data, true);
             return;
         }
-        if connect {
-            if data.connection.configured() {
-                self.connect();
-            } else {
-                self.session = Session::default();
-            }
-        } else {
-            self.session
-                .send(Command::Update(data.sync_options()), &self.lang);
-        }
+        self.session
+            .send(Command::Update(data.sync_options()), &self.lang);
         self.panel_width = data.appearance.panel_width.into();
         if self.player.loaded
             && let Err(e) = self.player.subtitles(&data.appearance)
@@ -645,10 +641,11 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.file_events(&ctx);
+        self.file_events(&ctx, frame);
         self.events(&ctx);
+        self.poll_join(&ctx);
         self.keys(&ctx);
         let a = &self
             .dialog
@@ -672,13 +669,17 @@ impl eframe::App for App {
             };
             format!("{} · YUCHA-{code}", self.lang.tr(code))
         });
-        match self
-            .dialog
-            .show(&ctx, &colors, &self.lang, error.as_deref())
-        {
+        match self.dialog.show(
+            &ctx,
+            &colors,
+            &self.lang,
+            error.as_deref(),
+            &self.session,
+            self.joining.is_open(),
+        ) {
             Some(DialogAction::PickImage) => self.choose(&ctx, true),
-            Some(DialogAction::Save(draft)) => self.save_settings(*draft, false),
-            Some(DialogAction::Connect(draft)) => self.save_settings(*draft, true),
+            Some(DialogAction::Save(draft)) => self.save_settings(*draft),
+            Some(DialogAction::Room(choice)) => self.room_choice(choice),
             Some(DialogAction::Proxy) => self.services.open_proxy(),
             Some(DialogAction::Youtube) => self.pick(&ctx, Pick::Cookies),
             Some(DialogAction::RemoveYoutube) => self.cookies(None),
@@ -698,5 +699,6 @@ impl eframe::App for App {
             None => {}
         }
         self.service_dialogs(&ctx);
+        self.room_editor(&ctx, colors);
     }
 }

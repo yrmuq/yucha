@@ -7,11 +7,9 @@ use egui::Color32;
 use image::{ImageReader, Limits, imageops::FilterType};
 use material_colors::{
     color::Rgb,
-    dynamic_color::Variant,
+    dynamic_color::{DynamicScheme, Platform, SpecVersion, Variant},
     quantize::{Quantizer, QuantizerCelebi},
-    scheme::Scheme,
     score::Score,
-    theme::ThemeBuilder,
 };
 use yucha_core::config::Appearance;
 
@@ -36,9 +34,9 @@ fn color(c: Rgb) -> Color32 {
 impl Palette {
     pub(super) fn standard(appearance: &Appearance, dark: bool) -> Self {
         let tone = |light, night| color(Rgb::from_u32(if dark { night } else { light }));
-        // The legacy defaults are dark swatches. Use the corresponding light tones on dark UI.
+        // Adapt only the built-in swatches. Keep manually chosen colors unchanged.
         let swatch = |value: &str, default: &str, fallback| {
-            if dark && value.eq_ignore_ascii_case(default) {
+            if value.eq_ignore_ascii_case(default) {
                 fallback
             } else {
                 Color32::from_hex(value).unwrap_or(fallback)
@@ -47,18 +45,18 @@ impl Palette {
         let accent = swatch(
             &appearance.accent_color,
             "#9A3A52",
-            tone(0x9a3a52, 0xfa91ad),
+            tone(0x8e304a, 0xfa91ad),
         );
         let linear = egui::Rgba::from(accent);
         let y = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
         Self {
             dark,
-            bg: tone(0xf8f8fc, 0x101118),
-            surface: tone(0xfdfdff, 0x191a23),
-            raised: tone(0xececf2, 0x272832),
-            border: tone(0xd9dae2, 0x393a46),
+            bg: tone(0xd6d9e1, 0x101118),
+            surface: tone(0xdfe2e9, 0x191a23),
+            raised: tone(0xc9cdd7, 0x272832),
+            border: tone(0xa6abba, 0x393a46),
             text: tone(0x191a23, 0xf6f5fa),
-            muted: tone(0x555666, 0xb4b5c3),
+            muted: tone(0x444854, 0xb4b5c3),
             accent,
             on_accent: if y < 0.179 {
                 Color32::WHITE
@@ -68,23 +66,39 @@ impl Palette {
             secondary: swatch(
                 &appearance.accent_color2,
                 "#1F6A8A",
-                tone(0x1f6a8a, 0x8dd4f8),
+                tone(0x185b76, 0x8dd4f8),
             ),
         }
     }
 
-    fn from_scheme(s: &Scheme, dark: bool) -> Self {
+    fn from_scheme(s: DynamicScheme) -> Self {
+        // Use the source's own HCT palettes for softer light surfaces. Lower the
+        // accent tones too so labels remain readable even on the deepest fill.
+        if !s.is_dark {
+            return Self {
+                dark: false,
+                bg: color(s.neutral_palette.tone(86)),
+                surface: color(s.neutral_palette.tone(89)),
+                raised: color(s.neutral_palette.tone(82)),
+                border: color(s.neutral_variant_palette.tone(70)),
+                text: color(s.on_surface()),
+                muted: color(s.on_surface_variant()),
+                accent: color(s.primary_palette.tone(34)),
+                on_accent: color(s.neutral_palette.tone(95)),
+                secondary: color(s.tertiary_palette.tone(34)),
+            };
+        }
         Self {
-            dark,
-            bg: color(s.surface),
-            surface: color(s.surface_container),
-            raised: color(s.surface_container_highest),
-            border: color(s.outline_variant),
-            text: color(s.on_surface),
-            muted: color(s.on_surface_variant),
-            accent: color(s.primary),
-            on_accent: color(s.on_primary),
-            secondary: color(s.tertiary),
+            dark: true,
+            bg: color(s.surface()),
+            surface: color(s.surface_container()),
+            raised: color(s.surface_container_highest()),
+            border: color(s.outline_variant()),
+            text: color(s.on_surface()),
+            muted: color(s.on_surface_variant()),
+            accent: color(s.primary()),
+            on_accent: color(s.on_primary()),
+            secondary: color(s.tertiary()),
         }
     }
 }
@@ -97,15 +111,25 @@ pub(super) struct Pair {
 
 impl Pair {
     pub fn from_seed(seed: Rgb) -> Self {
-        let mut builder = ThemeBuilder::with_source(seed);
         let [r, g, b] = [seed.red, seed.green, seed.blue];
-        if r.max(g).max(b) - r.min(g).min(b) < 6 {
-            builder = builder.variant(Variant::Monochrome);
-        }
-        let schemes = builder.build().schemes;
+        let variant = if r.max(g).max(b) - r.min(g).min(b) < 6 {
+            Variant::Monochrome
+        } else {
+            Variant::TonalSpot
+        };
+        let palette = |dark| {
+            Palette::from_scheme(DynamicScheme::from_spec(
+                seed.into(),
+                variant,
+                dark,
+                None,
+                Platform::Phone,
+                SpecVersion::Spec2021,
+            ))
+        };
         Self {
-            light: Palette::from_scheme(&schemes.light, false),
-            dark: Palette::from_scheme(&schemes.dark, true),
+            light: palette(false),
+            dark: palette(true),
         }
     }
 }

@@ -10,6 +10,9 @@ description = "Native egui desktop player for yucha"
 stable = []
 
 [dependencies]
+raw-window-handle = "=0.6.2"
+wayland-client = { version = "=0.31.15", features = ["system", "dlopen"] }
+x11rb = "=0.13.2"
 base64 = "=0.22.1"
 yucha-core = { path = "../yucha-core" }
 syncplay-client = { path = "../syncplay-client" }

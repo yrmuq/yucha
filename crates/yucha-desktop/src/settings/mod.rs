@@ -4,6 +4,8 @@
 //! Room, playback and live appearance preferences. Cancel drops the entire preview.
 
 mod controls;
+pub(crate) mod rooms;
+mod tabbar;
 
 use crate::{CHANNEL, VERSION, motion, palette::Palette};
 use controls::{Look, View};
@@ -25,7 +27,7 @@ pub enum DialogAction {
     Update,
     Youtube,
     RemoveYoutube,
-    Connect(Box<Settings>),
+    Room(rooms::Choice),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,7 +45,6 @@ pub struct Dialog {
     draft: Option<Settings>,
     closing: Option<Settings>,
     changed_tab: Option<f64>,
-    check_room: bool,
     tab: Tab,
     save_failed: bool,
 }
@@ -51,7 +52,6 @@ pub struct Dialog {
 impl Dialog {
     pub fn open(&mut self, original: &Settings, theme_tab: bool) {
         self.save_failed = false;
-        self.check_room = false;
         self.draft = Some(original.clone());
         self.tab = if theme_tab { Tab::Theme } else { Tab::General };
     }
@@ -67,6 +67,14 @@ impl Dialog {
     pub fn room(&mut self, original: &Settings) {
         self.open(original, false);
         self.tab = Tab::Room;
+    }
+
+    pub fn rooms_saved(&mut self, saved: &Settings) {
+        if let Some(draft) = &mut self.draft {
+            let appearance = std::mem::take(&mut draft.appearance);
+            *draft = saved.clone();
+            draft.appearance = appearance;
+        }
     }
 
     pub fn draft(&self) -> Option<&Settings> {
@@ -93,6 +101,8 @@ impl Dialog {
         palette: &Palette,
         lang: &Catalog,
         error: Option<&str>,
+        session: &crate::room::Session,
+        editing: bool,
     ) -> Option<DialogAction> {
         let open = self.draft.is_some();
         let opacity = motion::ease(ctx, egui::Id::unique("settings-open"), open, 0.145);
@@ -100,7 +110,6 @@ impl Dialog {
             self.closing = None;
         }
         let draft = self.draft.as_mut().or(self.closing.as_mut())?;
-        let mut connect = false;
         let view = View { p: palette, lang };
         let mut action = None;
         let mut save = false;
@@ -119,6 +128,8 @@ impl Dialog {
             });
         let id = egui::Id::unique("settings");
         let area = Modal::default_area(id)
+            // Keep the room editor and proxy dialogs above settings even after rapid reopening.
+            .order(egui::Order::Middle)
             .fade_in(false)
             .anchor(Align2::CENTER_CENTER, vec2(0., (1. - opacity) * 9.));
         let response = Modal::new(id)
@@ -126,7 +137,7 @@ impl Dialog {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(142).gamma_multiply(opacity))
             .show(ctx, |ui| {
-                if !open {
+                if !open || editing {
                     ui.disable();
                 }
                 ui.set_opacity(opacity);
@@ -134,8 +145,7 @@ impl Dialog {
                 let (bounds, _) = ui.allocate_exact_size(size, Sense::hover());
                 let compact = size.x < 530.0 || size.y < 500.0;
                 let pad = if compact { 12.0 } else { 23.0 };
-                let head_h = if compact { 46.0 } else { 64.0 };
-                let tabs_h = if compact { 45.0 } else { 67.0 };
+                let head_h = if compact { 58.0 } else { 74.0 };
                 let foot_h = if compact { 52.0 } else { 74.0 };
                 let inside = bounds.shrink2(vec2(pad, 0.0));
                 let head = inside.with_max_y(inside.top() + head_h);
@@ -144,13 +154,6 @@ impl Dialog {
                     ui.painter()
                         .hline(bounds.x_range(), y, Stroke::new(1.0, palette.border));
                 }
-                ui.painter().text(
-                    head.left_center(),
-                    Align2::LEFT_CENTER,
-                    lang.tr(15),
-                    FontId::proportional(22.0),
-                    palette.text,
-                );
                 let close = Rect::from_center_size(
                     head.right_center() - vec2(15.0, 0.0),
                     Vec2::splat(30.0),
@@ -158,9 +161,7 @@ impl Dialog {
                 if view.button(ui, close, 140, "x", Look::Icon).clicked() {
                     ui.close();
                 }
-                let tabs = inside
-                    .with_min_y(head.bottom())
-                    .with_max_y(head.bottom() + tabs_h);
+                let tabs = head.with_max_x(close.left() - if compact { 8.0 } else { 12.0 });
                 let previous = self.tab;
                 view.tabs(ui, tabs, &mut self.tab, draft.appearance.dev_tab);
                 let now = ctx.input(|i| i.time);
@@ -175,7 +176,9 @@ impl Dialog {
                     ctx.request_repaint();
                 }
                 let t = (1. - progress).powi(3);
-                let body = inside.with_min_y(tabs.bottom()).with_max_y(foot.top());
+                let body = inside
+                    .with_min_y(head.bottom() + if compact { 4.0 } else { 10.0 })
+                    .with_max_y(foot.top());
                 let mut pane = ui.new_child(
                     UiBuilder::new()
                         .max_rect(body.translate(vec2(0., 6. * t)))
@@ -197,9 +200,8 @@ impl Dialog {
                         let a = &mut draft.appearance;
                         match self.tab {
                             Tab::Room => {
-                                view.connection(ui, &mut draft.connection);
-                                if self.check_room && !draft.connection.configured() {
-                                    view.note(ui, lang.tr(46).as_ref());
+                                if let Some(choice) = view.rooms(ui, draft, session) {
+                                    action = Some(DialogAction::Room(choice));
                                 }
                                 if let Some(selected) = view.connections(ui) {
                                     action = Some(selected);
@@ -226,22 +228,6 @@ impl Dialog {
                         vec2(width, 38.0),
                     )
                 };
-                if self.tab == Tab::Room {
-                    let width = (foot.width() - 153.).clamp(36., 156.);
-                    if view
-                        .button(
-                            ui,
-                            button(foot.width() - width, width),
-                            21,
-                            "users",
-                            Look::Outline,
-                        )
-                        .clicked()
-                    {
-                        self.check_room = true;
-                        connect = draft.connection.configured();
-                    }
-                }
                 if matches!(self.tab, Tab::General | Tab::Dev) {
                     let icon_only = foot.width() < 260.0;
                     let width = if icon_only { 36.0 } else { 92.0 };
@@ -278,15 +264,16 @@ impl Dialog {
         if !open {
             return None;
         }
-        if response.should_close() || save || connect {
+        if editing {
+            return None;
+        }
+        if response.should_close() || save {
             let committed = self.draft.take()?;
             if motion::enabled(ctx) {
                 self.closing = Some(committed.clone());
                 ctx.request_repaint();
             }
-            return if connect {
-                Some(DialogAction::Connect(Box::new(committed)))
-            } else if save {
+            return if save {
                 Some(DialogAction::Save(Box::new(committed)))
             } else {
                 None
@@ -297,38 +284,6 @@ impl Dialog {
 }
 
 impl View<'_> {
-    fn tabs(&self, ui: &mut Ui, area: Rect, active: &mut Tab, dev: bool) {
-        let tabs = [
-            (Tab::Room, 16, "users", 110.0),
-            (Tab::General, 30, "sliders-horizontal", 124.0),
-            (Tab::Theme, 22, "palette", 93.0),
-            (Tab::About, 39, "info", 143.0),
-            (Tab::Dev, 77, "code", 82.0),
-        ];
-        let count = if dev { 5 } else { 4 };
-        let compact = area.width() < if dev { 562.0 } else { 478.0 };
-        let mut x = area.left();
-        for &(tab, id, icon, wide) in &tabs[..count] {
-            let width = if compact {
-                area.width() / count as f32
-            } else {
-                wide
-            };
-            let rect = Rect::from_center_size(
-                area.left_center() + vec2(x - area.left() + width / 2.0, 0.0),
-                vec2(width - 3.0, 38.0),
-            );
-            let look = Look::Tab {
-                selected: *active == tab,
-                compact,
-            };
-            if self.button(ui, rect, id, icon, look).clicked() {
-                *active = tab;
-            }
-            x += width;
-        }
-    }
-
     fn theme(&self, ui: &mut Ui, a: &mut Appearance, error: Option<&str>) -> bool {
         let mut pick = false;
         self.section(ui, 9000, |ui| {
@@ -414,20 +369,6 @@ impl View<'_> {
         self.section(ui, 9200, |ui| {
             self.toggle(ui, 9201, &mut a.animations);
             self.toggle(ui, 67, &mut a.check_updates);
-        });
-    }
-
-    fn connection(&self, ui: &mut Ui, c: &mut yucha_core::config::Connection) {
-        self.section(ui, 16, |ui| {
-            self.row(ui, 17, 310.0, |ui| Self::text_input(ui, &mut c.host, false));
-            self.row(ui, 18, 106.0, |ui| {
-                ui.add(egui::DragValue::new(&mut c.port).range(1..=65535));
-            });
-            self.row(ui, 19, 310.0, |ui| Self::text_input(ui, &mut c.name, false));
-            self.row(ui, 20, 310.0, |ui| {
-                Self::text_input(ui, &mut c.password, true)
-            });
-            self.row(ui, 16, 310.0, |ui| Self::text_input(ui, &mut c.room, false));
         });
     }
 

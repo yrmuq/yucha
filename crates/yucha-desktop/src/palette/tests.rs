@@ -13,6 +13,35 @@ fn save(path: &Path, rgba: [u8; 4]) {
 }
 
 #[test]
+fn light_palettes_limit_glare_and_keep_text_and_links_legible() {
+    let luminance = |c: Color32| {
+        let c = egui::Rgba::from(c);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    };
+    let contrast = |a, b| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let standard = Palette::standard(&Appearance::default(), false);
+    let material = [0xe52643, 0x37b15a, 0x295eff, 0xffdd02, 0x808080]
+        .map(|rgb| Pair::from_seed(Rgb::from_u32(rgb)).light);
+    for palette in std::iter::once(standard).chain(material) {
+        for fill in [palette.bg, palette.surface, palette.raised] {
+            assert!((0.55..0.79).contains(&luminance(fill)), "{fill:?}");
+            for ink in [
+                palette.text,
+                palette.muted,
+                palette.accent,
+                palette.secondary,
+            ] {
+                assert!(contrast(fill, ink) >= 4.5, "{fill:?} / {ink:?}");
+            }
+        }
+        assert!(contrast(palette.accent, palette.on_accent) >= 4.5);
+    }
+}
+
+#[test]
 fn material_responds_to_the_selected_mode_and_system_changes() {
     let pair = Pair::from_seed(Rgb::new(0, 164, 120));
     let mut a = Appearance::default();

@@ -9,6 +9,15 @@ fn frame(
     ctx: &Context,
     events: Vec<Event>,
 ) -> (FullOutput, Option<DialogAction>) {
+    settings_frame(dialog, ctx, events, None)
+}
+
+fn settings_frame(
+    dialog: &mut Dialog,
+    ctx: &Context,
+    events: Vec<Event>,
+    mut editor: Option<&mut rooms::Editor>,
+) -> (FullOutput, Option<DialogAction>) {
     let palette = Palette {
         bg: Color32::BLACK,
         surface: Color32::DARK_GRAY,
@@ -29,10 +38,53 @@ fn frame(
         ..Default::default()
     };
     let mut output = ctx.run_pass(input, |ctx| {
-        action = dialog.show(ctx, &palette, &lang, None);
+        action = dialog.show(
+            ctx,
+            &palette,
+            &lang,
+            None,
+            &crate::room::Session::default(),
+            editor.is_some(),
+        );
+        if let Some(editor) = editor.as_deref_mut() {
+            editor.show(ctx, &palette, &lang, false, true);
+        }
     });
     output.textures_delta.clear();
     (output, action)
+}
+
+#[test]
+fn reopening_room_editor_keeps_it_above_settings_and_preserves_the_preview() {
+    let ctx = Context::default();
+    let mut dialog = Dialog::default();
+    let mut saved = Settings::default();
+    dialog.open(&saved, true);
+    frame(&mut dialog, &ctx, vec![]);
+    click(&mut dialog, &ctx, "Material You");
+    click(&mut dialog, &ctx, "Комната");
+    for _ in 0..3 {
+        assert!(matches!(
+            click(&mut dialog, &ctx, "Настроить комнату"),
+            Some(DialogAction::Room(rooms::Choice::Edit(None)))
+        ));
+        let mut editor = rooms::Editor::new(&saved, None);
+        for _ in 0..3 {
+            settings_frame(&mut dialog, &ctx, vec![], Some(&mut editor));
+        }
+        let layer = ctx.memory(|m| m.top_modal_layer()).unwrap();
+        assert_eq!(layer.id, egui::Id::unique("room-editor"));
+        assert_eq!(ctx.layer_id_at(ctx.content_rect().center()), Some(layer));
+        frame(&mut dialog, &ctx, vec![]);
+    }
+    saved.connection.host = "localhost".to_owned();
+    saved.connection.room = "Cinema".to_owned();
+    saved.connection.name = "Yura".to_owned();
+    dialog.rooms_saved(&saved);
+    let draft = dialog.draft().unwrap();
+    assert!(draft.appearance.material_you);
+    assert_eq!(draft.rooms().count(), 1);
+    assert!(!saved.appearance.material_you);
 }
 
 fn click(dialog: &mut Dialog, ctx: &Context, label: &str) -> Option<DialogAction> {
