@@ -23,6 +23,7 @@
 - Keep diagnostics opt-in and in memory until explicit export. Never record chat, names, credentials, file paths or URLs.
 - Center the empty player's cup and buttons on the entire window so toggling the side panel never moves the targets.
 - Align UI glyph origins to whole pixels while preserving their outlines so curves and stems keep a consistent weight.
+- Keep status cards at their natural width within the available space during playback. Move notices below the cards when necessary so opening the side panel does not truncate names prematurely.
 - Align names and status markers across the missing-file and readiness cards so different nickname lengths never shift individual icons.
 - Keep readiness dots green for ready and red for unready in both participant views so custom accents and wallpaper themes cannot reverse their meaning.
 - Preserve manual side-panel placement until reset from the header context menu, dragging is disabled, or the app restarts. Movement must respect the bottom controls.

@@ -76,7 +76,7 @@ fn edge(age: Duration, lifetime: Duration) -> f32 {
 
 fn status_column(free: Rect, welcome: Option<Rect>) -> Rect {
     let Some(center) = welcome else {
-        return free.with_max_x(free.left() + (free.width() * 0.43).min(304.));
+        return free;
     };
     // Use the opposite side if a left panel leaves too little room for a readable row.
     let before = free.with_max_x(free.right().min(center.left()));
@@ -87,6 +87,16 @@ fn status_column(free: Rect, welcome: Option<Rect>) -> Rect {
         before
     };
     side.with_max_x(side.right().min(side.left() + 304.))
+}
+
+fn notice_area(free: Rect, occupied: f32, below: f32, welcome_column: Option<Rect>) -> Rect {
+    let beside = free.width() - occupied - 16.;
+    if occupied > 0. && (beside < 160. || welcome_column.is_some_and(|c| c.left() != free.left())) {
+        let width = welcome_column.map_or(free.width().min(520.), |c| c.width());
+        return free.with_min_x(free.right() - width).with_min_y(below);
+    }
+    free.with_min_x(free.right() - beside.min(520.))
+        .with_min_y(free.top() + 6.)
 }
 
 impl App {
@@ -266,13 +276,8 @@ impl App {
         s.notices.retain(|m| {
             now.saturating_duration_since(m.at) < if animated { NOTICE + FADE } else { NOTICE }
         });
-        let mut width = (free.width() - occupied - 16.).min(520.);
-        let mut top = free.top() + 6.;
-        if welcome.is_some() && occupied > 0. && (left != free.left() || width < 160.) {
-            top = y;
-            width = left_width;
-        }
-        if width < 100. {
+        let area = notice_area(free, occupied, y, welcome.map(|_| column));
+        if area.width() < 100. {
             return;
         }
         let mut lines = Vec::new();
@@ -295,18 +300,33 @@ impl App {
                 format(c.text),
             );
             let pad = if m.icon.is_empty() { 32. } else { 55. };
-            job.wrap.max_width = (width - pad).max(28.);
+            job.wrap.max_width = (area.width() - pad).max(28.);
             job.wrap.max_rows = 4;
-            job.wrap.break_anywhere = true;
-            let galley = ui.painter().layout_job(job);
+            let mut galley = ui.painter().layout_job(job);
+            // Fit the newest notice into the rows left below the cards in short windows.
+            let room = area.height() - height - 26.;
+            if galley.size().y > room && lines.is_empty() {
+                let rows = galley
+                    .rows
+                    .iter()
+                    .take_while(|row| row.rect().bottom() <= room)
+                    .count();
+                if rows == 0 {
+                    break;
+                }
+                let mut shorter = (*galley.job).clone();
+                shorter.wrap.max_rows = rows;
+                shorter.wrap.break_anywhere = rows == 1;
+                galley = ui.painter().layout_job(shorter);
+            }
             let dims = galley.size() + vec2(pad, 24.);
-            if top + height + dims.y + 2. > free.bottom() {
+            if height + dims.y + 2. > area.height() {
                 break;
             }
             height += dims.y + 9.;
             lines.push((m, galley, dims));
         }
-        let mut y = top;
+        let mut y = area.top();
         for (m, galley, dims) in lines.into_iter().rev() {
             let age = now.saturating_duration_since(m.at);
             let alpha = if animated {
@@ -346,6 +366,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_cards_keep_their_width_until_the_panel_reaches_them() {
+        for (window, panel) in [(1024., 380.), (640., 301.), (1440., 680.)] {
+            let frame = Rect::from_min_size(pos2(0., 0.), vec2(window, 640.));
+            let free = frame.shrink(if window < 870. { 12. } else { 26. });
+            for t in [0., 0.25, 0.5, 0.75, 1.] {
+                let offset = (panel + 18.) * t;
+                for remaining in [
+                    free.with_min_x(free.left() + offset),
+                    free.with_max_x(free.right() - offset),
+                ] {
+                    let column = status_column(remaining, None);
+                    assert_eq!(column.left(), remaining.left());
+                    for natural in [180_f32, 275., 320.] {
+                        assert_eq!(natural.min(column.width()), natural.min(remaining.width()));
+                    }
+                    assert!(remaining.contains_rect(column));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notices_move_below_the_cards_only_when_they_need_to() {
+        let free = Rect::from_min_size(pos2(26., 82.), vec2(574., 468.));
+        let beside = notice_area(free, 275., 150., None);
+        assert_eq!(beside.top(), 88.);
+        assert_eq!(beside.left(), free.left() + 275. + 16.);
+        let narrow = free.with_max_x(free.left() + 296.);
+        let below = notice_area(narrow, 275., 150., None);
+        assert_eq!(below, narrow.with_min_y(150.));
+        let short = notice_area(narrow, 100., 150., None);
+        assert_eq!(short.top(), 88.);
+        assert_eq!(short.width(), 180.);
+    }
 
     #[test]
     fn status_cards_leave_the_center_clear_with_either_panel_position() {
