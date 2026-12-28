@@ -41,6 +41,7 @@ pub struct Player {
     client: Option<Client>,
     stream: Option<Stream>,
     next_cache_poll: Instant,
+    buffering_since: Option<Instant>,
     buffered: Vec<(f64, f64)>,
     texture: Option<TextureHandle>,
     ended: bool,
@@ -122,6 +123,7 @@ impl Player {
             client: Client::open(ctx).ok(),
             stream: None,
             next_cache_poll: Instant::now(),
+            buffering_since: None,
             buffered: Vec::new(),
             texture: None,
             loaded: false,
@@ -138,6 +140,18 @@ impl Player {
 
     pub fn available(&self) -> bool {
         self.client.is_some()
+    }
+
+    pub fn youtube_source(&self) -> Option<&Stream> {
+        self.stream.as_ref()
+    }
+
+    pub fn waiting_for_video(&self) -> bool {
+        self.loaded
+            && !self.paused
+            && self
+                .buffering_since
+                .is_some_and(|start| start.elapsed() >= Duration::from_secs(6))
     }
 
     pub fn buffered_ranges(&self) -> &[(f64, f64)] {
@@ -200,6 +214,14 @@ impl Player {
                 self.next_cache_poll = now + Duration::from_millis(500);
                 let state = client.get("demuxer-cache-state");
                 self.buffered = cache_ranges(state.as_deref(), self.position, self.duration);
+                if self.stream.is_some()
+                    && !self.paused
+                    && client.get("paused-for-cache").as_deref() == Some("yes")
+                {
+                    self.buffering_since.get_or_insert(now);
+                } else {
+                    self.buffering_since = None;
+                }
                 if self.stream.is_some() && self.paused {
                     ctx.request_repaint_after(Duration::from_millis(500));
                 }
@@ -256,6 +278,7 @@ impl Player {
         self.stream = None;
         self.buffered.clear();
         self.next_cache_poll = Instant::now();
+        self.buffering_since = None;
         self.loaded = false;
         self.ended = false;
         self.texture = None;

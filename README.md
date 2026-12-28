@@ -32,7 +32,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Share YouTube links in a room, chat, signal readiness, and synchronize playback.
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
 - Choose a local browser profile for YouTube playback when a video needs a signed-in session.
-- RustyPipe opens YouTube videos directly. If a video fails, yucha can try an external `yt-dlp` available in its environment. Neither package includes Python or yt-dlp.
+- RustyPipe opens YouTube videos directly. If opening fails, a track stops downloading or playback keeps waiting for data, yucha tries an external `yt-dlp` if available. During playback it keeps the current quality, position and pause state. Neither package includes Python or yt-dlp.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
@@ -72,6 +72,8 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | Fullscreen screen edge | Toggle the side panel. |
 
 Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube and proxy dialogs save independently of the appearance preview.
+
+With the built-in proxy off, YouTube and update checks use the first available manual proxy from the environment, GNOME or KDE. The player reads these settings at startup and when you save proxy settings. System proxies do not apply to room connections.
 
 YouTube settings list accessible Firefox, Chrome, Chromium, Brave, Vivaldi, Edge and Opera profiles by source. A browser AppImage may share a system profile or use a portable folder beside the executable. The chooser detects portable folders automatically and never launches the browser.
 

@@ -140,11 +140,14 @@ impl Client {
             ("ytdl", "no"),
             ("access-references", "no"),
             ("demuxer-lavf-o", "protocol_whitelist=file"),
+            // The player talks only to our local relay, which applies the upstream proxy.
+            ("stream-lavf-o", "http_proxy="),
             ("vo", "libmpv"),
             ("cache-pause-initial", "no"),
-            ("cache-pause-wait", "1"),
-            ("cache-secs", "30"),
-            ("demuxer-max-bytes", "96MiB"),
+            ("cache-pause-wait", "0.5"),
+            ("cache-secs", "60"),
+            ("demuxer-max-bytes", "256MiB"),
+            ("demuxer-max-back-bytes", "64MiB"),
             #[cfg(test)]
             ("ao", "null"),
             ("keep-open", "yes"),

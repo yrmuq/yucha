@@ -56,7 +56,7 @@ impl Services {
     }
 
     pub fn starting(&self, room: bool) -> bool {
-        self.network.starting.is_some() && (!room || self.network.config["routeSyncplay"] == true)
+        self.network.starting(room)
     }
 
     pub fn message(&mut self, text: String) {
@@ -77,7 +77,9 @@ impl Services {
 
     pub fn update(&mut self, ctx: &Context) {
         self.dialog = Some(Dialog::Updating);
-        self.start_check(ctx);
+        if !self.starting(false) {
+            self.start_check(ctx);
+        }
     }
 
     fn start_check(&mut self, ctx: &Context) {
@@ -140,7 +142,8 @@ impl App {
         });
     }
     fn network_changed(&mut self) {
-        let reconnect = self.session.client.is_some() || self.services.connect_after_start;
+        let reconnect =
+            std::mem::take(&mut self.services.connect_after_start) || self.session.client.is_some();
         self.services.video_after_start = None;
         if self.is_youtube() {
             self.apply(Action::Stop);
@@ -150,12 +153,11 @@ impl App {
         if reconnect {
             self.connect();
         }
-        let id = if self.services.starting(false) {
+        let id = if self.services.network.config["enabled"] == true && self.services.starting(false)
+        {
             191
-        } else if self.services.network.config["enabled"] == true {
-            9313
         } else {
-            192
+            9313
         };
         self.services.dialog = Some(Dialog::Message(self.lang.tr(id).into_owned(), false));
     }
@@ -176,7 +178,9 @@ impl App {
                     self.services.video_after_start = None;
                     self.session.warn(&self.lang, 9310);
                 }
-                if matches!(self.services.dialog, Some(Dialog::Message(..))) {
+                if self.services.network.config["enabled"] == true
+                    && matches!(self.services.dialog, Some(Dialog::Message(..)))
+                {
                     self.services.dialog = Some(Dialog::Message(
                         self.lang.tr(if ready { 190 } else { 9310 }).into_owned(),
                         false,
@@ -184,9 +188,10 @@ impl App {
                 }
             }
         }
-        if !self.services.checked
-            && !self.services.starting(false)
-            && self.store.data().appearance.check_updates
+        if !self.services.starting(false)
+            && self.services.check.is_none()
+            && (matches!(self.services.dialog, Some(Dialog::Updating))
+                || !self.services.checked && self.store.data().appearance.check_updates)
         {
             self.services.start_check(ctx);
         }

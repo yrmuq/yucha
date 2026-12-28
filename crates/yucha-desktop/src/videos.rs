@@ -16,6 +16,7 @@ pub struct Video {
     paused: bool,
     switching: bool,
     notified: bool,
+    recovering: bool,
 }
 
 impl Video {
@@ -27,6 +28,7 @@ impl Video {
             paused: true,
             switching: false,
             notified: false,
+            recovering: false,
         }
     }
 
@@ -39,6 +41,7 @@ impl Video {
         self.qualities.clear();
         self.notified = false;
         self.switching = false;
+        self.recovering = false;
     }
 }
 
@@ -84,6 +87,11 @@ impl App {
     }
 
     pub fn resolve_video(&mut self, height: u16, paused: bool, switching: bool) {
+        self.video.recovering = false;
+        self.request_video(height, paused, switching);
+    }
+
+    fn request_video(&mut self, height: u16, paused: bool, switching: bool) {
         let Some(item) = self.queue.current() else {
             return;
         };
@@ -99,16 +107,19 @@ impl App {
         self.video.switching = switching;
         self.video.paused = paused;
         let session = Session::current();
-        if let Err(e) = self
-            .video
-            .resolver
-            .request(&item.path, height, route, session)
+        if let Err(e) =
+            self.video
+                .resolver
+                .request(&item.path, height, route, session, self.video.recovering)
         {
             self.video_error(e);
         }
     }
 
     fn video_error(&mut self, error: Error) {
+        if self.video.recovering && self.player.youtube_source().is_some_and(|s| s.failed()) {
+            self.apply(yucha_core::player::Action::Stop);
+        }
         if !self.player.loaded {
             self.queue.load_failed();
         }
@@ -127,6 +138,19 @@ impl App {
 
     pub fn poll_video(&mut self, ctx: &Context) {
         if !self.video_busy() {
+            let Some(stream) = self.player.youtube_source() else {
+                return;
+            };
+            ctx.request_repaint_after(Duration::from_millis(500));
+            if stream.failed() || self.player.waiting_for_video() {
+                if !stream.fallback && !self.video.recovering {
+                    self.video.recovering = true;
+                    self.request_video(stream.height, self.player.paused, true);
+                } else if stream.failed() {
+                    self.video.recovering = true;
+                    self.video_error(Error::Playback);
+                }
+            }
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -140,11 +164,12 @@ impl App {
                 let Some(item) = self.queue.current() else {
                     return;
                 };
-                let (at, paused) = if self.video.switching && self.player.loaded {
-                    (self.player.position, self.player.paused)
-                } else {
-                    (0., self.video.paused)
-                };
+                let (at, paused) =
+                    if self.video.switching && (self.player.loaded || self.video.recovering) {
+                        (self.player.position, self.player.paused)
+                    } else {
+                        (0., self.video.paused)
+                    };
                 if let Err(e) = self.player.stream(&stream, at, paused) {
                     self.player_error(e);
                     return;

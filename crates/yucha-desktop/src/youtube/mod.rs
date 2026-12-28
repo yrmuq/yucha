@@ -45,6 +45,10 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn failed(&self) -> bool {
+        self.relay.failed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn source(&self) -> &str {
         &self.relay.source
     }
@@ -168,6 +172,7 @@ impl Resolver {
         height: u16,
         proxy: Option<Proxy>,
         session: Option<browser::Session>,
+        recover: bool,
     ) -> Result<(), Error> {
         self.cancel();
         let request = Request {
@@ -181,7 +186,7 @@ impl Resolver {
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
         let handle = self.runtime()?.spawn(async move {
-            let resolve = resolve(request, height, cache, || {
+            let resolve = resolve(request, height, cache, recover, || {
                 flag.store(true, Ordering::Release);
                 ctx.request_repaint();
             });
@@ -244,45 +249,46 @@ async fn resolve(
     request: Request,
     height: u16,
     cache: Cache,
+    recover: bool,
     fallback: impl FnOnce(),
 ) -> Result<Stream, Error> {
     let client = request.client()?.build().map_err(|_| Error::Unavailable)?;
-    let cached = cache.lock().ok().and_then(|slot| {
+    let cached = cache.lock().ok().and_then(|mut slot| {
+        if recover {
+            *slot = None;
+            return None;
+        }
         let hit = slot.as_ref()?;
         (hit.request == request && hit.created.elapsed() < Duration::from_secs(300))
             .then(|| hit.formats.clone())
     });
-    let mut retry_native = true;
+    let mut retry_native = !recover;
     if let Some(formats) = cached {
         retry_native = !formats.fallback;
         if let Ok(stream) = formats.open(&client, height).await {
             return Ok(stream);
         }
     }
-    if retry_native {
-        let native = async {
-            // RustyPipe 0.11.4 unwraps a failed visitor request. Keep the same route for fallback.
-            let formats = std::panic::AssertUnwindSafe(formats::native(&request))
-                .catch_unwind()
-                .await
-                .map_err(|_| Error::Unavailable)??;
-            let stream = formats.open(&client, height).await?;
-            Ok::<_, Error>((stream, formats))
+    let native = async || {
+        // RustyPipe 0.11.4 unwraps a failed visitor request. Keep the same route for fallback.
+        let formats = std::panic::AssertUnwindSafe(formats::native(&request))
+            .catch_unwind()
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        let stream = formats.open(&client, height).await?;
+        Ok::<_, Error>((stream, formats))
+    };
+    let (stream, formats) =
+        if retry_native && let Ok(Ok(pair)) = timeout(Duration::from_secs(12), native()).await {
+            pair
+        } else {
+            fallback();
+            let formats = formats::external(&request).await?;
+            (formats.open(&client, height).await?, formats)
         };
-        if let Ok(Ok((stream, formats))) = timeout(Duration::from_secs(12), native).await {
-            if let Ok(mut slot) = cache.lock() {
-                *slot = Some(Cached {
-                    request,
-                    formats: Arc::new(formats),
-                    created: Instant::now(),
-                });
-            }
-            return Ok(stream);
-        }
+    if recover && stream.height != height {
+        return Err(Error::Unavailable);
     }
-    fallback();
-    let formats = formats::external(&request).await?;
-    let stream = formats.open(&client, height).await?;
     if let Ok(mut slot) = cache.lock() {
         *slot = Some(Cached {
             request,
@@ -317,13 +323,41 @@ mod tests {
             }),
         };
         let mut fallback = false;
-        let result = resolve(request, 720, Cache::default(), || fallback = true).await;
+        let result = resolve(request, 720, Cache::default(), false, || fallback = true).await;
         assert!(fallback);
         assert!(matches!(result, Err(Error::Cookies)));
         timeout(Duration::from_secs(2), reject)
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_skips_the_failed_source_and_preserves_the_proxy() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let request = Request {
+            watch: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+            proxy: Some(Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap()),
+            session: Some(browser::Session::Browser {
+                key: "firefox",
+                path: temp.path().join("missing"),
+            }),
+        };
+        let mut fallback = false;
+        let result = timeout(
+            Duration::from_secs(2),
+            resolve(request, 720, Cache::default(), true, || fallback = true),
+        )
+        .await
+        .unwrap();
+        assert!(fallback);
+        assert!(matches!(result, Err(Error::Cookies)));
+        assert!(
+            timeout(Duration::from_millis(20), proxy.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -338,11 +372,11 @@ mod tests {
         let mut resolver = Resolver::new(&egui::Context::default());
         let video = "https://youtu.be/aqz-KE-bpKQ";
         assert_eq!(
-            resolver.request(video, 720, Some(proxy.clone()), None),
+            resolver.request(video, 720, Some(proxy.clone()), None, false),
             Err(Error::Proxy)
         );
         assert_eq!(
-            resolver.request("https://example.com/", 720, None, None),
+            resolver.request("https://example.com/", 720, None, None, false),
             Err(Error::InvalidUrl)
         );
         assert!(!resolver.pending());

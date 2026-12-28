@@ -130,11 +130,14 @@ pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
         .build_with_client(request.client()?)
         .map_err(|_| Error::Unavailable)?;
     let id = request.watch.rsplit('=').next().ok_or(Error::InvalidUrl)?;
-    let mut player = pipe
-        .query()
-        .player(id)
-        .await
-        .map_err(|_| Error::Unavailable)?;
+    let query = pipe.query();
+    let mut player = query.player(id).await.map_err(|_| Error::Unavailable)?;
+    let mut headers = HeaderMap::new();
+    let agent = query.user_agent(player.client_type);
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_str(&agent).map_err(|_| Error::Unavailable)?,
+    );
     let mut formats = Formats::new(player.details.name.unwrap_or_default(), false);
     for (videos, muxed) in [
         (player.video_only_streams, false),
@@ -144,7 +147,7 @@ pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
             if video.drm_track_type.is_some() || !video.drm_systems.is_empty() {
                 continue;
             }
-            if let Some(track) = Track::new(&video.url, HeaderMap::new()) {
+            if let Some(track) = Track::new(&video.url, headers.clone()) {
                 formats.video(
                     track,
                     video.height as u16,
@@ -163,7 +166,7 @@ pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
         if audio.drm_track_type.is_some() || !audio.drm_systems.is_empty() {
             continue;
         }
-        if let Some(track) = Track::new(&audio.url, HeaderMap::new()) {
+        if let Some(track) = Track::new(&audio.url, headers.clone()) {
             formats.audio.push(track);
         }
     }

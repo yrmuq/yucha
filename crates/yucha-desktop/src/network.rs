@@ -1,6 +1,8 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod system;
+
 use super::{
     CHANNEL,
     engine::{self, Engine},
@@ -98,12 +100,12 @@ pub enum CoreStatus {
     Failed,
 }
 
-type Start = Result<(Engine, Proxy), ()>;
+type Start = Result<(Option<Engine>, Option<Proxy>), ()>;
 pub struct Network {
     pub config: Value,
     target: Result<Option<Proxy>, ()>,
     engine: Option<Engine>,
-    pub starting: Option<mpsc::Receiver<Start>>,
+    starting: Option<mpsc::Receiver<Start>>,
 }
 
 impl Network {
@@ -112,6 +114,13 @@ impl Network {
             .config_dir()
             .and_then(|d| read_settings(&d))
             .unwrap_or(Value::Null);
+        Self::configure(config, system::detect)
+    }
+
+    fn configure(
+        config: Value,
+        system: impl FnOnce() -> Result<Option<Proxy>, ()> + Send + 'static,
+    ) -> Self {
         let mut network = Self {
             config,
             target: Err(()),
@@ -119,25 +128,34 @@ impl Network {
             starting: None,
         };
         let cfg = &network.config;
-        if cfg["enabled"] == false {
-            network.target = Ok(None);
-        } else if cfg["enabled"] == true {
-            match cfg["mode"].as_str() {
-                Some("manual") => {
-                    network.target = manual(cfg["manualUrl"].as_str().unwrap_or("")).map(Some)
-                }
-                Some("xray" | "singbox") => {
-                    let (tx, rx) = mpsc::channel();
-                    let settings = cfg.clone();
-                    network.starting = Some(rx);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(engine::start(&settings));
-                    });
-                }
-                _ => (),
+        match (cfg["enabled"].as_bool(), cfg["mode"].as_str()) {
+            (Some(false), _) => network.start(move || system().map(|p| (None, p))),
+            (Some(true), Some("manual")) => {
+                network.target = manual(cfg["manualUrl"].as_str().unwrap_or("")).map(Some)
             }
+            (Some(true), Some("xray" | "singbox")) => {
+                let settings = cfg.clone();
+                network.start(move || engine::start(&settings).map(|(e, p)| (Some(e), Some(p))));
+            }
+            _ => (),
         }
         network
+    }
+
+    fn start(&mut self, resolve: impl FnOnce() -> Start + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        self.starting = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve());
+        });
+    }
+
+    fn routes_room(&self) -> bool {
+        self.config["enabled"] == true && self.config["routeSyncplay"] == true
+    }
+
+    pub fn starting(&self, room: bool) -> bool {
+        self.starting.is_some() && (!room || self.routes_room())
     }
 
     pub fn core_status(&mut self, mode: &str) -> CoreStatus {
@@ -163,8 +181,8 @@ impl Network {
         };
         self.starting = None;
         if let Ok((engine, proxy)) = result {
-            self.engine = Some(engine);
-            self.target = Ok(Some(proxy));
+            self.engine = engine;
+            self.target = Ok(proxy);
             Some(true)
         } else {
             Some(false)
@@ -172,7 +190,7 @@ impl Network {
     }
 
     pub fn proxy(&mut self, room: bool) -> Result<Option<Proxy>, ()> {
-        if room && self.config.is_object() && self.config["routeSyncplay"] != true {
+        if room && self.config.is_object() && !self.routes_room() {
             return Ok(None);
         }
         if self.engine.as_mut().is_some_and(|engine| !engine.running()) {
@@ -223,5 +241,41 @@ mod tests {
         assert!(n.proxy(false).is_err() && n.proxy(true).is_err());
         n.config["routeSyncplay"] = false.into();
         assert!(n.proxy(true).unwrap().is_none() && n.proxy(false).is_err());
+    }
+
+    #[test]
+    fn system_route_is_only_for_web_requests_even_after_disabling_a_room_proxy() {
+        let config = json!({"enabled":false,"routeSyncplay":true});
+        for result in [
+            Ok(None),
+            manual("socks5h://localhost:1080").map(Some),
+            Err(()),
+        ] {
+            let expected = result.clone();
+            let mut network = Network::configure(config.clone(), move || result);
+            assert!(network.starting(false) && !network.starting(true));
+            assert!(network.proxy(true).unwrap().is_none());
+            assert!(network.proxy(false).is_err());
+            let start = std::time::Instant::now();
+            while network.poll().is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            assert!(!network.starting(false));
+            assert!(network.proxy(true).unwrap().is_none());
+            assert!(network.proxy(false) == expected);
+        }
+    }
+
+    #[test]
+    fn explicit_proxy_has_priority_even_if_invalid() {
+        for url in ["http://localhost:8090", "bad"] {
+            let config =
+                json!({"enabled":true, "routeSyncplay":true, "mode":"manual", "manualUrl":url});
+            let mut network = Network::configure(config, || panic!("unexpected system lookup"));
+            assert!(!network.starting(false));
+            assert!(network.proxy(false) == manual(url).map(Some));
+            assert!(network.proxy(true) == manual(url).map(Some));
+        }
     }
 }
