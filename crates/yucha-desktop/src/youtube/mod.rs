@@ -8,6 +8,7 @@ mod formats;
 mod relay;
 
 use formats::Formats;
+use futures_util::FutureExt;
 use reqwest::{Client, ClientBuilder};
 use std::{
     sync::{
@@ -238,7 +239,11 @@ async fn resolve(
     }
     if retry_native {
         let native = async {
-            let formats = formats::native(&request).await?;
+            // RustyPipe 0.11.4 unwraps a failed visitor request. Keep the same route for fallback.
+            let formats = std::panic::AssertUnwindSafe(formats::native(&request))
+                .catch_unwind()
+                .await
+                .map_err(|_| Error::Unavailable)??;
             let stream = formats.open(&client, height).await?;
             Ok::<_, Error>((stream, formats))
         };
@@ -269,6 +274,35 @@ async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_proxy_handshake_still_reaches_the_configured_fallback() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let reject = tokio::spawn(async move {
+            if let Ok((socket, _)) = proxy.accept().await {
+                drop(socket);
+            }
+        });
+        // A missing mock profile stops the test before any external tool can run.
+        let temp = tempfile::tempdir().unwrap();
+        let request = Request {
+            watch: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+            proxy: Some(Url::parse(&format!("http://{addr}")).unwrap()),
+            session: Some(browser::Session::Browser {
+                key: "firefox",
+                path: temp.path().join("missing"),
+            }),
+        };
+        let mut fallback = false;
+        let result = resolve(request, 720, Cache::default(), || fallback = true).await;
+        assert!(fallback);
+        assert!(matches!(result, Err(Error::Cookies)));
+        timeout(Duration::from_secs(2), reject)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn reject_bad_routes_before_starting_any_resolver() {
