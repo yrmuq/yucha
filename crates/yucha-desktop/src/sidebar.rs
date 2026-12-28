@@ -45,6 +45,14 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(egui::FontFamily::Name(BOLD.into()), family);
+    // Fit stems and glyph origins to whole pixels, leaving fallback icons and emoji alone.
+    for name in fonts.families.values().filter_map(|family| family.first()) {
+        if let Some(data) = fonts.font_data.get_mut(name) {
+            let tweak = &mut std::sync::Arc::make_mut(data).tweak;
+            tweak.hinting_target = egui::epaint::text::HintingTarget::Mono;
+            tweak.subpixel_binning = Some(false);
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -718,6 +726,36 @@ mod tests {
         room::{Message, Session},
     };
     use egui::{Context, Shape};
+
+    #[test]
+    fn repeated_letters_keep_equal_vertical_strokes() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for text in ["НННН", "HHHH"] {
+                    let line = fonts.layout_no_wrap(
+                        text.into(),
+                        FontId::proportional(14.),
+                        egui::Color32::WHITE,
+                    );
+                    let glyphs = &line.rows[0].glyphs;
+                    let bounds = glyphs[0].uv_rect;
+                    assert!(glyphs.iter().all(|g| g.uv_rect.min == bounds.min));
+
+                    // Above the crossbar the two stems should be mirror images.
+                    let image = fonts.image();
+                    let y = bounds.min[1] + (bounds.max[1] - bounds.min[1]) / 4;
+                    let row = (bounds.min[0]..bounds.max[0])
+                        .map(|x| image[(x as usize, y as usize)].a())
+                        .collect::<Vec<_>>();
+                    assert!(row.iter().any(|&a| a > 0));
+                    assert!(row.iter().eq(row.iter().rev()), "{text}: {row:?}");
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn small_history_keeps_the_last_sender_and_message_visible() {
