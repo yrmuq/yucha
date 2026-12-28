@@ -231,3 +231,61 @@ fn server_interop() {
     bob.send(Command::Disconnect).unwrap();
     wait(&bob, |e| matches!(e, Event::Disconnected));
 }
+
+#[test]
+#[ignore = "runs a separately installed Syncplay or yucha server on loopback"]
+fn switching_youtube_videos_with_two_viewers() {
+    let (_server, mut login) = server();
+    let (alice, _) = connect(&login);
+    login.username = "Bob".into();
+    let (bob, _) = connect(&login);
+    let movie = Media::new("https://www.youtube.com/watch?v=abcdefghijk", 0, 300.);
+    let clip = Media::new("https://www.youtube.com/watch?v=ABCDEFGHIJK", 0, 20.);
+    for client in [&alice, &bob] {
+        client.send(Command::Media(Some(movie.clone()))).unwrap();
+    }
+    wait(
+        &alice,
+        |e| matches!(e, Event::Users(users) if users.len()==2 && users.iter().all(|u|u.file.as_ref().is_some_and(|f| f.same_media(&movie)))),
+    );
+    bob.send(Command::Seek(275.)).unwrap();
+    wait(
+        &alice,
+        |e| matches!(e,Event::Player(PlayerAction::Seek(p)) if *p==275.),
+    );
+    wait(
+        &bob,
+        |e| matches!(e, Event::Player(PlayerAction::Seek(p)) if *p == 275.),
+    );
+    for (client, name) in [(&alice, "Alice"), (&bob, "Bob")] {
+        client.send(Command::Media(None)).unwrap();
+        client.send(Command::Media(Some(clip.clone()))).unwrap();
+        wait(client, |e| {
+            if let Event::Player(PlayerAction::Seek(p)) = e {
+                assert!(*p < 1., "new video jumped to {p}");
+            }
+            matches!(e, Event::Users(users) if users.iter().any(|u| u.file.as_ref().is_some_and(|f| f.same_media(&clip)) && u.username == name))
+        });
+    }
+    thread::sleep(Duration::from_millis(2200));
+    for client in [&alice, &bob] {
+        while let Ok(event) = client.try_recv() {
+            if let Event::Player(PlayerAction::Seek(p)) = event {
+                assert!(p < 1., "new video jumped to {p}");
+            }
+        }
+    }
+    alice.send(Command::Seek(12.)).unwrap();
+    wait(
+        &bob,
+        |e| matches!(e,Event::Player(PlayerAction::Seek(p)) if *p==12.),
+    );
+
+    login.username = "Carol".into();
+    let (carol, _) = connect(&login);
+    carol.send(Command::Media(Some(clip))).unwrap();
+    let first = wait(&carol, |e| {
+        matches!(e, Event::Player(PlayerAction::Seek(_)))
+    });
+    assert!(matches!(first, Event::Player(PlayerAction::Seek(12.))));
+}

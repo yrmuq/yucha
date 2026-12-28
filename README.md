@@ -49,9 +49,9 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | Input | Action |
 | --- | --- |
 | `Drag & Drop` / `Open With` / playlist `+` | Add local media on Wayland or X11. The first item opens paused. Later additions leave playback unchanged. |
-| `Ctrl+L` / playlist link icon | Add a YouTube video. |
+| `Ctrl+L` / playlist link icon | Right-click the link field to replace its contents with the clipboard text. Press `Enter` or click the add button to add the video. |
 | Click another participant in `Users` | Send a private desktop alert when the server and recipient support Yucha alerts. Sound follows desktop notification settings. Standard Syncplay servers ignore the click. |
-| Share icon | Send the current YouTube link to the room. Incoming links open paused in an empty playlist and leave existing playback unchanged. |
+| Share icon | Send the current YouTube link to the room. Incoming links leave existing playback unchanged. In an empty playlist a new video opens paused at the start. If someone in the room is already watching it, playback joins them at their position. |
 | `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
 | `Right Click` on main video / playback button | Toggle playback. |
 | `Right Click` on Picture-in-Picture | Open the KDE window menu, including `Keep Above`. |

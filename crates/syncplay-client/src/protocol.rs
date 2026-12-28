@@ -3,7 +3,7 @@
 
 use crate::{
     Command, Event, Features, Login, Media, Options, PlayerAction, Unpause, User,
-    clock::Clock,
+    clock::{Clock, SyncMode},
     media::{public_name, video_url},
     network::Failure,
     playlist::{self, Queue},
@@ -109,6 +109,7 @@ pub(crate) struct Session {
     ready: Option<bool>,
     file: Option<Media>,
     clock: Clock,
+    starting_video: bool,
     queue: Queue,
     countdown: Option<(Instant, u32)>,
 }
@@ -127,6 +128,7 @@ impl Session {
         self.rooms.clear();
         self.creating = None;
         self.countdown = None;
+        self.starting_video = false;
         self.clock.reset(&mut self.events);
         if self.logged {
             if self.options.pause_on_leave && self.file.is_some() {
@@ -190,6 +192,7 @@ impl Session {
         self.remember_room(raw.trim());
         if self.room != old {
             self.queue = Queue::default();
+            self.starting_video = false;
             self.clock.reset(&mut self.events);
             self.countdown = None;
             if let Some(me) = self.users.get_mut(&self.username) {
@@ -342,10 +345,14 @@ impl Session {
             self.events.push(Event::Nudge(from));
         }
         if let Some(state) = msg.get("State") {
+            let mode = self.sync_mode(state);
+            if matches!(mode, SyncMode::Follow) {
+                self.starting_video = false;
+            }
             let response = self.clock.receive(
                 state,
                 &self.username,
-                self.file.is_some(),
+                mode,
                 self.can_control(),
                 &self.options,
                 &mut self.events,
@@ -354,15 +361,64 @@ impl Session {
         }
     }
 
+    fn peers_with_media(&self) -> impl Iterator<Item = (&str, &Media)> {
+        self.users
+            .values()
+            .filter(|u| u.room == self.room && u.username != self.username)
+            .filter_map(|u| Some((u.username.as_str(), u.file.as_ref()?)))
+    }
+
+    fn sync_mode(&self, state: &Value) -> SyncMode {
+        // Syncplay sends a room time without a media ID. Bind it to the sender's current file.
+        let by = state["playstate"]["setBy"].as_str();
+        let mut peers = self.peers_with_media();
+        let source = if let Some(name) = by {
+            peers.find(|(user, _)| *user == name)
+        } else {
+            peers
+                .next()
+                .filter(|(_, file)| peers.all(|(_, other)| other.name == file.name))
+        };
+        let Some(file) = &self.file else {
+            return SyncMode::Observe(source.and_then(|(_, f)| video_url(&f.name)));
+        };
+        let Some(video) = video_url(&file.name) else {
+            return SyncMode::Follow;
+        };
+        if source.is_some_and(|(_, f)| f.name == video) {
+            return SyncMode::Follow;
+        }
+        if self.current_user().is_some_and(User::can_control)
+            && self.peers_with_media().all(|(_, f)| f.name == video)
+        {
+            SyncMode::Publish
+        } else {
+            SyncMode::Wait
+        }
+    }
+
+    fn current_user(&self) -> Option<&User> {
+        self.users
+            .get(&self.username)
+            .filter(|me| me.room == self.room)
+    }
+
     fn can_control(&self) -> bool {
-        !controlled(&self.room)
-            || self
-                .users
-                .get(&self.username)
-                .is_some_and(|me| me.controller && me.room == self.room)
+        !controlled(&self.room) || self.current_user().is_some_and(|me| me.controller)
     }
 
     fn publish_users(&mut self) {
+        // The first viewer establishes a fresh room time once nobody is watching another file.
+        if self.starting_video
+            && let Some(file) = &self.file
+            && let Some(me) = self.current_user()
+            && me.can_control()
+            && me.file.as_ref().is_some_and(|f| f.same_media(file))
+            && self.peers_with_media().all(|(_, f)| f.same_media(file))
+        {
+            self.starting_video = false;
+            self.outgoing.push(self.clock.change(&self.options, true));
+        }
         let mut rooms: BTreeMap<String, Vec<User>> = self
             .rooms
             .iter()
@@ -774,6 +830,16 @@ impl Session {
                 let changed =
                     self.file.as_ref().map(|m| &m.name) != media.as_ref().map(|m| &m.name);
                 self.file = media;
+                if changed {
+                    self.starting_video = false;
+                    if let Some(video) = self.file.as_ref().and_then(|f| video_url(&f.name)) {
+                        let shared = self.peers_with_media().any(|(_, f)| f.name == video);
+                        self.starting_video =
+                            !shared && self.current_user().is_some_and(User::can_control);
+                        self.clock
+                            .start_video(shared.then_some(video.as_str()), &mut self.events);
+                    }
+                }
                 if self.logged {
                     self.send_media();
                     if changed && self.file.is_some() {

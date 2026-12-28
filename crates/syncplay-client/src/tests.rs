@@ -358,3 +358,81 @@ fn older_playlist_echo_cannot_discard_latest_index() {
         1
     );
 }
+
+const VIDEO: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+const OTHER: &str = "https://www.youtube.com/watch?v=aqz-KE-bpkQ";
+
+#[test]
+fn new_youtube_video_does_not_inherit_the_previous_position() {
+    for duration in [20., 900.] {
+        let mut s = watching();
+        s.receive(json!({"List":{"r":{"A":{}}}})).unwrap();
+        s.receive(state(280., true)).unwrap();
+        s.command(Command::Seek(295.));
+        s.command(Command::Media(None));
+        s.events.clear();
+        s.outgoing.clear();
+        s.command(Command::Media(Some(Media::new(VIDEO, 0, duration))));
+        s.command(Command::UndoSeek);
+        let mut late = state(295., true);
+        late["State"]["playstate"]["setBy"] = json!("A");
+        late["State"]["playstate"]["doSeek"] = json!(true);
+        late["State"]["ignoringOnTheFly"] = json!({"server":3});
+        s.receive(late).unwrap();
+        assert!(!s.events.iter().any(|e| matches!(e, Event::Player(_))));
+        let reply = &s.outgoing.last().unwrap()["State"];
+        assert_eq!(reply["ignoringOnTheFly"]["server"], 3);
+        assert_eq!(reply["playstate"]["position"], 0.);
+        assert!(reply["playstate"]["doSeek"].is_null());
+        s.command(Command::Seek(12.));
+        assert!(s.events.contains(&Event::Player(PlayerAction::Seek(12.))));
+    }
+}
+
+#[test]
+fn youtube_joins_only_the_same_video_in_this_room() {
+    let mut s = joined("1.7.7", json!({}));
+    s.command(Command::Media(Some(Media::new(VIDEO, 0, 100.))));
+    s.receive(state(200., true)).unwrap();
+    assert!(s.outgoing.last().unwrap()["State"]["playstate"].is_null());
+    s.receive(json!({"List":{"r":{"A":{"file":{"name":VIDEO}},"B":{"file":{"name":OTHER}}},"other":{"C":{"file":{"name":VIDEO}}}}})).unwrap();
+    let mut late = state(210., false);
+    late["State"]["playstate"]["doSeek"] = json!(true);
+    late["State"]["ignoringOnTheFly"] = json!({"server":4});
+    s.receive(late).unwrap();
+    let reply = &s.outgoing.last().unwrap()["State"];
+    assert_eq!(reply["ignoringOnTheFly"]["server"], 4);
+    assert_eq!(reply["ping"]["latencyCalculation"], 42.5);
+    assert!(reply["playstate"].is_null());
+    s.receive(json!({"Set":{"user":{"B":{"file":{"name":"https://youtu.be/aqz-KE-bpKQ?t=2","yucha_youtube":{"height":480}}}}}})).unwrap();
+    assert!(!s.events.iter().any(|e| matches!(e, Event::Player(_))));
+    s.receive(state(35., false)).unwrap();
+    assert!(s.events.contains(&Event::Player(PlayerAction::Seek(35.))));
+    assert!(
+        s.events
+            .contains(&Event::Player(PlayerAction::Pause(false)))
+    );
+    s.events.clear();
+    let mut hd = Media::new(VIDEO, 0, 100.);
+    hd.youtube = Some(Youtube {
+        height: 1080,
+        ..Default::default()
+    });
+    s.command(Command::Media(Some(hd)));
+    assert!(s.events.is_empty());
+    let mut seek = state(70., true);
+    seek["State"]["playstate"]["doSeek"] = json!(true);
+    s.receive(seek).unwrap();
+    assert!(s.events.contains(&Event::Player(PlayerAction::Seek(70.))));
+    assert!(s.events.contains(&Event::Player(PlayerAction::Pause(true))));
+}
+
+#[test]
+fn youtube_opens_at_the_position_of_an_existing_viewer() {
+    let mut s = joined("1.7.7", json!({}));
+    s.receive(json!({"List":{"r":{"B":{"file":{"name":VIDEO}}}}}))
+        .unwrap();
+    s.receive(state(37., true)).unwrap();
+    s.command(Command::Media(Some(Media::new(VIDEO, 0, 80.))));
+    assert!(s.events.contains(&Event::Player(PlayerAction::Seek(37.))));
+}

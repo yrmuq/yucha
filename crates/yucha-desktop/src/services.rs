@@ -128,6 +128,39 @@ fn version(tag: &str) -> Option<[u32; 3]> {
         .ok()
 }
 
+fn link_field(
+    ui: &mut egui::Ui,
+    url: &mut String,
+    focus: &mut bool,
+    error: &mut Option<u32>,
+) -> bool {
+    let mut edit = TextEdit::singleline(url)
+        .align(egui::Align2::LEFT_CENTER)
+        .margin(egui::Margin::symmetric(12, 10))
+        .min_size(egui::vec2(100., 40.))
+        .hint_text("https://youtu.be/…")
+        .desired_width(f32::INFINITY)
+        .char_limit(4096)
+        .show(ui);
+    let paste = edit.response.secondary_clicked();
+    if std::mem::take(focus) || paste {
+        edit.response.request_focus();
+    }
+    if paste {
+        // Select first so an empty clipboard leaves the previous link intact.
+        edit.state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::select_all(&edit.galley)));
+        edit.state.store(ui.ctx(), edit.response.id);
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+    if edit.response.changed() {
+        *error = None;
+    }
+    ui.input(|i| i.key_pressed(Key::Enter))
+}
+
 impl App {
     pub fn modal_open(&self) -> bool {
         self.dialog.visible() || self.services.dialog.is_some() || self.services.closing.is_some()
@@ -311,22 +344,7 @@ impl App {
                 .max_height((ctx.content_rect().height() - reserve).clamp(68., 415.));
             match &mut dialog {
                 Dialog::Link { url, focus } => {
-                    let edit = ui.add(
-                        TextEdit::singleline(url)
-                            .align(egui::Align2::LEFT_CENTER)
-                            .margin(egui::Margin::symmetric(12, 10))
-                            .min_size(egui::vec2(100., 40.))
-                            .hint_text("https://youtu.be/…")
-                            .desired_width(f32::INFINITY)
-                            .char_limit(4096),
-                    );
-                    if std::mem::take(focus) {
-                        edit.request_focus();
-                    }
-                    if edit.changed() {
-                        self.services.error = None;
-                    }
-                    submit = ui.input(|i| i.key_pressed(Key::Enter));
+                    submit = link_field(ui, url, focus, &mut self.services.error);
                 }
                 Dialog::Proxy(form) => {
                     let changed = scroll
@@ -463,6 +481,72 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, PointerButton, RawInput, Theme, ViewportCommand, ViewportId};
+
+    #[test]
+    fn right_click_replaces_the_link_only_on_paste_and_waits_for_enter() {
+        for (theme, width, scale) in [(Theme::Light, 240., 1.7), (Theme::Dark, 500., 1.)] {
+            let ctx = Context::default();
+            ctx.set_theme(theme);
+            ctx.set_pixels_per_point(scale);
+            let mut url = "Старая неверная ссылка".to_owned();
+            let mut error = Some(9301);
+            let mut focus = false;
+            let mut frame = |events| {
+                let mut submit = false;
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(width);
+                        submit = link_field(ui, &mut url, &mut focus, &mut error);
+                    },
+                );
+                output.textures_delta.clear();
+                let paste = output.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::RequestPaste);
+                (url.clone(), error, paste, submit)
+            };
+            let pos = egui::pos2(width * 0.5, 20.);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let original = frame(vec![]);
+            assert_eq!(
+                frame(vec![Event::PointerMoved(pos), button(true)]),
+                original
+            );
+            assert_eq!(
+                frame(vec![button(false)]),
+                (original.0.clone(), Some(9301), true, false)
+            );
+            assert_eq!(frame(vec![]), original);
+            frame(vec![button(true)]);
+            assert!(frame(vec![button(false)]).2);
+            let new_url = "https://youtu.be/abcdefghijk";
+            assert_eq!(
+                frame(vec![Event::Paste(new_url.into())]),
+                (new_url.into(), None, false, false)
+            );
+            let keyboard = frame(vec![Event::Paste("?t=2".into())]);
+            assert_eq!(keyboard.0, format!("{new_url}?t=2"));
+            let enter = Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            assert!(frame(vec![enter]).3);
+        }
+    }
+
     #[test]
     fn compare_release_versions_numerically() {
         assert!(version("1.10.2") > version("1.9.9-dev.5"));

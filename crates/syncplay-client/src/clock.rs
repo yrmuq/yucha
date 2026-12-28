@@ -35,9 +35,17 @@ impl Sample {
     }
 }
 
+pub(crate) enum SyncMode {
+    Observe(Option<String>),
+    Follow,
+    Publish,
+    Wait,
+}
+
 pub(crate) struct Clock {
     local: Sample,
     global: Option<Sample>,
+    observed_video: Option<String>,
     before_seek: Option<f64>,
     pending: u64,
     slowed: bool,
@@ -52,6 +60,7 @@ impl Default for Clock {
         Self {
             local: Sample::new(Playback::default()),
             global: None,
+            observed_video: None,
             before_seek: None,
             pending: 0,
             slowed: false,
@@ -70,6 +79,17 @@ impl Clock {
             local: self.local,
             ..Self::default()
         };
+    }
+
+    pub fn start_video(&mut self, peer_video: Option<&str>, events: &mut Vec<Event>) {
+        self.speed(false, events);
+        self.before_seek = None;
+        self.behind_since = None;
+        self.pending = 0;
+        self.observe(Playback::default());
+        if self.observed_video.take().as_deref() != peer_video || peer_video.is_none() {
+            self.global = None;
+        }
     }
 
     pub fn observe(&mut self, playback: Playback) {
@@ -252,16 +272,24 @@ impl Clock {
         &mut self,
         msg: &Value,
         username: &str,
-        loaded: bool,
+        mode: SyncMode,
         can_control: bool,
         opts: &Options,
         events: &mut Vec<Event>,
     ) -> Value {
+        let follow = matches!(mode, SyncMode::Follow);
         let ignore = &msg["ignoringOnTheFly"];
-        if ignore["server"].is_u64() || ignore["client"].as_u64() == Some(self.pending) {
+        if (ignore["server"].is_u64() && !matches!(mode, SyncMode::Wait))
+            || ignore["client"].as_u64() == Some(self.pending)
+        {
             self.pending = 0;
         }
         self.ping(&msg["ping"]);
+        if matches!(mode, SyncMode::Wait | SyncMode::Publish) {
+            self.speed(false, events);
+            let report = matches!(mode, SyncMode::Publish) && self.pending == 0;
+            return self.packet(opts, report, false, true, msg);
+        }
         let incoming = &msg["playstate"];
         if self.pending == 0
             && let Some(paused) = incoming["paused"].as_bool()
@@ -271,7 +299,12 @@ impl Clock {
             let state = Playback { position, paused };
             let user = incoming["setBy"].as_str().map(str::to_owned);
             let seek = incoming["doSeek"].as_bool().unwrap_or(false);
-            if loaded {
+            self.observed_video = if let SyncMode::Observe(video) = mode {
+                video
+            } else {
+                None
+            };
+            if follow {
                 self.correction(
                     state,
                     seek,
@@ -289,6 +322,6 @@ impl Clock {
                 rtt: self.rtt,
             });
         }
-        self.packet(opts, loaded, false, false, msg)
+        self.packet(opts, follow, false, false, msg)
     }
 }
