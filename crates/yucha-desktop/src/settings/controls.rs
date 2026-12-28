@@ -1,26 +1,80 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::{icons, palette::Palette};
+use crate::{
+    chrome::{hint, line_top},
+    icons,
+    palette::Palette,
+};
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Rect, Response, RichText, Role,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, vec2,
+    Align, Color32, CursorIcon, FontId, Frame, Layout, Rect, Response, RichText, Role, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, vec2,
 };
 use std::ops::RangeInclusive;
 use yucha_core::i18n::Catalog;
 
-pub(super) struct View<'a> {
+pub(crate) struct View<'a> {
     pub p: &'a Palette,
     pub lang: &'a Catalog,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Look {
+pub(crate) enum Look {
     Primary,
     Outline,
     Flat,
     Icon,
     Tab { selected: bool, compact: bool },
+}
+
+/// One focusable target for the entire labelled row, including wrapped labels.
+pub(crate) fn toggle(ui: &mut Ui, p: &Palette, label: &str, value: &mut bool) -> Response {
+    let width = ui.available_width();
+    let text = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(14.),
+        p.text,
+        (width - 54.).max(1.),
+    );
+    let (row, hit) =
+        ui.allocate_exact_size(vec2(width, (text.size().y + 6.).max(32.)), Sense::click());
+    ui.painter().galley(
+        egui::pos2(row.left(), line_top(&text, row.center().y)),
+        text,
+        p.text,
+    );
+    let rect = Rect::from_center_size(row.right_center() - vec2(20., 0.), vec2(40., 23.));
+    switch(ui, p, label, value, rect, hit)
+}
+
+fn switch(
+    ui: &Ui,
+    p: &Palette,
+    label: &str,
+    value: &mut bool,
+    rect: Rect,
+    mut hit: Response,
+) -> Response {
+    if hit.clicked() {
+        *value = !*value;
+        hit.mark_changed();
+    }
+    hit.widget_info(|| WidgetInfo::selected(Role::CheckBox, hit.enabled(), *value, label));
+    let t = crate::motion::ease(ui.ctx(), hit.id, *value, 0.135);
+    let back = p.muted.lerp_to_gamma(p.accent, t);
+    let knob = p.surface.lerp_to_gamma(p.on_accent, t);
+    ui.painter().rect_filled(rect, 12, back);
+    ui.painter()
+        .circle_filled(rect.left_center() + vec2(11.5 + 17. * t, 0.), 8., knob);
+    if hit.has_focus() && !matches!(hit.focused_via(), Some(egui::FocusDirection::None)) {
+        ui.painter().rect_stroke(
+            rect.expand(2.),
+            14,
+            Stroke::new(1.5, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    hit.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 impl View<'_> {
@@ -80,11 +134,14 @@ impl View<'_> {
             icons::paint(painter, icon, rect.center() - vec2(shift, 0.0), 16.0, fg);
         }
         if !icon_only && (fits || !has_icon) {
-            let top_left = rect.center() + vec2(offset / 2.0, 0.0) - text.size() / 2.0;
+            let top_left = egui::pos2(
+                rect.center().x + (offset - text.size().x) / 2.,
+                line_top(&text, rect.center().y),
+            );
             painter.with_clip_rect(rect).galley(top_left, text, fg);
         }
         if icon_only || !fits {
-            response.on_hover_text(label.as_ref())
+            hint(response, &label)
         } else {
             response
         }
@@ -139,7 +196,7 @@ impl View<'_> {
         }
         let row = row.shrink2(vec2(pad, 0.0));
         let y = if stacked { 17.0 } else { height / 2.0 };
-        let origin = row.min + vec2(0.0, y - text.size().y / 2.0);
+        let origin = row.min + vec2(0.0, line_top(&text, y));
         ui.painter()
             .with_clip_rect(row)
             .galley(origin, text, self.p.text);
@@ -160,29 +217,8 @@ impl View<'_> {
     pub fn toggle(&self, ui: &mut Ui, id: u32, value: &mut bool) {
         self.row_with_bounds(ui, id, 42.0, |ui, row| {
             let (control, rect) = ui.allocate_space(vec2(40.0, 23.0));
-            let mut hit = ui.interact(row, control, Sense::click());
-            if hit.clicked() {
-                *value = !*value;
-                hit.mark_changed();
-            }
-            hit.widget_info(|| {
-                WidgetInfo::selected(Role::CheckBox, true, *value, self.lang.tr(id))
-            });
-            let t = crate::motion::ease(ui.ctx(), hit.id, *value, 0.135);
-            let back = self.p.muted.lerp_to_gamma(self.p.accent, t);
-            let knob = self.p.surface.lerp_to_gamma(self.p.on_accent, t);
-            ui.painter().rect_filled(rect, 12, back);
-            ui.painter()
-                .circle_filled(rect.left_center() + vec2(11.5 + 17.0 * t, 0.0), 8.0, knob);
-            if hit.hovered() || hit.has_focus() {
-                ui.painter().rect_stroke(
-                    rect.expand(2.0),
-                    14,
-                    Stroke::new(1.0, self.p.accent),
-                    StrokeKind::Outside,
-                );
-            }
-            hit.on_hover_cursor(CursorIcon::PointingHand);
+            let hit = ui.interact(row, control, Sense::click());
+            switch(ui, self.p, &self.lang.tr(id), value, rect, hit);
         });
     }
 
@@ -241,23 +277,15 @@ impl View<'_> {
             {
                 *value = value.saturating_add(change).min(*range.end());
             }
-            ui.painter().text(
-                bar.center(),
-                Align2::CENTER_CENTER,
-                format!("{value}{unit}"),
+            crate::chrome::line_label(
+                ui,
+                bar.shrink2(vec2(32., 0.)),
+                &format!("{value}{unit}"),
                 FontId::proportional(14.0),
                 self.p.text,
+                true,
             );
         });
-    }
-
-    pub fn text_input(ui: &mut Ui, text: &mut String, password: bool) {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .password(password)
-                .desired_width(ui.available_width() - 18.0)
-                .margin(egui::Margin::symmetric(8, 7)),
-        );
     }
 
     pub fn source(&self, ui: &mut Ui, file: &mut String) -> bool {
@@ -282,12 +310,12 @@ impl View<'_> {
                 None => {}
             }
             if let Some(response) = ui.ctx().read_response(id.with(0usize)) {
-                response.on_hover_text(self.lang.tr(9012));
+                hint(response, &self.lang.tr(9012));
             }
             if !file.is_empty()
                 && let Some(response) = ui.ctx().read_response(id.with(1usize))
             {
-                response.on_hover_text(file.as_str());
+                hint(response, file);
             }
         });
         if !file.is_empty() {
@@ -307,7 +335,7 @@ impl View<'_> {
                 ui.add(
                     egui::Label::new(RichText::new(text).color(self.p.muted).size(13.0)).truncate(),
                 )
-                .on_hover_text(text);
+                .on_hover_text(crate::chrome::hint_text(text));
             });
     }
 
@@ -324,7 +352,7 @@ impl View<'_> {
             let (chip, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
             ui.painter()
                 .circle(chip.center(), 11.0, color, Stroke::new(1.0, p.border));
-            response.on_hover_text(color.to_hex());
+            hint(response, &color.to_hex());
         }
     }
 }

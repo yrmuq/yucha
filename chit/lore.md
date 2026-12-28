@@ -9,6 +9,7 @@
 - Keep the dev profile separate from stable so testing cannot change the viewer’s room, session or preferences.
 - Apply remote play, pause and seek corrections locally without reporting them as new user actions to avoid feedback loops.
 - Open the first added playlist item paused. Later additions, including links shared by room participants, must leave current playback unchanged.
+- YouTube browser access is opt-in. Remember the selected local profile for fallback playback. Keep it separate from room data and avoid copying browser cookies into the app. Older file sessions remain usable until removed.
 - If an enabled proxy fails, block YouTube and update requests to avoid silently switching to a direct connection. Apply this to Syncplay only when room traffic is routed through that proxy.
 - In a connected room, Space marks an unready user ready without directly toggling playback; once ready, Space toggles playback.
 - Preserve all saved rooms when resetting general settings. Room changes and resets save independently of appearance previews. Wait for server confirmation before changing the startup room. Disconnect keeps the profile and disables auto-join.

@@ -124,7 +124,7 @@ fn main() -> std::process::ExitCode {
 enum Pick {
     Media,
     Image,
-    Cookies,
+    BrowserImage,
 }
 
 struct Picker {
@@ -244,7 +244,7 @@ impl App {
             .tr(match kind {
                 Pick::Image => 9102,
                 Pick::Media => 9135,
-                Pick::Cookies => 9300,
+                Pick::BrowserImage => 9341,
             })
             .into_owned();
         let ctx = ctx.clone();
@@ -252,9 +252,9 @@ impl App {
             .name("file-dialog".into())
             .spawn(move || {
                 let dialog = rfd::FileDialog::new().set_title(&title);
-                let files = if kind == Pick::Cookies {
+                let files = if kind == Pick::BrowserImage {
                     dialog
-                        .add_filter(&title, &["txt"])
+                        .add_filter("AppImage", &["AppImage", "appimage"])
                         .pick_file()
                         .into_iter()
                         .collect()
@@ -291,9 +291,9 @@ impl App {
                 Ok(picked) => {
                     let kind = picker.kind;
                     self.picker = None;
-                    if kind == Pick::Cookies {
+                    if kind == Pick::BrowserImage {
                         if let Some(file) = picked.first() {
-                            self.cookies(Some(file));
+                            self.services.browser_image(ctx, file);
                         }
                         return;
                     }
@@ -688,8 +688,7 @@ impl eframe::App for App {
             Some(DialogAction::Save(draft)) => self.save_settings(*draft),
             Some(DialogAction::Room(choice)) => self.room_choice(choice),
             Some(DialogAction::Proxy) => self.services.open_proxy(),
-            Some(DialogAction::Youtube) => self.pick(&ctx, Pick::Cookies),
-            Some(DialogAction::RemoveYoutube) => self.cookies(None),
+            Some(DialogAction::Youtube) => self.services.open_youtube(&ctx),
             Some(DialogAction::Update) => self.services.update(&ctx),
             Some(DialogAction::ResetDev) => {
                 if self.store.reset_dev().is_err() {

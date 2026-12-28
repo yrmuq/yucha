@@ -1,0 +1,495 @@
+// Copyright (C) 2026 yrmuq
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Local profile chooser. Discovery looks at profile directories only.
+use crate::{CHANNEL, network::save_private};
+use serde_json::{Value, json};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+const SELECTION: &str = "youtube-browser.json";
+const IMPORTED: &str = "youtube-cookies.txt";
+
+struct Browser {
+    name: &'static str,
+    key: &'static str,
+    folder: &'static str,
+    flatpak: &'static str,
+}
+
+const BROWSERS: &[Browser] = &[
+    Browser {
+        name: "Firefox",
+        key: "firefox",
+        folder: "mozilla/firefox",
+        flatpak: "org.mozilla.firefox",
+    },
+    Browser {
+        name: "Chrome",
+        key: "chrome",
+        folder: "google-chrome",
+        flatpak: "com.google.Chrome",
+    },
+    Browser {
+        name: "Chromium",
+        key: "chromium",
+        folder: "chromium",
+        flatpak: "org.chromium.Chromium",
+    },
+    Browser {
+        name: "Brave",
+        key: "brave",
+        folder: "BraveSoftware/Brave-Browser",
+        flatpak: "com.brave.Browser",
+    },
+    Browser {
+        name: "Vivaldi",
+        key: "vivaldi",
+        folder: "vivaldi",
+        flatpak: "com.vivaldi.Vivaldi",
+    },
+    Browser {
+        name: "Edge",
+        key: "edge",
+        folder: "microsoft-edge",
+        flatpak: "com.microsoft.Edge",
+    },
+    Browser {
+        name: "Opera",
+        key: "opera",
+        folder: "opera",
+        flatpak: "com.opera.Opera",
+    },
+];
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Session {
+    Browser { key: &'static str, path: PathBuf },
+    Imported(PathBuf),
+}
+
+impl Session {
+    pub fn current() -> Option<Self> {
+        Self::read(&CHANNEL.config_dir().ok()?)
+    }
+
+    fn read(dir: &Path) -> Option<Self> {
+        let file = dir.join(SELECTION);
+        if let Ok(meta) = file.symlink_metadata() {
+            if !meta.is_file() || meta.len() > 32768 {
+                return None;
+            }
+            let data: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+            let key = BROWSERS.iter().find(|b| b.key == data["browser"])?.key;
+            let path = PathBuf::from(data["profile"].as_str()?);
+            return valid_path(&path).then_some(Self::Browser { key, path });
+        }
+        let previous = dir.join(IMPORTED);
+        previous.is_file().then_some(Self::Imported(previous))
+    }
+
+    pub fn apply(selection: Option<&Self>) -> io::Result<()> {
+        Self::write(&CHANNEL.config_dir()?, selection)
+    }
+
+    fn write(dir: &Path, selection: Option<&Self>) -> io::Result<()> {
+        let file = dir.join(SELECTION);
+        if let Some(Self::Browser { key, path }) = selection {
+            if !valid_path(path) || !path.is_dir() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let data = json!({"browser": key, "profile": path});
+            return save_private(&file, data.to_string().as_bytes());
+        }
+        if selection.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for file in [dir.join(IMPORTED), file] {
+            match fs::remove_file(file) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .to_str()
+            .is_some_and(|s| !s.contains("::") && !s.contains(char::is_control))
+}
+
+pub struct Source {
+    pub name: String,
+    pub profiles: Vec<(String, Session)>,
+}
+
+#[derive(Default)]
+pub struct Discovery {
+    pub sources: Vec<Source>,
+    pub available: bool,
+    pub image_missing: bool,
+    pub image_selected: bool,
+}
+
+impl Discovery {
+    pub fn scan(selected: Option<&Session>, image: Option<&Path>) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mut found = Self::default();
+        let Some(home) = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        else {
+            return found;
+        };
+        let config = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        found.available = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
+            p.is_absolute()
+                && p.join("yt-dlp")
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        });
+        found.installed(&home, &config);
+        found.appimages(Path::new("/opt"));
+        let data = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        found.launchers(&data.join("applications"));
+        if let Some(image) = image {
+            if let Some(index) = found.portable(image) {
+                found.sources.swap(0, index);
+                found.image_selected = true;
+            } else {
+                found.image_missing = true;
+            }
+        }
+        if let Some(Session::Browser { path, .. }) = selected {
+            for ancestor in path.ancestors() {
+                if let Some(s) = ancestor.to_str()
+                    && let Some(base) = s
+                        .strip_suffix(".home")
+                        .or_else(|| s.strip_suffix(".config"))
+                    && base.to_ascii_lowercase().ends_with(".appimage")
+                {
+                    found.portable(Path::new(base));
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    fn installed(&mut self, home: &Path, config: &Path) {
+        for b in BROWSERS {
+            self.add(b, "RPM / DEB", &config.join(b.folder));
+            let flat = home.join(".var/app").join(b.flatpak);
+            self.add(b, "Flatpak", &flat.join("config").join(b.folder));
+            if b.key == "firefox" {
+                self.add(b, "RPM / DEB", &home.join(".mozilla/firefox"));
+                self.add(b, "Flatpak", &flat.join(".mozilla/firefox"));
+                self.add(
+                    b,
+                    "Snap",
+                    &home.join("snap/firefox/common/.mozilla/firefox"),
+                );
+            } else if b.key == "chromium" {
+                self.add(b, "Snap", &home.join("snap/chromium/common/chromium"));
+            }
+        }
+        // No recursive search through the home directory, no execution of AppImages.
+        for root in [
+            "",
+            "Applications",
+            "AppImages",
+            "Downloads",
+            "Загрузки",
+            "Desktop",
+            "Рабочий стол",
+            ".local/bin",
+        ] {
+            self.appimages(&home.join(root));
+        }
+    }
+
+    fn appimages(&mut self, root: &Path) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        let mut images: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+                    && p.is_file()
+            })
+            .collect();
+        images.sort();
+        for path in images {
+            self.portable(&path);
+        }
+    }
+
+    fn launchers(&mut self, root: &Path) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "desktop")
+                || !entry
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+            {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            // Only recognize a direct absolute launcher target. Never interpret shell syntax.
+            let Some(exec) = text.lines().find_map(|line| line.strip_prefix("Exec=")) else {
+                continue;
+            };
+            let target = match exec.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"').map(|(target, _)| target),
+                None => exec.split_whitespace().next(),
+            };
+            if let Some(image) = target.map(Path::new)
+                && image.is_absolute()
+                && image
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+                && image.is_file()
+            {
+                self.portable(image);
+            }
+        }
+    }
+
+    fn portable(&mut self, image: &Path) -> Option<usize> {
+        let file = image.file_name()?.to_str()?;
+        let stem = image.file_stem()?.to_str()?;
+        let home = image.with_file_name(format!("{file}.home"));
+        let config = image.with_file_name(format!("{file}.config"));
+        let has_portable_dirs = home.is_dir() || config.is_dir();
+        for b in BROWSERS {
+            if !has_portable_dirs {
+                // AppImages without a portable directory share the usual Linux profile.
+                if stem.to_ascii_lowercase().contains(b.key)
+                    && let Some(i) = self.sources.iter().position(|s| {
+                        s.name == format!("{} · RPM / DEB", b.name)
+                            || s.name == format!("{} · RPM / DEB + AppImage", b.name)
+                    })
+                {
+                    self.sources[i].name = format!("{} · RPM / DEB + AppImage", b.name);
+                    return Some(i);
+                }
+                continue;
+            }
+            let label = if stem.eq_ignore_ascii_case(b.name) {
+                "AppImage"
+            } else {
+                file
+            };
+            self.add(b, label, &config.join(b.folder));
+            self.add(b, label, &home.join(".config").join(b.folder));
+            if b.key == "firefox" {
+                self.add(b, label, &home.join(".mozilla/firefox"));
+            }
+            if let Some(i) = self
+                .sources
+                .iter()
+                .position(|s| s.name == format!("{} · {label}", b.name))
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn add(&mut self, browser: &Browser, origin: &str, root: &Path) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        let name = format!("{} · {origin}", browser.name);
+        let mut profiles = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(label) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = entry.path();
+            let is_profile = match browser.key {
+                "firefox" => path.join("prefs.js").is_file() || path.join("times.json").is_file(),
+                _ => {
+                    label == "Default"
+                        || label
+                            .strip_prefix("Profile ")
+                            .is_some_and(|n| n.parse::<u32>().is_ok())
+                }
+            };
+            if is_profile && valid_path(&path) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                profiles.push((
+                    label,
+                    Session::Browser {
+                        key: browser.key,
+                        path,
+                    },
+                ));
+            }
+        }
+        if profiles.is_empty()
+            && browser.key == "opera"
+            && root.join("Preferences").is_file()
+            && valid_path(root)
+        {
+            profiles.push((
+                "Opera".into(),
+                Session::Browser {
+                    key: browser.key,
+                    path: root.to_owned(),
+                },
+            ));
+        }
+        if profiles.is_empty() {
+            return;
+        }
+        if let Some(source) = self.sources.iter_mut().find(|s| s.name == name) {
+            profiles.retain(|p| !source.profiles.iter().any(|other| other.1 == p.1));
+            source.profiles.extend(profiles);
+            source.profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        } else {
+            profiles.sort_by(|a, b| a.0.cmp(&b.0));
+            self.sources.push(Source { name, profiles });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn profile(parent: &Path, b: &Browser) -> PathBuf {
+        let path = parent.join(b.folder).join(if b.key == "firefox" {
+            "demo.default"
+        } else {
+            "Default"
+        });
+        fs::create_dir_all(&path).unwrap();
+        if b.key == "firefox" {
+            fs::write(path.join("prefs.js"), "").unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn separates_system_flatpak_and_portable_profiles_without_opening_a_browser() {
+        let home = tempdir().unwrap();
+        let base = home.path();
+        let config = base.join(".config");
+        for browser in BROWSERS {
+            profile(&config, browser);
+            profile(
+                &base.join(".var/app").join(browser.flatpak).join("config"),
+                browser,
+            );
+            let image = base
+                .join("Applications")
+                .join(format!("{}.AppImage", browser.name));
+            profile(&image.with_extension("AppImage.config"), browser);
+            fs::write(image, "").unwrap();
+        }
+        fs::create_dir_all(config.join("google-chrome/Profile 4")).unwrap();
+        fs::create_dir_all(config.join("google-chrome/Guest Profile")).unwrap();
+        let mut found = Discovery::default();
+        found.installed(base, &config);
+        assert_eq!(found.sources.len(), BROWSERS.len() * 3);
+        for b in BROWSERS {
+            for origin in ["RPM / DEB", "Flatpak", "AppImage"] {
+                let name = format!("{} · {origin}", b.name);
+                let source = found.sources.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(
+                    source.profiles.len(),
+                    if name == "Chrome · RPM / DEB" { 2 } else { 1 }
+                );
+            }
+        }
+        let i = found
+            .portable(&base.join("Applications/Brave.AppImage"))
+            .unwrap();
+        assert_eq!(found.sources[i].profiles.len(), 1);
+    }
+
+    #[test]
+    fn recognizes_a_registered_appimage_outside_default_folders() {
+        let dir = tempdir().unwrap();
+        let image = dir.path().join("Custom Location/Browser.AppImage");
+        profile(
+            &image.with_extension("AppImage.home").join(".config"),
+            &BROWSERS[1],
+        );
+        fs::write(&image, "").unwrap();
+        fs::write(
+            dir.path().join("app.desktop"),
+            format!("[Desktop Entry]\nExec=\"{}\" %U\n", image.display()),
+        )
+        .unwrap();
+        let mut found = Discovery::default();
+        found.launchers(dir.path());
+        assert_eq!(found.sources[0].name, "Chrome · Browser.AppImage");
+    }
+
+    #[test]
+    fn firefox_legacy_home_and_shared_appimage_profile() {
+        let home = tempdir().unwrap();
+        let base = home.path();
+        let dir = base.join(".mozilla/firefox/test");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prefs.js"), "").unwrap();
+        let mut found = Discovery::default();
+        found.installed(base, &base.join(".config"));
+        let i = found.portable(&base.join("Firefox.AppImage")).unwrap();
+        assert!(found.sources[i].name.contains("AppImage"));
+        assert_eq!(found.sources[i].profiles.len(), 1);
+        let portable = base.join("other.AppImage.home/.mozilla/firefox/Personal");
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join("times.json"), "{}").unwrap();
+        let j = found.portable(&base.join("other.AppImage")).unwrap();
+        assert_ne!(i, j);
+    }
+
+    #[test]
+    fn only_the_explicit_choice_is_saved_and_missing_profiles_never_switch_automatically() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let profile = profile(base, &BROWSERS[0]);
+        let choice = Session::Browser {
+            key: "firefox",
+            path: profile.clone(),
+        };
+        assert!(Session::read(base).is_none());
+        let old = base.join(IMPORTED);
+        fs::write(&old, "# prior format").unwrap();
+        assert!(matches!(Session::read(base), Some(Session::Imported(_))));
+        Session::write(base, Some(&choice)).unwrap();
+        assert!(Session::read(base).as_ref() == Some(&choice));
+        let path = base.join(SELECTION);
+        let data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data, json!({"browser": "firefox", "profile": profile}));
+        fs::rename(&profile, base.join("moved")).unwrap();
+        assert!(Session::write(base, Some(&choice)).is_err());
+        assert!(Session::read(base).as_ref() == Some(&choice));
+        fs::write(&path, r#"{"browser":"unknown","profile":"/tmp"}"#).unwrap();
+        assert!(Session::read(base).is_none());
+        Session::write(base, None).unwrap();
+        assert!(!path.exists() && !old.exists());
+    }
+}

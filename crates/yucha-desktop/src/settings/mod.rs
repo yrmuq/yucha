@@ -4,13 +4,15 @@
 //! Room, playback and live appearance preferences. Cancel drops the entire preview.
 
 mod controls;
+mod menus;
 mod pages;
 pub(crate) mod rooms;
 mod tabbar;
+pub(crate) use menus::{cache_families, dropdown};
 pub(crate) use tabbar::pills;
 
 use crate::{CHANNEL, VERSION, motion, palette::Palette};
-use controls::{Look, View};
+pub(crate) use controls::{Look, View, toggle};
 use egui::{
     Color32, Context, FontId, Frame, Modal, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
     vec2,
@@ -28,7 +30,6 @@ pub enum DialogAction {
     Proxy,
     Update,
     Youtube,
-    RemoveYoutube,
     Room(rooms::Choice),
 }
 
@@ -343,10 +344,10 @@ impl View<'_> {
             self.step(ui, 29, &mut a.ui_font_size, 10..=16, 1, "");
         });
         self.section(ui, 55, |ui| {
-            self.row(ui, 9004, 225.0, |ui| {
+            self.row(ui, 9004, 264.0, |ui| {
                 let color = Color32::from_hex(&a.sub_color).unwrap_or(Color32::WHITE);
                 self.swatch(ui, &mut a.sub_color, color);
-                Self::text_input(ui, &mut a.sub_font, false);
+                menus::subtitle_font(ui, self.p, &mut a.sub_font);
             });
             self.step(ui, 54, &mut a.sub_font_size, 52..=58, 1, "");
         });
@@ -361,32 +362,38 @@ impl View<'_> {
                     ("Russian", "Русский".into()),
                     ("English", "English".into()),
                 ];
-                let selected = languages
+                let active = languages
                     .iter()
-                    .find(|(k, _)| *k == a.language)
-                    .unwrap_or(&languages[0]);
-                egui::ComboBox::from_id_salt("language")
-                    .width(ui.available_width())
-                    .selected_text(selected.1.as_ref())
-                    .show_ui(ui, |ui| {
-                        for (key, name) in &languages {
-                            ui.selectable_value(&mut a.language, key.to_string(), name.as_ref());
-                        }
-                    });
+                    .position(|(k, _)| *k == a.language)
+                    .unwrap_or(0);
+                let names = languages.each_ref().map(|(_, label)| label.as_ref());
+                if let Some(i) = dropdown(
+                    ui,
+                    self.p,
+                    ui.make_persistent_id("language"),
+                    active,
+                    &names,
+                ) {
+                    a.language = languages[i].0.to_owned();
+                }
             });
             self.row(ui, 144, 172.0, |ui| {
-                egui::ComboBox::from_id_salt("yt-quality")
-                    .width(ui.available_width())
-                    .selected_text(format!("{}p", a.youtube_quality))
-                    .show_ui(ui, |ui| {
-                        for height in YOUTUBE_QUALITIES.into_iter().rev() {
-                            ui.selectable_value(
-                                &mut a.youtube_quality,
-                                height,
-                                format!("{height}p"),
-                            );
-                        }
-                    });
+                let mut heights = YOUTUBE_QUALITIES;
+                heights.reverse();
+                let active = heights
+                    .iter()
+                    .position(|&h| h == a.youtube_quality)
+                    .unwrap_or(0);
+                let names = heights.map(|h| format!("{h}p"));
+                if let Some(i) = dropdown(
+                    ui,
+                    self.p,
+                    ui.make_persistent_id("yt-quality"),
+                    active,
+                    &names.each_ref().map(String::as_str),
+                ) {
+                    a.youtube_quality = heights[i];
+                }
             });
             self.segments(ui, 115, &mut a.main_panel, &[("left", 117), ("right", 116)]);
             self.step(ui, 90, &mut a.panel_width, 240..=900, 10, "");
@@ -408,33 +415,18 @@ impl View<'_> {
     fn connections(&self, ui: &mut Ui) -> Option<DialogAction> {
         let mut result = None;
         self.section(ui, 9202, |ui| {
-            self.row(ui, 179, 156., |ui| {
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
-                if self
-                    .button(ui, r, 9203, "settings", Look::Outline)
-                    .clicked()
-                {
-                    result = Some(DialogAction::Proxy);
-                }
-            });
-            self.row(ui, 124, 305., |ui| {
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
-                let (import, remove) = r.split_left_right_at_x(r.center().x);
-                if self
-                    .button(ui, import.shrink(2.), 129, "folder", Look::Outline)
-                    .clicked()
-                {
-                    result = Some(DialogAction::Youtube);
-                }
-                if self
-                    .button(ui, remove.shrink(2.), 134, "", Look::Outline)
-                    .clicked()
-                {
-                    result = Some(DialogAction::RemoveYoutube);
-                }
-            });
+            for (id, action) in [(179, DialogAction::Proxy), (124, DialogAction::Youtube)] {
+                self.row(ui, id, 156., |ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+                    if self
+                        .button(ui, r, 9203, "settings", Look::Outline)
+                        .clicked()
+                    {
+                        result = Some(action);
+                    }
+                });
+            }
         });
         result
     }

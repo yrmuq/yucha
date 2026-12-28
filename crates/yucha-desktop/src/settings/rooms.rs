@@ -83,6 +83,7 @@ impl Editor {
             ] {
                 view.row(ui, id, if id == 18 { 105. } else { 312. }, |ui| {
                     let edit = egui::TextEdit::singleline(text)
+                        .align(Align2::LEFT_CENTER)
                         .password(id == 20)
                         .desired_width(ui.available_width() - 18.)
                         .margin(egui::Margin::symmetric(8, 7));
@@ -325,13 +326,15 @@ impl View<'_> {
                 ] {
                     let text = paint.layout_no_wrap(label, FontId::proportional(size), color);
                     paint.galley(
-                        pos2(left + offset, r.top() + y - text.size().y * 0.5),
+                        pos2(left + offset, crate::chrome::line_top(&text, r.top() + y)),
                         text,
                         color,
                     );
                 }
                 let edit = self.button(ui, edit, 9404, "edit", Look::Icon);
-                if hit.on_hover_text(format!("{title}\n{details}")).clicked() || edit.clicked() {
+                if crate::chrome::hint(hit, &format!("{title}\n{details}")).clicked()
+                    || edit.clicked()
+                {
                     result = Some(Choice::Edit(Some(i)));
                 }
                 let action = if live || connecting { "minus" } else { "play" };

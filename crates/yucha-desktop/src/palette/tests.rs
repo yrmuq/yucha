@@ -12,24 +12,64 @@ fn save(path: &Path, rgba: [u8; 4]) {
         .unwrap();
 }
 
+fn luminance(color: Color32) -> f32 {
+    let c = egui::Rgba::from(color);
+    0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+}
+
 #[test]
-fn light_palettes_limit_glare_and_keep_text_and_links_legible() {
-    let luminance = |c: Color32| {
-        let c = egui::Rgba::from(c);
-        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
-    };
-    let contrast = |a, b| {
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    };
+fn light_palettes_keep_settings_rows_slightly_lighter_than_the_window() {
     let standard = Palette::standard(&Appearance::default(), false);
+    for fill in [standard.bg, standard.surface, standard.raised] {
+        assert!(fill.r() > fill.g() && fill.g() > fill.b());
+        assert!((5..=12).contains(&(fill.r() - fill.b())));
+    }
     let material = [0xe52643, 0x37b15a, 0x295eff, 0xffdd02, 0x808080]
         .map(|rgb| Pair::from_seed(Rgb::from_u32(rgb)).light);
     for palette in std::iter::once(standard).chain(material) {
         assert!(luminance(palette.surface) > luminance(palette.bg));
-        assert!(luminance(palette.bg) > luminance(palette.raised));
+        let lift = luminance(palette.raised) - luminance(palette.surface);
+        assert!((0.035..0.09).contains(&lift), "{palette:?}");
         for fill in [palette.bg, palette.surface, palette.raised] {
-            assert!((0.43..0.59).contains(&luminance(fill)), "{fill:?}");
+            assert!((0.72..0.91).contains(&luminance(fill)), "{fill:?}");
+        }
+    }
+}
+
+#[test]
+fn standard_sections_stay_neutral_when_the_user_chooses_blue_accents() {
+    let mut appearance = Appearance::default();
+    appearance.accent_color = "#0A67EF".into();
+    appearance.accent_color2 = "#86CAFF".into();
+    for dark in [false, true] {
+        let standard = Palette::standard(&Appearance::default(), dark);
+        assert!(standard.secondary.r() > standard.secondary.b());
+        if dark {
+            assert_eq!(standard.raised, Color32::from_gray(standard.raised.r()));
+        }
+        let custom = Palette::standard(&appearance, dark);
+        assert_eq!(custom.raised, standard.raised);
+        assert_eq!(custom.border, standard.border);
+        assert_eq!(custom.accent, Color32::from_rgb(10, 103, 239));
+        assert_eq!(custom.secondary, Color32::from_rgb(134, 202, 255));
+    }
+}
+
+#[test]
+fn default_and_material_palettes_keep_text_and_links_legible() {
+    let contrast = |a, b| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let standard = [false, true].map(|dark| Palette::standard(&Appearance::default(), dark));
+    let material = [0xe52643, 0x37b15a, 0x295eff, 0xffdd02, 0x808080]
+        .into_iter()
+        .flat_map(|rgb| {
+            let pair = Pair::from_seed(Rgb::from_u32(rgb));
+            [pair.light, pair.dark]
+        });
+    for palette in standard.into_iter().chain(material) {
+        for fill in [palette.bg, palette.surface, palette.raised] {
             for ink in [
                 palette.text,
                 palette.muted,

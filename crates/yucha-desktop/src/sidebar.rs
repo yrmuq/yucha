@@ -21,6 +21,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
     let mut system = Collection::default();
+    crate::settings::cache_families(&mut system);
     let mut cache = SourceCache::default();
     let mut query = system.query(&mut cache);
     query.set_families([
@@ -51,32 +52,15 @@ pub fn bold(size: f32) -> FontId {
 }
 
 fn title(ui: &Ui, r: Rect, label: &str, c: Palette, size: f32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), bold(size), c.text);
-    job.wrap.max_width = r.width();
-    job.wrap.max_rows = 1;
-    let galley = ui.painter().layout_job(job);
-    let top = r.left_center() - vec2(0., galley.size().y * 0.5);
-    ui.painter()
-        .with_clip_rect(r.intersect(ui.clip_rect()))
-        .galley(top, galley, c.text);
+    crate::chrome::line_label(ui, r, label, bold(size), c.text, false);
 }
 
 fn section(ui: &Ui, r: Rect, c: Palette) {
-    let fill = if c.dark {
-        c.bg.lerp_to_gamma(c.secondary, 0.09)
-    } else {
-        c.surface
-            .lerp_to_gamma(egui::Color32::WHITE, 0.28)
-            .lerp_to_gamma(c.secondary, 0.14)
-    };
     ui.painter().rect(
         r,
         12,
-        fill,
-        Stroke::new(
-            1.,
-            c.secondary.gamma_multiply(if c.dark { 0.12 } else { 0.21 }),
-        ),
+        c.raised,
+        Stroke::new(1., c.border),
         StrokeKind::Inside,
     );
 }
@@ -274,7 +258,8 @@ impl App {
         };
         if self.motion.panel_pos.is_some() {
             action.context_menu(|ui| {
-                if ui.button(self.lang.tr(114).as_ref()).clicked() {
+                ui.set_width(234.);
+                if crate::chrome::menu_entry(ui, &c, &self.lang.tr(114), false).clicked() {
                     self.motion.panel_pos = None;
                     ui.close();
                 }
@@ -282,7 +267,7 @@ impl App {
         }
         action
             .on_hover_cursor(cursor)
-            .on_hover_text(self.lang.tr(16));
+            .on_hover_text(crate::chrome::hint_text(&self.lang.tr(16)));
         let linked = self.session.connected || self.session.connecting;
         if tool(
             ui,
@@ -615,7 +600,7 @@ impl App {
                             Sense::click(),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(self.lang.tr(9128));
+                        .on_hover_text(crate::chrome::hint_text(&self.lang.tr(9128)));
                     icons::paint(
                         ui.painter(),
                         "x",
@@ -626,7 +611,7 @@ impl App {
                     if item.clicked() || item.secondary_clicked() || x.clicked() {
                         choice = Some((index, x.clicked() || item.secondary_clicked()));
                     }
-                    item.on_hover_text(&entry.name);
+                    crate::chrome::hint(item, &entry.name);
                 }
             },
         );
@@ -667,6 +652,8 @@ impl App {
             text,
             egui::TextEdit::singleline(&mut self.chat)
                 .id_salt("chat")
+                .min_size(text.size())
+                .align(Align2::LEFT_CENTER)
                 .char_limit(500)
                 .hint_text(self.lang.tr(4).into_owned())
                 .frame(egui::Frame::NONE),

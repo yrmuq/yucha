@@ -3,13 +3,13 @@
 
 //! Resolve only canonical YouTube videos. Keep the two upstream URLs private.
 
+pub(crate) mod browser;
 mod formats;
 mod relay;
 
 use formats::Formats;
 use reqwest::{Client, ClientBuilder};
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -53,7 +53,7 @@ impl Stream {
 struct Request {
     watch: String,
     proxy: Option<Url>,
-    cookies: Option<PathBuf>,
+    session: Option<browser::Session>,
 }
 
 pub(crate) fn route(settings: Proxy) -> Result<Url, Error> {
@@ -134,13 +134,13 @@ impl Resolver {
         watch: &str,
         height: u16,
         proxy: Option<Proxy>,
-        cookies: Option<PathBuf>,
+        session: Option<browser::Session>,
     ) -> Result<(), Error> {
         self.cancel();
         let request = Request {
             watch: video_url(watch).ok_or(Error::InvalidUrl)?,
             proxy: proxy.map(route).transpose()?,
-            cookies,
+            session,
         };
         if self.runtime.is_none() {
             self.runtime = Some(

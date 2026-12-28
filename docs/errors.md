@@ -53,12 +53,14 @@
 | YUCHA-9301 | The link does not identify a YouTube video. |
 | YUCHA-9302 | YouTube did not return a playable stream. |
 | YUCHA-9303 | The native lookup failed and the optional external yt-dlp command was unavailable. |
-| YUCHA-9304 | The exported YouTube session is invalid, missing, or could not be saved or removed. |
+| YUCHA-9304 | The YouTube profile is missing or playback with the selected session failed. Check the browser sign-in under Room → YouTube and reopen the video. |
 | YUCHA-9305 | Video or audio delivery failed. |
 | YUCHA-9306 | The YouTube request timed out. |
 | YUCHA-9308 | Yucha cannot read the proxy settings. Save a valid profile before connecting. |
 | YUCHA-9309 | Invalid proxy address or configuration. |
 | YUCHA-9310 | The selected proxy is unavailable. Yucha blocks the requested connection. |
+| YUCHA-9332 | The combined proxy settings exceed 2 MB. Shorten the saved link or JSON configuration. |
+| YUCHA-9344 | The YouTube session selection could not be saved or removed. Check the profile and local configuration folder. |
 | YUCHA-9410 | Another saved profile already has the same server, port, username and room. |
 | YUCHA-9411 | The server did not confirm the new session or room switch within 20 seconds. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

@@ -25,13 +25,15 @@ pub fn save_private(file: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+pub const MAX_SETTINGS_BYTES: u64 = 2_000_000;
+
 pub fn read_settings(dir: &Path) -> io::Result<Value> {
     let path = dir.join("proxy.json");
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             Ok(json!({"enabled":false,"mode":"manual","routeSyncplay":false}))
         }
-        Ok(meta) if meta.is_file() && meta.len() <= 2_000_000 => {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SETTINGS_BYTES => {
             let config: Value = serde_json::from_slice(&fs::read(path)?)?;
             if !config.is_object()
                 || !config["enabled"].is_boolean()
@@ -87,6 +89,15 @@ pub fn manual(text: &str) -> Result<Proxy, ()> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CoreStatus {
+    Missing,
+    Installed,
+    Starting,
+    Running,
+    Failed,
+}
+
 type Start = Result<(Engine, Proxy), ()>;
 pub struct Network {
     pub config: Value,
@@ -127,6 +138,21 @@ impl Network {
             }
         }
         network
+    }
+
+    pub fn core_status(&mut self, mode: &str) -> CoreStatus {
+        let active = self.config["enabled"] == true && self.config["mode"] == mode;
+        if active && self.starting.is_some() {
+            CoreStatus::Starting
+        } else if active && self.engine.as_mut().is_some_and(Engine::running) {
+            CoreStatus::Running
+        } else if !engine::installed(mode) {
+            CoreStatus::Missing
+        } else if active {
+            CoreStatus::Failed
+        } else {
+            CoreStatus::Installed
+        }
     }
 
     pub fn poll(&mut self) -> Option<bool> {

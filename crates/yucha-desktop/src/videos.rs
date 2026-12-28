@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{
-    App, CHANNEL, video_url,
-    youtube::{Error, Resolver},
+    App, video_url,
+    youtube::{Error, Resolver, browser::Session},
 };
 use egui::Context;
 use std::time::Duration;
@@ -98,15 +98,11 @@ impl App {
         self.video.notified = false;
         self.video.switching = switching;
         self.video.paused = paused;
-        let cookies = CHANNEL
-            .config_dir()
-            .ok()
-            .map(|dir| dir.join("youtube-cookies.txt"))
-            .filter(|p| p.is_file());
+        let session = Session::current();
         if let Err(e) = self
             .video
             .resolver
-            .request(&item.path, height, route, cookies)
+            .request(&item.path, height, route, session)
         {
             self.video_error(e);
         }

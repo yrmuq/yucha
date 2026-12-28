@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{Look, Tab, View};
-use crate::{icons, motion};
+use crate::{chrome, icons, motion};
 use egui::{CursorIcon, FontId, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
 
 const TABS: [(Tab, u32, &str); 4] = [
@@ -43,7 +43,7 @@ impl View<'_> {
         let title = label(15, title_size);
         let title_width = if remaining >= title.size().x + 158. {
             painter.galley(
-                area.left_center() - vec2(0., title.size().y / 2.),
+                pos2(area.left(), chrome::line_top(&title, area.center().y)),
                 title.clone(),
                 p.text,
             );
@@ -56,7 +56,7 @@ impl View<'_> {
                 ui.scope_id().with("title"),
                 Sense::hover(),
             )
-            .on_hover_text(title.text());
+            .on_hover_text(chrome::hint_text(title.text()));
             28.
         };
         let available = remaining - title_width;
@@ -188,7 +188,10 @@ pub(crate) fn pills(
             );
         }
         let icon_offset = if text { (label.size().x + 6.) / 2. } else { 0. };
-        let at = cell.center() - label.size() / 2. + vec2(if icons { 11. } else { 0. }, 0.);
+        let at = pos2(
+            cell.center().x - label.size().x * 0.5 + if icons { 11. } else { 0. },
+            chrome::line_top(&label, cell.center().y),
+        );
         let ink = |clip: Rect, color| {
             let painter = painter.with_clip_rect(clip);
             if icons {
@@ -218,7 +221,7 @@ pub(crate) fn pills(
             ink(cell, normal);
         }
         if !text || label.size().x > cell.width() {
-            response.on_hover_text(name);
+            chrome::hint(response, name);
         }
     }
     clicked

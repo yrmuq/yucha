@@ -31,7 +31,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
 - Share YouTube links in a room, chat, signal readiness, and synchronize playback.
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
-- Import an exported YouTube cookies file locally and remove the saved copy from Settings.
+- Choose a local browser profile for YouTube playback when a video needs a signed-in session.
 - RustyPipe opens YouTube videos directly. If a video fails, yucha can try an external `yt-dlp` available in its environment. Neither package includes Python or yt-dlp.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
@@ -64,11 +64,17 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
 | `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
 | `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
-| `Settings` → `Room` → `Connect YouTube` | Select a Netscape cookies file for the optional yt-dlp fallback. `Remove session` deletes the private copy. |
+| `Settings` → `Room` → `YouTube` → `Configure` | Select the browser and profile where you use YouTube. Save the choice or use `Remove session` to forget it and delete any previously imported copy. |
+| `Settings` → `Room` → `Proxy` → `Configure` | Choose a protocol and enter the server and port or paste the proxy URL in the server field. For Xray and sing-box, switch between a link and JSON without losing the other input. |
+| `Settings` → `Theme` → `Subtitles` | Choose an installed font, size and color. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
 | Fullscreen screen edge | Toggle the side panel. |
 
-Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. YouTube session import does not verify access to a particular video. If YouTube reports that the saved session has expired or was rejected, import cookies again through `Connect YouTube`. Imported cookies and saved configuration use `0600` permissions.
+Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube and proxy dialogs save independently of the appearance preview.
+
+YouTube settings list accessible Firefox, Chrome, Chromium, Brave, Vivaldi, Edge and Opera profiles by source. A browser AppImage may share a system profile or use a portable folder beside the executable. Use `Choose AppImage` if a portable browser is outside the usual locations. The chooser never launches it.
+
+After you save a choice, [yt-dlp](https://github.com/yt-dlp/yt-dlp#filesystem-options) can use that profile when direct playback fails. Yucha saves the profile reference without exporting cookies. Sign in through the browser and reopen the video if the session expires. Both the profile and yt-dlp must be accessible to the player. The default Flatpak sandbox does not expose host tools or browser profiles.
 
 Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the side panel header to open Room or right-click it to reset the panel position after dragging.
 

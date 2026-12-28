@@ -44,6 +44,14 @@ enum Core {
 }
 
 impl Core {
+    fn from_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "xray" => Some(Self::Xray),
+            "singbox" => Some(Self::SingBox),
+            _ => None,
+        }
+    }
+
     fn binary(self) -> Option<PathBuf> {
         let names: &[&str] = match self {
             Self::Xray => &["xray", "xray-core"],
@@ -143,12 +151,15 @@ fn authenticate(socket: &mut (impl Read + Write), proxy: &Proxy) -> std::io::Res
     Ok(answer == [1, 0])
 }
 
+pub fn installed(mode: &str) -> bool {
+    Core::from_mode(mode).and_then(Core::binary).is_some()
+}
+
 pub fn start(config: &Value) -> Result<(Engine, Proxy), ()> {
-    let core = match config["mode"].as_str() {
-        Some("xray") => Core::Xray,
-        Some("singbox") => Core::SingBox,
-        _ => return Err(()),
-    };
+    let core = config["mode"]
+        .as_str()
+        .and_then(Core::from_mode)
+        .ok_or(())?;
     let binary = core.binary().ok_or(())?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| ())?;
     let addr = port.local_addr().map_err(|_| ())?;

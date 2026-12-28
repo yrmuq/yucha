@@ -1,6 +1,6 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{motion, palette::Palette};
+use crate::{chrome, motion, palette::Palette};
 use egui::{
     Align2, Color32 as C, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
     vec2,
@@ -34,7 +34,8 @@ impl Media {
         3 + usize::from(self.tracks()) + usize::from(self.youtube)
     }
 }
-pub struct State {
+pub struct State<'a> {
+    pub lang: &'a yucha_core::i18n::Catalog,
     pub colors: Palette,
     pub alpha: f32,
     pub media: Media,
@@ -90,7 +91,7 @@ fn speaker(p: &Painter, c: Pos2, color: C, muted: bool) {
         }
     }
 }
-fn icon(p: &Painter, c: Pos2, id: Control, state: &State, on: bool) {
+fn icon(p: &Painter, c: Pos2, id: Control, state: &State<'_>, on: bool) {
     let col = if on {
         state.colors.accent
     } else {
@@ -160,7 +161,7 @@ fn icon(p: &Painter, c: Pos2, id: Control, state: &State, on: bool) {
         _ => (),
     }
 }
-fn button(ui: &Ui, id: Control, rect: Rect, state: &State, out: &mut Response) {
+fn button(ui: &Ui, id: Control, rect: Rect, state: &State<'_>, out: &mut Response) {
     let active = if id == Control::Room {
         state.room
     } else {
@@ -184,7 +185,21 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State, out: &mut Response) {
         active || id == Control::Quality,
         0.15,
     );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let label = state.lang.tr(match id {
+        Control::Play if state.paused => 102,
+        Control::Play => 9131,
+        Control::Volume => 9207,
+        Control::Tracks => 9208,
+        Control::Quality => 120,
+        Control::Room => 16,
+        _ => 164,
+    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &label));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if state.popup != id {
+        chrome::hint(response, &label);
+    }
     if id == Control::Play {
         p.circle_filled(
             rect.center(),
@@ -206,7 +221,7 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State, out: &mut Response) {
     icon(p, rect.center(), id, state, active);
 }
 /// Call once per frame in a 57-point-high strip, at least 500 points wide.
-pub fn show(ui: &mut Ui, state: &State, buffered: &[(f64, f64)]) -> Response {
+pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response {
     let mut out = Response::default();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
     let p = ui.painter();
@@ -278,7 +293,9 @@ pub fn show(ui: &mut Ui, state: &State, buffered: &[(f64, f64)]) -> Response {
         && let Some(at) = response.hover_pos()
     {
         let fraction = ((at.x - x0) / (x1 - x0)).clamp(0., 1.);
-        response.on_hover_text_at_pointer(clock(fraction as f64 * state.duration as f64));
+        response.on_hover_text_at_pointer(chrome::hint_text(&clock(
+            fraction as f64 * state.duration as f64,
+        )));
     }
     let thumb =
         x0 + (x1 - x0) * out.seek_to.unwrap_or(elapsed) as f32 / state.duration.max(1) as f32;

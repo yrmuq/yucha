@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
-use egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Shape};
+use egui::{Event, FullOutput, Key, PointerButton, Pos2, RawInput, Shape};
 
 fn frame(
     dialog: &mut Dialog,
@@ -12,13 +12,8 @@ fn frame(
     settings_frame(dialog, ctx, events, None)
 }
 
-fn settings_frame(
-    dialog: &mut Dialog,
-    ctx: &Context,
-    events: Vec<Event>,
-    mut editor: Option<&mut rooms::Editor>,
-) -> (FullOutput, Option<DialogAction>) {
-    let palette = Palette {
+fn test_palette() -> Palette {
+    Palette {
         bg: Color32::BLACK,
         surface: Color32::DARK_GRAY,
         raised: Color32::GRAY,
@@ -29,7 +24,16 @@ fn settings_frame(
         on_accent: Color32::BLACK,
         secondary: Color32::LIGHT_BLUE,
         dark: true,
-    };
+    }
+}
+
+fn settings_frame(
+    dialog: &mut Dialog,
+    ctx: &Context,
+    events: Vec<Event>,
+    mut editor: Option<&mut rooms::Editor>,
+) -> (FullOutput, Option<DialogAction>) {
+    let palette = test_palette();
     let lang = Catalog::bundled("Russian");
     let mut action = None;
     let input = RawInput {
@@ -120,6 +124,62 @@ fn click(dialog: &mut Dialog, ctx: &Context, label: &str) -> Option<DialogAction
     };
     frame(dialog, ctx, vec![Event::PointerMoved(pos), button(true)]);
     frame(dialog, ctx, vec![button(false)]).1
+}
+
+fn press(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }
+}
+
+#[test]
+fn switch_outlines_keyboard_focus_but_not_hover_and_responds_to_space() {
+    let ctx = Context::default();
+    let mut value = false;
+    let mut render = |events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(270.);
+                toggle(ui, &test_palette(), "Material You", &mut value);
+            },
+        );
+        output.textures_delta.clear();
+        let outlined = output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.stroke.color == Color32::GOLD && r.stroke.width > 0.)
+        });
+        (value, outlined)
+    };
+    render(vec![]);
+    let hover = Event::PointerMoved(egui::pos2(248., 15.));
+    assert_eq!(render(vec![hover]), (false, false));
+    assert_eq!(render(vec![press(Key::Tab)]), (false, true));
+    assert_eq!(render(vec![press(Key::Space)]), (true, true));
+}
+
+#[test]
+fn language_popup_selects_with_the_mouse_and_the_keyboard() {
+    let ctx = Context::default();
+    let mut dialog = Dialog::default();
+    let mut original = Settings::default();
+    original.appearance.language = "Russian".to_owned();
+    dialog.open(&original, false);
+    frame(&mut dialog, &ctx, vec![]);
+    click(&mut dialog, &ctx, "Русский");
+    frame(&mut dialog, &ctx, vec![]);
+    click(&mut dialog, &ctx, "English");
+    assert_eq!(dialog.draft().unwrap().appearance.language, "English");
+    click(&mut dialog, &ctx, "English");
+    frame(&mut dialog, &ctx, vec![press(Key::ArrowUp)]);
+    frame(&mut dialog, &ctx, vec![press(Key::Enter)]);
+    assert_eq!(dialog.draft().unwrap().appearance.language, "Russian");
 }
 
 #[test]

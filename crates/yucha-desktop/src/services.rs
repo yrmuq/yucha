@@ -1,26 +1,28 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod proxy_ui;
+mod youtube_ui;
+use proxy_ui::Preferences;
+use youtube_ui::YouTube;
+
 use super::{
-    Action, App, CHANNEL, VERSION,
-    network::{self, Network},
+    Action, App, Pick, VERSION,
+    network::Network,
+    settings::{Look, View},
     youtube,
+    youtube::browser::Session,
 };
 use egui::{Context, Key, TextEdit};
-use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{self, Read},
-    path::Path,
-    sync::mpsc,
-    time::Duration,
-};
+use serde_json::Value;
+use std::{io::Read, path::Path, sync::mpsc, time::Duration};
 use syncplay_client::Proxy;
-use yucha_core::{i18n::Catalog, playlist::video_url};
+use yucha_core::playlist::video_url;
 
 enum Dialog {
     Link { url: String, focus: bool },
     Proxy(Box<Preferences>),
+    Youtube(Box<YouTube>),
     Message(String, bool),
     Updating,
 }
@@ -62,6 +64,17 @@ impl Services {
         self.dialog = Some(Dialog::Proxy(Box::new(Preferences::read(
             &self.network.config,
         ))));
+    }
+
+    pub fn open_youtube(&mut self, ctx: &Context) {
+        self.error = None;
+        self.dialog = Some(Dialog::Youtube(Box::new(YouTube::new(ctx, None))));
+    }
+
+    pub fn browser_image(&mut self, ctx: &Context, image: &Path) {
+        if let Some(Dialog::Youtube(form)) = &mut self.dialog {
+            **form = YouTube::new(ctx, Some(image));
+        }
     }
 
     pub fn update(&mut self, ctx: &Context) {
@@ -115,55 +128,6 @@ fn version(tag: &str) -> Option<[u32; 3]> {
         .ok()
 }
 
-fn youtube_cookies(data: &str) -> io::Result<String> {
-    let mut session = String::from("# Netscape HTTP Cookie File\n");
-    let mut found = false;
-    for line in data.lines() {
-        let row = line.strip_prefix("#HttpOnly_").unwrap_or(line);
-        if row.starts_with('#') || row.is_empty() {
-            continue;
-        }
-        let fields: Vec<_> = row.split('\t').collect();
-        if fields.len() != 7
-            || fields[5].is_empty()
-            || fields[6].is_empty()
-            || fields[4].parse::<u64>().is_err()
-        {
-            continue;
-        }
-        let domain = fields[0].trim_start_matches('.').to_ascii_lowercase();
-        if ["youtube.com", "googlevideo.com", "youtu.be"]
-            .iter()
-            .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
-        {
-            session.push_str(line);
-            session.push('\n');
-            found = true;
-        }
-    }
-    if !found {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(session)
-}
-
-fn change_cookies(path: Option<&Path>) -> io::Result<()> {
-    let destination = CHANNEL.config_dir()?.join("youtube-cookies.txt");
-    match path {
-        None => match fs::remove_file(destination) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        },
-        Some(path) => {
-            if !path.is_file() || path.metadata()?.len() > 4 * 1024 * 1024 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let session = youtube_cookies(&fs::read_to_string(path)?)?;
-            network::save_private(&destination, session.as_bytes())
-        }
-    }
-}
-
 impl App {
     pub fn modal_open(&self) -> bool {
         self.dialog.visible() || self.services.dialog.is_some() || self.services.closing.is_some()
@@ -177,16 +141,6 @@ impl App {
             focus: true,
         });
     }
-    pub fn cookies(&mut self, path: Option<&Path>) {
-        let id = if change_cookies(path).is_ok() {
-            self.video.invalidate();
-            if path.is_some() { 131 } else { 135 }
-        } else {
-            9304
-        };
-        self.services.dialog = Some(Dialog::Message(self.lang.tr(id).into_owned(), false));
-    }
-
     fn network_changed(&mut self) {
         let reconnect = self.session.client.is_some() || self.services.connect_after_start;
         self.services.video_after_start = None;
@@ -273,12 +227,24 @@ impl App {
             return;
         };
         let mut submit = false;
+        let mut pick = false;
+        let mut remove = false;
         let mut cancel = false;
         let tr = |id| self.lang.tr(id);
         let Some(colors) = self.shown_theme else {
             return;
         };
         let compact = ctx.content_rect().height() < 500.;
+        let view = View {
+            p: &colors,
+            lang: &self.lang,
+        };
+        let title = match dialog {
+            Dialog::Proxy(_) => Some(179),
+            Dialog::Youtube(_) => Some(124),
+            Dialog::Link { .. } => Some(119),
+            _ => None,
+        };
         let frame = egui::Frame::new()
             .inner_margin(if compact { 14. } else { 20. })
             .corner_radius(16)
@@ -297,13 +263,38 @@ impl App {
             ui.spacing_mut().interact_size.y = if compact { 24. } else { 30. };
             ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(8);
             ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
-            ui.set_width((ctx.content_rect().width() - 60.).clamp(240., 450.));
+            ui.set_width((ctx.content_rect().width() - 60.).clamp(240., 500.));
+            ui.visuals_mut().override_text_color = Some(colors.text);
+            ui.visuals_mut().extreme_bg_color = colors.raised;
+            ui.style_mut().override_font_id = Some(egui::FontId::proportional(14.));
             ui.spacing_mut().item_spacing.y = if compact { 8. } else { 14. };
+            if let Some(title) = title {
+                let (_, r) = ui.allocate_space(egui::vec2(ui.available_width(), 32.));
+                ui.painter().text(
+                    r.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    tr(title),
+                    crate::sidebar::bold(20.),
+                    colors.text,
+                );
+                let close = r.with_min_x(r.right() - 32.);
+                cancel = view.button(ui, close, 140, "x", Look::Icon).clicked();
+            }
+            let error_space = if self.services.error.is_some() {
+                52.
+            } else {
+                0.
+            };
+            let reserve = if compact { 132. } else { 174. } + error_space;
+            let scroll = egui::ScrollArea::vertical()
+                .id_salt(title)
+                .auto_shrink([false, matches!(dialog, Dialog::Youtube(_))])
+                .max_height((ctx.content_rect().height() - reserve).clamp(68., 415.));
             match &mut dialog {
                 Dialog::Link { url, focus } => {
-                    ui.heading(tr(119).as_ref());
                     let edit = ui.add(
                         TextEdit::singleline(url)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(12, 10))
                             .min_size(egui::vec2(100., 40.))
                             .hint_text("https://youtu.be/…")
@@ -319,12 +310,17 @@ impl App {
                     submit = ui.input(|i| i.key_pressed(Key::Enter));
                 }
                 Dialog::Proxy(form) => {
-                    let reserve = if compact { 114. } else { 144. };
-                    egui::ScrollArea::vertical()
-                        .id_salt("proxy-settings")
-                        .auto_shrink(false)
-                        .max_height((ctx.content_rect().height() - reserve).clamp(112., 360.))
-                        .show(ui, |ui| form.show(ui, &self.lang, &colors));
+                    let changed = scroll
+                        .show(ui, |ui| {
+                            form.show(ui, &self.lang, &colors, &mut self.services.network)
+                        })
+                        .inner;
+                    if changed {
+                        self.services.error = None;
+                    }
+                }
+                Dialog::Youtube(form) => {
+                    scroll.show(ui, |ui| form.show(ui, &view, &mut pick, &mut remove));
                 }
                 Dialog::Message(text, newer) => {
                     ui.label(text.as_str());
@@ -355,22 +351,20 @@ impl App {
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     if !matches!(dialog, Dialog::Updating) {
-                        let button = egui::Button::new(
-                            egui::RichText::new(tr(43).as_ref()).color(colors.on_accent),
-                        )
-                        .corner_radius(8)
-                        .fill(colors.accent)
-                        .min_size(egui::vec2(62., 36.));
-                        submit |= ui.add(button).clicked();
+                        let save = matches!(dialog, Dialog::Proxy(_) | Dialog::Youtube(_));
+                        let allowed =
+                            !matches!(&dialog, Dialog::Youtube(form) if form.selection().is_none());
+                        ui.add_enabled_ui(allowed, |ui| {
+                            let (_, r) =
+                                ui.allocate_space(egui::vec2(if save { 112. } else { 76. }, 36.));
+                            submit |= view
+                                .button(ui, r, if save { 9406 } else { 43 }, "", Look::Primary)
+                                .clicked();
+                        });
                     }
                     if !matches!(dialog, Dialog::Message(..)) {
-                        cancel = ui
-                            .add(
-                                egui::Button::new(tr(44).as_ref())
-                                    .corner_radius(8)
-                                    .min_size(egui::vec2(84., 36.)),
-                            )
-                            .clicked();
+                        let (_, r) = ui.allocate_space(egui::vec2(88., 36.));
+                        cancel |= view.button(ui, r, 44, "", Look::Outline).clicked();
                     }
                 },
             );
@@ -383,7 +377,10 @@ impl App {
             self.services.error = None;
             return;
         }
-        if submit {
+        if pick {
+            self.pick(ctx, Pick::BrowserImage);
+        }
+        if submit || remove {
             self.services.error = None;
             match &dialog {
                 Dialog::Link { url, .. } => {
@@ -398,6 +395,16 @@ impl App {
                         return;
                     }
                     self.services.error = Some(9301);
+                }
+                Dialog::Youtube(form) => {
+                    let choice = if remove { None } else { form.selection() };
+                    if (remove || choice.is_some()) && Session::apply(choice).is_ok() {
+                        self.video.invalidate();
+                        self.services.closing = Some(dialog);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    self.services.error = Some(9344);
                 }
                 Dialog::Proxy(form) => match form.save(&self.services.network.config) {
                     Ok(()) => {
@@ -417,141 +424,9 @@ impl App {
     }
 }
 
-struct Preferences {
-    enabled: bool,
-    room: bool,
-    mode: String,
-    manual: String,
-    link: String,
-    raw: String,
-    use_raw: bool,
-    reveal: bool,
-}
-
-impl Preferences {
-    fn read(value: &Value) -> Self {
-        let read = |field: &str| value[field].as_str().unwrap_or("").to_string();
-        Self {
-            enabled: value["enabled"] == true,
-            room: value["routeSyncplay"] == true,
-            mode: match value["mode"].as_str() {
-                Some("singbox" | "xray") => read("mode"),
-                _ => "manual".into(),
-            },
-            manual: read("manualUrl"),
-            link: read("link"),
-            raw: read("rawConfig"),
-            use_raw: !read("rawConfig").is_empty(),
-            reveal: false,
-        }
-    }
-    fn show(&mut self, ui: &mut egui::Ui, lang: &Catalog, colors: &crate::palette::Palette) {
-        ui.heading(lang.tr(179).as_ref());
-        ui.checkbox(&mut self.enabled, lang.tr(180).as_ref());
-        let group = |ui: &mut egui::Ui, key, selected, labels: &[(&str, &str)]| {
-            let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 38.));
-            crate::settings::pills(
-                ui,
-                rect,
-                colors,
-                ui.make_persistent_id(key),
-                selected,
-                labels,
-            )
-        };
-        let modes = ["manual", "xray", "singbox"];
-        let selected = modes.iter().position(|&id| self.mode == id).unwrap_or(0);
-        let labels = [("HTTP / SOCKS5", ""), ("Xray", ""), ("sing-box", "")];
-        if let Some(i) = group(ui, "proxy-mode", selected, &labels) {
-            self.mode = modes[i].to_owned();
-        }
-        let manual = self.mode == "manual";
-        if !manual {
-            ui.label(lang.tr(9314).as_ref());
-            let options = [(lang.tr(182), ""), (lang.tr(183), "")];
-            let labels = options
-                .each_ref()
-                .map(|(name, icon)| (name.as_ref(), *icon));
-            if let Some(i) = group(ui, "proxy-source", usize::from(self.use_raw), &labels) {
-                self.use_raw = i == 1;
-            }
-        }
-        let edit = if manual {
-            TextEdit::singleline(&mut self.manual).hint_text("socks5://127.0.0.1:1080")
-        } else if self.use_raw {
-            TextEdit::multiline(&mut self.raw)
-                .desired_rows(if ui.ctx().content_rect().height() < 450. {
-                    2
-                } else {
-                    4
-                })
-                .hint_text("{ … }")
-        } else {
-            TextEdit::singleline(&mut self.link).hint_text("vless://…")
-        };
-        ui.add(
-            edit.password(!self.reveal)
-                .desired_width(f32::INFINITY)
-                .char_limit(1_000_000),
-        );
-        ui.checkbox(&mut self.reveal, lang.tr(9315).as_ref());
-        ui.checkbox(&mut self.room, lang.tr(189).as_ref());
-    }
-    fn save(&self, old: &Value) -> Result<(), u32> {
-        if self.enabled {
-            let valid = if self.mode == "manual" {
-                network::manual(&self.manual).is_ok()
-            } else if self.use_raw {
-                serde_json::from_str::<Value>(&self.raw).is_ok_and(|v| v.is_object())
-            } else {
-                url::Url::parse(self.link.trim()).is_ok()
-            };
-            if !valid {
-                return Err(9309);
-            }
-        }
-        let mut data = if old.is_object() {
-            old.clone()
-        } else {
-            json!({})
-        };
-        data["enabled"] = self.enabled.into();
-        data["mode"] = self.mode.clone().into();
-        data["manualUrl"] = self.manual.trim().into();
-        data["routeSyncplay"] = self.room.into();
-        data["link"] = if self.use_raw { "" } else { self.link.trim() }.into();
-        data["rawConfig"] = if self.use_raw { self.raw.trim() } else { "" }.into();
-        let file = CHANNEL
-            .config_dir()
-            .map_err(|_| 9122u32)?
-            .join("proxy.json");
-        network::save_private(
-            &file,
-            &serde_json::to_vec_pretty(&data).map_err(|_| 9122u32)?,
-        )
-        .map_err(|_| 9122)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn cookies_are_limited_to_video_domains() {
-        let sites = [
-            "notyoutube.com",
-            "youtube.com.attacker.invalid",
-            "accounts.google.com",
-            "#HttpOnly_.youtube.com",
-        ];
-        let data = sites
-            .map(|s| format!("{s}\tTRUE\t/\tTRUE\t0\ttest\tvalue\n"))
-            .join("");
-        let text = youtube_cookies(&data).unwrap();
-        assert_eq!(text.lines().count(), 2);
-        assert!(text.contains("#HttpOnly_.youtube.com"));
-        assert!(youtube_cookies("bad data").is_err());
-    }
     #[test]
     fn compare_release_versions_numerically() {
         assert!(version("1.10.2") > version("1.9.9-dev.5"));

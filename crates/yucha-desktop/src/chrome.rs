@@ -97,22 +97,109 @@ pub fn tool(ui: &Ui, c: Palette, at: Pos2, icon: &str, label: &str) -> Response 
             c.text.lerp_to_gamma(c.accent, hot)
         },
     );
-    out.on_hover_text(label)
+    out.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    hint(out, label)
+}
+
+pub(crate) fn hint_text(label: &str) -> egui::RichText {
+    // egui divides an explicit line-height equally above and below the text.
+    egui::RichText::new(label).size(13.).line_height(Some(20.))
+}
+
+pub(crate) fn hint(response: Response, label: &str) -> Response {
+    response.on_hover_text(hint_text(label))
+}
+
+/// Center the visible ink, including fonts with asymmetric ascenders/descenders.
+pub(crate) fn line_top(text: &egui::Galley, middle: f32) -> f32 {
+    let mid = if text.rows.len() == 1 && text.mesh_bounds.is_finite() {
+        text.mesh_bounds.center().y
+    } else {
+        text.size().y * 0.5
+    };
+    middle - mid
 }
 
 pub fn text(ui: &Ui, r: Rect, value: &str, size: f32, color: C) {
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        value.to_owned(),
-        FontId::proportional(size),
-        color,
-    );
+    line_label(ui, r, value, FontId::proportional(size), color, false);
+}
+
+pub(crate) fn line_label(
+    ui: &Ui,
+    r: Rect,
+    value: &str,
+    font: FontId,
+    color: C,
+    center: bool,
+) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(value.to_owned(), font, color);
     job.wrap.max_width = r.width().max(1.);
     job.wrap.max_rows = 1;
     let galley = ui.painter().layout_job(job);
-    let start = pos2(r.left(), r.center().y - galley.size().y * 0.5);
+    let x = if center {
+        r.center().x - galley.size().x * 0.5
+    } else {
+        r.left()
+    };
+    let start = pos2(x, line_top(&galley, r.center().y));
+    let truncated = galley.elided;
     ui.painter()
         .with_clip_rect(r.intersect(ui.clip_rect()))
         .galley(start, galley, color);
+    truncated
+}
+
+pub(crate) const MENU_ROW: f32 = 30.;
+
+pub(crate) fn menu_font(ui: &Ui) -> FontId {
+    let bold = crate::sidebar::bold(14.);
+    if ui
+        .ctx()
+        .fonts(|fonts| fonts.definitions().families.contains_key(&bold.family))
+    {
+        bold
+    } else {
+        FontId::proportional(14.)
+    }
+}
+
+fn menu_title(ui: &mut Ui, label: &str, color: C) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
+    line_label(ui, r, label, menu_font(ui), color, true);
+}
+
+pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
+    let (r, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, response.enabled(), selected, label)
+    });
+    let color = if selected { p.accent } else { p.text };
+    let hot = motion::hot(&response);
+    let fill = if selected {
+        p.accent.gamma_multiply(0.13 + 0.08 * hot)
+    } else {
+        p.raised.gamma_multiply(hot)
+    };
+    ui.painter().rect_filled(r, 8, fill);
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(r, 8, Stroke::new(1., p.accent), StrokeKind::Inside);
+    }
+    let short = line_label(
+        ui,
+        r.shrink2(vec2(7., 0.)),
+        label,
+        menu_font(ui),
+        color,
+        true,
+    );
+    if short {
+        hint(response, label)
+    } else {
+        response
+    }
 }
 
 fn resize_edges(ui: &Ui, r: Rect) {
@@ -715,6 +802,12 @@ impl App {
             .hline(track.left()..=x, y, Stroke::new(4., c.accent));
         ui.painter()
             .circle_filled(pos2(x, y), 4.5 + motion::hot(&hit) * 1.5, c.accent);
+        if duration > 0.
+            && let Some(at) = hit.hover_pos()
+        {
+            let fraction = ((at.x - track.left()) / track.width()).clamp(0., 1.);
+            hit.on_hover_text_at_pointer(hint_text(&clock(f64::from(fraction) * duration)));
+        }
         back
     }
 
@@ -738,6 +831,7 @@ impl App {
             }
         }
         let state = bar::State {
+            lang: &self.lang,
             colors: c,
             alpha: self.motion.bar_alpha,
             media,
@@ -819,50 +913,55 @@ impl App {
                     .corner_radius(14)
                     .inner_margin(14)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
                         if menu == Control::Volume {
                             let mut volume = self.player.volume;
                             let a = &self.store.data().appearance;
+                            let vertical = a.volume_overlay == "vertical";
+                            ui.set_width(if vertical { 120. } else { 160. });
                             let mut slider =
                                 egui::Slider::new(&mut volume, 0.0..=f64::from(a.volume_ceiling()))
                                     .integer()
                                     .suffix(" %");
-                            if a.volume_overlay == "vertical" {
+                            if vertical {
                                 slider = slider.vertical();
                             }
-                            if ui.add(slider).changed() {
+                            if ui.vertical_centered(|ui| ui.add(slider)).inner.changed() {
                                 self.volume(volume);
                             }
-                            if ui
-                                .selectable_label(self.player.muted, self.lang.tr(9133).as_ref())
-                                .clicked()
+                            if menu_entry(ui, &c, &self.lang.tr(9133), self.player.muted).clicked()
                             {
                                 self.apply(Action::ToggleMute);
                             }
                         } else if menu == Control::Quality {
                             ui.set_width(180.);
-                            ui.colored_label(c.secondary, self.lang.tr(120).as_ref());
+                            menu_title(ui, &self.lang.tr(120), c.secondary);
                             let list = self.qualities();
                             if list.is_empty() {
-                                ui.label(
-                                    self.lang
-                                        .tr(if self.video_busy() { 9204 } else { 121 })
-                                        .as_ref(),
+                                menu_title(
+                                    ui,
+                                    &self.lang.tr(if self.video_busy() { 9204 } else { 121 }),
+                                    c.muted,
                                 );
                             }
-                            for quality in list {
-                                let selected = quality == self.quality();
-                                let label = match quality {
-                                    2160 => "4K  ·  2160p".to_owned(),
-                                    1440 => "2K  ·  1440p".to_owned(),
-                                    n => format!("{n}p"),
-                                };
-                                if ui.selectable_label(selected, label).clicked() {
-                                    if !selected {
-                                        self.set_quality(quality);
+                            egui::ScrollArea::vertical()
+                                .max_height(ctx.content_rect().height() * 0.5)
+                                .show(ui, |ui| {
+                                    for quality in list {
+                                        let selected = quality == self.quality();
+                                        let label = match quality {
+                                            2160 => "4K  ·  2160p".to_owned(),
+                                            1440 => "2K  ·  1440p".to_owned(),
+                                            n => format!("{n}p"),
+                                        };
+                                        if menu_entry(ui, &c, &label, selected).clicked() {
+                                            if !selected {
+                                                self.set_quality(quality);
+                                            }
+                                            self.popup = Control::None;
+                                        }
                                     }
-                                    self.popup = Control::None;
-                                }
-                            }
+                                });
                         } else if menu == Control::Tracks {
                             ui.set_width(244.);
                             let mut selected = None;
@@ -875,31 +974,31 @@ impl App {
                                         if tracks.clone().next().is_none() {
                                             continue;
                                         }
-                                        ui.label(
-                                            egui::RichText::new(self.lang.tr(if sub {
-                                                12
-                                            } else {
-                                                13
-                                            }))
-                                            .color(c.secondary),
+                                        menu_title(
+                                            ui,
+                                            &self.lang.tr(if sub { 12 } else { 13 }),
+                                            c.secondary,
                                         );
                                         if sub
-                                            && ui
-                                                .selectable_label(
-                                                    !tracks.clone().any(|t| t.selected),
-                                                    self.lang.tr(122).as_ref(),
-                                                )
-                                                .clicked()
+                                            && menu_entry(
+                                                ui,
+                                                &c,
+                                                &self.lang.tr(122),
+                                                !tracks.clone().any(|t| t.selected),
+                                            )
+                                            .clicked()
                                         {
                                             selected = Some((sub, None));
                                         }
                                         for track in tracks {
-                                            let label = if track.title.is_empty() {
+                                            let label = if track.title.is_empty()
+                                                || track.title == format!("#{}", track.id)
+                                            {
                                                 self.lang.trf(14, &[&track.id.to_string()])
                                             } else {
                                                 track.title.clone()
                                             };
-                                            if ui.selectable_label(track.selected, label).clicked()
+                                            if menu_entry(ui, &c, &label, track.selected).clicked()
                                             {
                                                 selected = Some((sub, Some(track.id)));
                                             }

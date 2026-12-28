@@ -235,8 +235,20 @@ fn cookie_copy(path: &Path) -> Result<NamedTempFile, Error> {
     Ok(copy)
 }
 
-pub(super) async fn external(request: &Request) -> Result<Formats, Error> {
+fn player_command(request: &Request) -> Result<(Command, Option<NamedTempFile>), Error> {
     let mut cmd = Command::new("yt-dlp");
+    // Run host tools with the original library search path, outside AppRun's bundled libraries.
+    if let Some(paths) = std::env::var_os("LD_LIBRARY_PATH") {
+        let mut dirs = std::env::split_paths(&paths);
+        if dirs.next().is_some_and(|p| p.ends_with("usr/lib/yucha")) {
+            let rest = std::env::join_paths(dirs).map_err(|_| Error::Unavailable)?;
+            if rest.is_empty() {
+                cmd.env_remove("LD_LIBRARY_PATH");
+            } else {
+                cmd.env("LD_LIBRARY_PATH", rest);
+            }
+        }
+    }
     cmd.env_remove("NO_PROXY")
         .env_remove("no_proxy")
         .kill_on_drop(true)
@@ -259,7 +271,20 @@ pub(super) async fn external(request: &Request) -> Result<Formats, Error> {
             "--quiet",
             "--dump-single-json",
         ]);
-    let copy = request.cookies.as_deref().map(cookie_copy).transpose()?;
+    use super::browser::Session;
+    // The player receives stream metadata only. Browser sessions stay in their profiles.
+    let copy = match &request.session {
+        Some(Session::Imported(path)) => Some(cookie_copy(path)?),
+        Some(Session::Browser { key, path }) => {
+            if !path.is_dir() {
+                return Err(Error::Cookies);
+            }
+            cmd.arg("--cookies-from-browser")
+                .arg(format!("{key}:{}", path.display()));
+            None
+        }
+        None => None,
+    };
     if let Some(copy) = &copy {
         cmd.arg("--cookies").arg(copy.path());
     }
@@ -268,7 +293,13 @@ pub(super) async fn external(request: &Request) -> Result<Formats, Error> {
     } else {
         cmd.args(["--proxy", ""]);
     }
-    let mut child = cmd.arg("--").arg(&request.watch).spawn().map_err(|e| {
+    cmd.arg("--").arg(&request.watch);
+    Ok((cmd, copy))
+}
+
+pub(super) async fn external(request: &Request) -> Result<Formats, Error> {
+    let (mut cmd, _copy) = player_command(request)?;
+    let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Error::MissingTool
         } else {
@@ -300,6 +331,8 @@ pub(super) async fn external(request: &Request) -> Result<Formats, Error> {
     if !child.wait().await.is_ok_and(|status| status.success()) {
         return Err(if request.proxy.is_some() {
             Error::Proxy
+        } else if request.session.is_some() {
+            Error::Cookies
         } else {
             Error::Unavailable
         });
@@ -337,6 +370,45 @@ mod tests {
         assert_eq!(formats.pick(2160).unwrap().height, 1080);
         assert_eq!(formats.pick(900).unwrap().height, 720);
         assert_eq!(formats.pick(360).unwrap().height, 720);
+    }
+
+    #[test]
+    fn browser_playback_is_opt_in_and_does_not_create_a_cookie_jar() {
+        use super::super::browser::Session;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("Sample Profile");
+        std::fs::create_dir(&path).unwrap();
+        let mut request = Request {
+            watch: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+            session: None,
+            proxy: None,
+        };
+        let (cmd, copy) = player_command(&request).unwrap();
+        assert!(copy.is_none());
+        assert!(
+            !cmd.as_std()
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("cookies"))
+        );
+        request.session = Some(Session::Browser {
+            key: "firefox",
+            path: path.clone(),
+        });
+        let (cmd, copy) = player_command(&request).unwrap();
+        assert!(copy.is_none());
+        let args = cmd
+            .as_std()
+            .get_args()
+            .filter_map(|s| s.to_str())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|p| p
+            == [
+                "--cookies-from-browser",
+                &format!("firefox:{}", path.display())
+            ]));
+        assert!(!args.contains(&"--cookies"));
+        std::fs::remove_dir(path).unwrap();
+        assert!(matches!(player_command(&request), Err(Error::Cookies)));
     }
 
     #[test]
