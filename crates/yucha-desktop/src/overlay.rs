@@ -197,7 +197,8 @@ impl App {
         }
         let w = (name_width + label_width + MARK + 2. * PAD).min(left_width);
         let space = w - 2. * PAD - MARK;
-        let name_limit = (space - label_width).max(42f32.min(space * 0.5));
+        // Both cards share the same columns, including when long names are elided.
+        let name_right = left + PAD + (space - label_width).max(42f32.min(space * 0.5));
         for rows in [files, readiness] {
             if rows.is_empty() || space < 1. {
                 continue;
@@ -212,8 +213,7 @@ impl App {
                     outer.min + vec2(PAD, 6. + i as f32 * row_height),
                     vec2(w - 2. * PAD, row_height),
                 );
-                let name_width = measure(&user.username, size).min(name_limit);
-                let name = r.with_max_x(r.left() + name_width);
+                let name = r.with_max_x(name_right);
                 text(
                     ui,
                     name,
