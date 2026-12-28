@@ -160,12 +160,14 @@ pub(crate) fn pills(
             cell
         })
         .collect();
-    painter.rect_filled(rect, 24, p.raised);
+    painter.rect_filled(rect, 24, p.bg);
     painter.rect_stroke(rect, 24, Stroke::new(1., p.border), StrokeKind::Inside);
     let pill = indicator(ui.ctx(), id, rect, active, &cells);
     if let Some(pill) = pill {
         painter.with_clip_rect(rect).rect_filled(pill, 20, p.accent);
     }
+    // Share one line box so descenders in one label never shift it above its neighbors.
+    let text_top = rect.center().y - labels[0].size().y * 0.5;
     let mut clicked = None;
     for (i, (cell, label)) in cells.into_iter().zip(labels).enumerate() {
         let (name, icon) = items[i];
@@ -190,7 +192,7 @@ pub(crate) fn pills(
         let icon_offset = if text { (label.size().x + 6.) / 2. } else { 0. };
         let at = pos2(
             cell.center().x - label.size().x * 0.5 + if icons { 11. } else { 0. },
-            chrome::line_top(&label, cell.center().y),
+            text_top,
         );
         let ink = |clip: Rect, color| {
             let painter = painter.with_clip_rect(clip);

@@ -223,7 +223,7 @@ impl Dialog {
                 }
                 pane.set_clip_rect(clip);
                 pane.visuals_mut().override_text_color = Some(palette.text);
-                pane.visuals_mut().extreme_bg_color = palette.bg;
+                view.style_controls(&mut pane);
                 pane.style_mut().override_font_id = Some(FontId::proportional(14.0));
                 ScrollArea::vertical()
                     .id_salt(page.tab)

@@ -125,7 +125,7 @@ impl Editor {
         let close = bounce.show(ctx, modal, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.visuals_mut().extreme_bg_color = p.bg;
+            view.style_controls(ui);
             ui.visuals_mut().override_text_color = Some(p.text);
             ui.style_mut().override_font_id = Some(FontId::proportional(14.));
             let (_, head) = ui.allocate_space(vec2(width, 34.));

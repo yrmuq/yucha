@@ -31,9 +31,8 @@ pub fn visuals(ctx: &Context, c: Palette) {
     } else {
         egui::Visuals::light()
     };
-    // A little more ink on glyph edges without changing text metrics.
-    v.text_options.color_transfer_function =
-        egui::epaint::FontColorTransferFunction::Gamma(if c.dark { 0.43 } else { 0.82 });
+    // Stronger edge boosts make curves noticeably heavier than straight strokes.
+    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(0.93);
     v.error_fg_color = crate::overlay::ready_color(false, c.dark);
     v.panel_fill = c.bg;
     v.window_fill = c.surface;

@@ -24,6 +24,7 @@ pub(crate) enum Look {
     Outline,
     Flat,
     Icon,
+    Step,
     Tab { selected: bool, compact: bool },
 }
 
@@ -78,6 +79,13 @@ fn switch(
 }
 
 impl View<'_> {
+    pub(crate) fn style_controls(&self, ui: &mut Ui) {
+        let visuals = ui.visuals_mut();
+        visuals.extreme_bg_color = self.p.bg;
+        visuals.widgets.inactive.bg_fill = self.p.bg;
+        visuals.widgets.inactive.weak_bg_fill = self.p.bg;
+    }
+
     pub fn button(&self, ui: &Ui, rect: Rect, id: u32, icon: &str, look: Look) -> Response {
         let p = self.p;
         let response = ui
@@ -90,29 +98,23 @@ impl View<'_> {
             }
             _ => WidgetInfo::labeled(Role::Button, ui.is_enabled(), &label),
         });
-        let (mut bg, fg) = match look {
+        let (bg, fg) = match look {
             Look::Primary => (p.accent, p.on_accent),
-            Look::Outline | Look::Icon => (p.button, p.text),
-            Look::Tab { selected: true, .. } => {
-                (p.surface.lerp_to_gamma(p.accent, 0.12), p.accent_text())
+            Look::Outline | Look::Icon | Look::Flat => (p.bg, p.text),
+            // The +/- buttons sit inside a field that already uses the control background.
+            Look::Step => (p.button, p.text),
+            Look::Tab { selected, .. } => {
+                let amount =
+                    crate::motion::ease(ui.ctx(), response.id.with("selected"), selected, 0.12);
+                let fill = p.surface.lerp_to_gamma(p.accent, 0.12);
+                let fg = if selected { p.accent_text() } else { p.muted };
+                (p.bg.lerp_to_gamma(fill, amount), fg)
             }
-            Look::Flat => (Color32::TRANSPARENT, p.text),
-            _ => (Color32::TRANSPARENT, p.muted),
         };
-        let glow = crate::motion::hot(&response);
-        if let Look::Tab { selected, .. } = look {
-            let amount =
-                crate::motion::ease(ui.ctx(), response.id.with("selected"), selected, 0.12);
-            let fill = p.surface.lerp_to_gamma(p.accent, 0.12);
-            bg = fill.gamma_multiply(amount);
-        }
-        bg = if bg == Color32::TRANSPARENT {
-            p.raised.gamma_multiply(glow)
-        } else {
-            bg.lerp_to_gamma(fg, 0.08 * glow)
-        };
+        let bg = bg.lerp_to_gamma(fg, 0.08 * crate::motion::hot(&response));
         let painter = ui.painter();
-        let radius = if matches!(look, Look::Icon) { 16 } else { 9 };
+        let round = matches!(look, Look::Icon | Look::Step);
+        let radius = if round { 16 } else { 9 };
         painter.rect_filled(rect, radius, bg);
         if response.has_focus() || matches!(look, Look::Outline) {
             let color = if response.has_focus() {
@@ -123,7 +125,7 @@ impl View<'_> {
             painter.rect_stroke(rect, radius, Stroke::new(1.0, color), StrokeKind::Inside);
         }
         let text = painter.layout_no_wrap(label.to_string(), FontId::proportional(14.), fg);
-        let icon_only = matches!(look, Look::Icon | Look::Tab { compact: true, .. });
+        let icon_only = round || matches!(look, Look::Tab { compact: true, .. });
         let has_icon = !icon.is_empty();
         let offset = if has_icon { 24.0 } else { 0.0 };
         let fits = text.size().x + offset <= rect.width() - 3.0;
@@ -283,13 +285,13 @@ impl View<'_> {
             let less = bar.with_max_x(bar.left() + 32.0);
             let more = bar.with_min_x(bar.right() - 32.0);
             if self
-                .button(ui, less.shrink(3.0), 9008, "minus", Look::Icon)
+                .button(ui, less.shrink(3.0), 9008, "minus", Look::Step)
                 .clicked()
             {
                 *value = value.saturating_sub(change).max(*range.start());
             }
             if self
-                .button(ui, more.shrink(3.0), 9009, "plus", Look::Icon)
+                .button(ui, more.shrink(3.0), 9009, "plus", Look::Step)
                 .clicked()
             {
                 *value = value.saturating_add(change).min(*range.end());

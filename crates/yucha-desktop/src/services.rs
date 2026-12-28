@@ -279,7 +279,7 @@ impl App {
             ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
             ui.set_width((ctx.content_rect().width() - 60.).clamp(240., 500.));
             ui.visuals_mut().override_text_color = Some(colors.text);
-            ui.visuals_mut().extreme_bg_color = colors.raised;
+            view.style_controls(ui);
             ui.style_mut().override_font_id = Some(egui::FontId::proportional(14.));
             ui.spacing_mut().item_spacing.y = if compact { 8. } else { 14. };
             if let Some(title) = title {

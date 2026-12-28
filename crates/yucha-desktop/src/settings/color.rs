@@ -77,6 +77,7 @@ pub(super) fn show(
     let close = bounce.show(ctx, Modal::new(id).frame(frame), |ui| {
         let width = (ctx.content_rect().width() - 60.).clamp(244., 300.);
         ui.set_width(width);
+        view.style_controls(ui);
         ui.spacing_mut().slider_width = width - 12.;
         ui.spacing_mut().item_spacing = vec2(6., 8.);
         egui::ScrollArea::vertical()

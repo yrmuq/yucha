@@ -175,6 +175,52 @@ fn switch_outlines_keyboard_focus_but_not_hover_and_responds_to_space() {
 }
 
 #[test]
+fn settings_controls_share_the_field_color_and_align_neighboring_labels() {
+    let ctx = Context::default();
+    ctx.set_pixels_per_point(1.7);
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    crate::sidebar::install_fonts(&ctx);
+    let mut dialog = Dialog::default();
+    let mut settings = Settings::default();
+    settings.appearance.language = "Russian".into();
+    settings.connection.host = "localhost".into();
+    settings.connection.name = "Лена".into();
+    settings.connection.room = "Кино".into();
+    let mut session = crate::room::Session::default();
+    session.connected = true;
+    let palette = test_palette();
+    let lang = Catalog::bundled("Russian");
+    dialog.open(&settings, false);
+    let check = |dialog: &mut Dialog, labels: &[&str]| {
+        settle(dialog, &ctx);
+        let mut screen = ctx.run_pass(Default::default(), |ctx| {
+            dialog.show(ctx, &palette, &lang, None, &session, false);
+        });
+        screen.textures_delta.clear();
+        for &label in labels {
+            let at = center(&screen, label);
+            assert!(
+                screen.shapes.iter().any(|s| {
+                    matches!(&s.shape, Shape::Rect(r) if r.rect.contains(at)
+                    && r.rect.height() < 50. && r.fill == palette.bg)
+                }),
+                "Missing field background for {label}"
+            );
+        }
+        screen
+    };
+    let general = check(
+        &mut dialog,
+        &["Русский", "Слева", "Вертикальная", "100 %", "Отмена"],
+    );
+    assert_eq!(center(&general, "Слева").y, center(&general, "Справа").y);
+    click(&mut dialog, &ctx, "Тема");
+    check(&mut dialog, &["Rose Black"]);
+    click(&mut dialog, &ctx, "Комната");
+    check(&mut dialog, &["Настроить", "Отключиться"]);
+}
+
+#[test]
 fn language_popup_selects_with_the_mouse_and_the_keyboard() {
     let ctx = Context::default();
     let mut dialog = Dialog::default();

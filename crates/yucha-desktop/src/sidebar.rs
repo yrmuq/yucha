@@ -45,11 +45,11 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(egui::FontFamily::Name(BOLD.into()), family);
-    // Fit stems and glyph origins to whole pixels, leaving fallback icons and emoji alone.
+    // Keep glyph origins on pixels without forcing thin stems to integer widths.
     for name in fonts.families.values().filter_map(|family| family.first()) {
         if let Some(data) = fonts.font_data.get_mut(name) {
             let tweak = &mut std::sync::Arc::make_mut(data).tweak;
-            tweak.hinting_target = egui::epaint::text::HintingTarget::Mono;
+            tweak.hinting = Some(false);
             tweak.subpixel_binning = Some(false);
         }
     }
@@ -728,33 +728,51 @@ mod tests {
     use egui::{Context, Shape};
 
     #[test]
-    fn repeated_letters_keep_equal_vertical_strokes() {
+    fn repeated_letters_keep_consistent_stem_and_curve_weight() {
         let ctx = Context::default();
         install_fonts(&ctx);
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            ui.fonts_mut(|fonts| {
-                for text in ["НННН", "HHHH"] {
-                    let line = fonts.layout_no_wrap(
-                        text.into(),
-                        FontId::proportional(14.),
-                        egui::Color32::WHITE,
-                    );
-                    let glyphs = &line.rows[0].glyphs;
-                    let bounds = glyphs[0].uv_rect;
-                    assert!(glyphs.iter().all(|g| g.uv_rect.min == bounds.min));
+        let palette = ThemeWatcher::new().update(&ctx, &Default::default());
+        crate::chrome::visuals(&ctx, palette);
+        for scale in [1., 1.7, 2.] {
+            ctx.set_pixels_per_point(scale);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.fonts_mut(|fonts| {
+                    for (text, size, height) in [
+                        ("НННН", 14., 0.25),
+                        ("HHHH", 14., 0.25),
+                        ("рррр", 13., 0.375),
+                    ] {
+                        let line = fonts.layout_no_wrap(
+                            text.into(),
+                            FontId::proportional(size),
+                            egui::Color32::WHITE,
+                        );
+                        let glyphs = &line.rows[0].glyphs;
+                        let bounds = glyphs[0].uv_rect;
+                        assert!(glyphs.iter().all(|g| g.uv_rect.min == bounds.min));
 
-                    // Above the crossbar the two stems should be mirror images.
-                    let image = fonts.image();
-                    let y = bounds.min[1] + (bounds.max[1] - bounds.min[1]) / 4;
-                    let row = (bounds.min[0]..bounds.max[0])
-                        .map(|x| image[(x as usize, y as usize)].a())
-                        .collect::<Vec<_>>();
-                    assert!(row.iter().any(|&a| a > 0));
-                    assert!(row.iter().eq(row.iter().rev()), "{text}: {row:?}");
-                }
+                        // Compare total ink across each stroke, including partially covered pixels.
+                        let image = fonts.image();
+                        let y = bounds.min[1]
+                            + (f32::from(bounds.max[1] - bounds.min[1]) * height) as u16;
+                        let mid = u16::midpoint(bounds.min[0], bounds.max[0]);
+                        let ink = |range: std::ops::Range<u16>| {
+                            range
+                                .map(|x| u32::from(image[(x as usize, y as usize)].a()))
+                                .sum::<u32>()
+                        };
+                        let left = ink(bounds.min[0]..mid);
+                        let right = ink(mid..bounds.max[0]);
+                        // Allow up to one eighth of a pixel for the font's curved outline.
+                        assert!(
+                            left > 0 && left.abs_diff(right) <= 32,
+                            "{text} at {scale}: {left} vs {right}"
+                        );
+                    }
+                });
             });
-        });
-        output.textures_delta.clear();
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

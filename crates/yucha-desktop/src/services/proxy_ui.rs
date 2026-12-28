@@ -257,7 +257,6 @@ impl Preferences {
     ) -> bool {
         let view = View { p: colors, lang };
         ui.spacing_mut().item_spacing.y = 12.;
-        ui.visuals_mut().extreme_bg_color = colors.bg;
         let card = Frame::new()
             .fill(colors.raised)
             .corner_radius(10)
