@@ -120,12 +120,12 @@ impl Dialog {
         editing: bool,
     ) -> Option<DialogAction> {
         let open = self.draft.is_some();
-        let opacity = motion::ease(ctx, egui::Id::unique("settings-open"), open, 0.18);
-        if open || opacity <= 0.0 {
+        let progress = motion::ease(ctx, egui::Id::unique("settings-open"), open, 0.28);
+        if open || progress <= 0.0 {
             self.closing = None;
         }
         // Cancelling a preview restores the player's palette immediately. Keep
-        // the dialog's own last colors and language until its fade has ended.
+        // the dialog's own last colors and language until the transition ends.
         let (draft, palette, lang) = match &mut self.draft {
             Some(draft) => (draft, palette, lang),
             None => {
@@ -141,9 +141,9 @@ impl Dialog {
             .max(vec2(256.0, 208.0));
         let margin = (ctx.content_rect().size() - size) / 2.;
         let frame = Frame::new()
-            .fill(palette.surface.gamma_multiply(opacity))
+            .fill(palette.surface)
             .corner_radius(16)
-            .stroke(Stroke::new(1.0, palette.border.gamma_multiply(opacity)))
+            .stroke(Stroke::new(1.0, palette.border))
             .shadow(if margin.x < 40. && margin.y < 40. {
                 egui::epaint::Shadow::NONE
             } else {
@@ -151,7 +151,7 @@ impl Dialog {
                     offset: [0, 10],
                     blur: 45,
                     spread: 0,
-                    color: Color32::from_black_alpha(85).gamma_multiply(opacity),
+                    color: Color32::from_black_alpha(85),
                 }
             });
         let id = egui::Id::unique("settings");
@@ -160,15 +160,23 @@ impl Dialog {
             .order(egui::Order::Middle)
             .fade_in(false)
             .default_size(size + Vec2::splat(2.));
+        let layer = area.layer();
         let modal = Modal::new(id)
             .area(area)
             .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(142).gamma_multiply(opacity));
-        let response = crate::corners::modal(ctx, modal).show(ctx, |ui| {
-            if !open || editing {
-                ui.disable();
+            .backdrop_color(Color32::from_black_alpha(142).gamma_multiply(progress));
+        // Fade only the backdrop. Translucent stacked controls flash against the player.
+        let modal = crate::corners::modal(ctx, modal);
+        let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+        let scale = 0.84 + 0.16 * tabbar::bezier(progress, [0.28, 1.56, 0.5, 1.]);
+        let response = modal.show(ctx, |ui| {
+            if ui.is_sizing_pass() {
+                ctx.request_discard("Measure settings before showing the backdrop");
             }
-            ui.set_opacity(opacity);
+            if !open || editing || scale < 0.98 {
+                ui.disable();
+                ui.set_opacity(1.);
+            }
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let (bounds, _) = ui.allocate_exact_size(size, Sense::hover());
             let compact = size.x < 530.0 || size.y < 500.0;
@@ -291,10 +299,16 @@ impl Dialog {
                 .button(ui, button(0.0, 52.0), 43, "", Look::Primary)
                 .clicked();
         });
-        if !open {
-            return None;
+        if scale != 1. {
+            // Scale the finished dialog around its center without reflowing or rounding each widget.
+            let offset = response.response.rect.center().to_vec2() * (1. - scale);
+            let transform = egui::emath::TSTransform::new(offset, scale);
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                list.transform_after_rounding_range(start, list.next_idx(), transform);
+            });
         }
-        if editing {
+        if !open || editing {
             return None;
         }
         if response.should_close() || save {

@@ -55,7 +55,7 @@ class Guards(unittest.TestCase):
             self.assertEqual(original.strip(), shown.strip())
             self.assertNotIn(number.strip(), seen)
             seen.add(number.strip())
-        expected = set(range(1, 207)) | set(range(9000, 9014)) | set(range(9100, 9137)) | set(range(9200, 9209)) | set(range(9300, 9316)) | set(range(9320, 9346)) | set(range(9400, 9412))
+        expected = set(range(1, 207)) | set(range(9000, 9014)) | set(range(9100, 9139)) | set(range(9200, 9209)) | set(range(9300, 9316)) | set(range(9320, 9346)) | set(range(9400, 9412))
         self.assertEqual({int(code) for code in seen}, expected)
         russian = (i18n.FOLDER / "Russian.ini").read_text(encoding="utf-8-sig")
         codes = [int(line.split("=", 1)[0]) for line in russian.splitlines() if line[:1].isdigit()]

@@ -14,6 +14,8 @@
 - In a connected room, Space marks an unready user ready without directly toggling playback; once ready, Space toggles playback.
 - Preserve all saved rooms when resetting general settings. Room changes and resets save independently of appearance previews. Wait for server confirmation before changing the startup room. Disconnect keeps the profile and disables auto-join.
 - Save only explicit Dev overrides; opening Dev must not seed its defaults, and resetting Dev clears its overrides and advanced synchronization switches while preserving ordinary appearance settings.
+- Center the empty player's cup and buttons on the entire window so toggling the side panel never moves the targets.
+- Keep readiness dots green for ready and red for unready in both participant views so custom accents and wallpaper themes cannot reverse their meaning.
 - Preserve manual side-panel placement until reset from the header context menu, dragging is disabled, or the app restarts. Movement must respect the bottom controls.
 - Detach the same video widget into a separate frameless Picture-in-Picture window; keep the main window usable, preserve playback and room connection, and show its controls immediately on return.
 - Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. Use the chosen image or sample the active desktop wallpaper. Never substitute a desktop accent when the wallpaper is unavailable.

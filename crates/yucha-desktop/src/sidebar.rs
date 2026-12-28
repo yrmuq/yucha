@@ -5,7 +5,7 @@ use crate::{
     App,
     chrome::{text, tool},
     icons, motion,
-    overlay::person,
+    overlay::{person, ready_color},
     palette::Palette,
 };
 use egui::{
@@ -14,6 +14,7 @@ use egui::{
 };
 use syncplay_client::Command;
 
+pub const MIN_WIDTH: f32 = 240.;
 const BOLD: &str = "Yucha semibold";
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -100,20 +101,31 @@ fn chat_history(
 }
 
 impl App {
-    pub fn sidebar(&mut self, ui: &mut Ui, c: Palette, free: &mut Rect, t: f32) {
+    pub fn sidebar(
+        &mut self,
+        ui: &mut Ui,
+        c: Palette,
+        free: &mut Rect,
+        t: f32,
+        welcome: Option<Rect>,
+    ) {
         let a = &self
             .dialog
             .draft()
             .unwrap_or_else(|| self.store.data())
             .appearance;
         let left = a.main_panel == "left";
-        let limit = (free.width() * 0.49).clamp(266., 900.);
+        let limit = welcome.map_or_else(
+            || (free.width() * 0.49).clamp(266., 900.),
+            |center| (center.left() - free.left()).clamp(MIN_WIDTH, 900.),
+        );
+        let minimum = 266f32.min(limit);
         let w = if self.dialog.draft().is_some() {
             f32::from(a.panel_width)
         } else {
             self.panel_width
         }
-        .clamp(266., limit);
+        .clamp(minimum, limit);
         let h = free.height().clamp(152., 728.);
         let default_pos = pos2(
             if left { free.left() } else { free.right() - w },
@@ -175,7 +187,7 @@ impl App {
             } else {
                 r.right() - p.x
             })
-            .clamp(266., limit);
+            .clamp(minimum, limit);
             if !left && self.motion.panel_pos.is_some() {
                 self.motion.panel_pos =
                     Some(pos2(resting.right() - self.panel_width, resting.top()));
@@ -492,12 +504,10 @@ impl App {
                         FontId::proportional(font - 2.),
                         c.muted,
                     );
-                    icons::paint(
-                        ui.painter(),
-                        if ready { "checks" } else { "minus" },
+                    ui.painter().circle_filled(
                         r.right_center() - vec2(16., 0.),
-                        17.,
-                        if ready { c.secondary } else { c.accent },
+                        4.5,
+                        ready_color(ready, c.dark),
                     );
                 }
             });

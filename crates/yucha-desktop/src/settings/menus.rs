@@ -95,7 +95,7 @@ pub(crate) fn dropdown(
         ui,
         rect.shrink2(vec2(21., 0.)),
         label,
-        chrome::menu_font(ui),
+        egui::FontId::proportional(14.),
         p.text,
         true,
     );

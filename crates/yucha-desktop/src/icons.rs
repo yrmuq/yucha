@@ -79,10 +79,6 @@ pub fn paint(p: &Painter, name: &str, center: Pos2, size: f32, color: Color32) {
         }
         "maximize" => rect(5., 5., 19., 19.),
         "check" => path(&[(3., 12.), (9., 18.), (21., 5.)]),
-        "checks" => {
-            path(&[(1., 13.), (5., 17.), (15., 6.)]);
-            path(&[(9., 14.), (12., 17.), (23., 6.)]);
-        }
         "rotate-ccw" => {
             path(&[(3., 3.), (3., 9.), (9., 9.)]);
             path(&[

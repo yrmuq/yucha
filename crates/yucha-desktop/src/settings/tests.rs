@@ -212,24 +212,51 @@ fn quick_page_changes_keep_the_header_and_footer_still() {
 }
 
 #[test]
-fn opening_and_cancelling_keep_the_dialog_centered_during_both_fades() {
+fn settings_bounce_as_one_opaque_panel_over_a_fixed_backdrop() {
     let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.14);
     let mut dialog = Dialog::default();
     frame(&mut dialog, &ctx, vec![]);
     dialog.open(&Settings::default(), true);
-    frame(&mut dialog, &ctx, vec![]);
-    let title = center(&frame(&mut dialog, &ctx, vec![]).0, "Настройки");
-    for _ in 0..16 {
-        let (output, _) = frame(&mut dialog, &ctx, vec![]);
-        assert_eq!(center(&output, "Настройки"), title);
-    }
+    let sample = |output: &FullOutput| {
+        let title = output
+            .shapes
+            .iter()
+            .find(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Настройки"))
+            .unwrap();
+        let transform = title.transform_after_tessellation;
+        let middle = ctx.content_rect().center();
+        assert!((transform * middle).distance(middle) < 0.1);
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.rect == ctx.content_rect() && r.fill.a() > 0)
+                && s.transform_after_tessellation == egui::emath::TSTransform::IDENTITY
+        }));
+        assert!(output.shapes.iter().any(|s| {
+            let frame = match &s.shape {
+                Shape::Vec(group) => group.last(),
+                shape => Some(shape),
+            };
+            matches!(frame, Some(Shape::Rect(r)) if r.rect.width() > 720. && r.fill == test_palette().surface)
+                && s.transform_after_tessellation == transform
+        }));
+        transform.scaling
+    };
+    let opening: Vec<_> = (0..20)
+        .map(|_| sample(&frame(&mut dialog, &ctx, vec![]).0))
+        .collect();
+    assert!(opening[0] < 1. && opening.iter().any(|&v| v > 1.));
+    assert_eq!(opening.last(), Some(&1.));
     click(&mut dialog, &ctx, "Отмена");
     assert!(dialog.draft().is_none() && dialog.visible());
-    let (closing, _) = frame(&mut dialog, &ctx, vec![]);
-    assert_eq!(center(&closing, "Настройки"), title);
-    for _ in 0..16 {
-        frame(&mut dialog, &ctx, vec![]);
+    let mut closing = Vec::new();
+    for _ in 0..20 {
+        let (screen, _) = frame(&mut dialog, &ctx, vec![]);
+        if !dialog.visible() {
+            break;
+        }
+        closing.push(sample(&screen));
     }
+    assert!(closing.iter().any(|&v| v > 1.) && *closing.last().unwrap() < 1.);
     assert!(!dialog.visible());
 }
 

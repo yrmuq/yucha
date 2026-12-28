@@ -33,12 +33,52 @@ pub fn person(c: Palette, name: &str, me: &str) -> C {
     }
 }
 
+pub fn ready_color(ready: bool, dark: bool) -> C {
+    match (ready, dark) {
+        (true, true) => C::from_rgb(74, 222, 128),
+        (true, false) => C::from_rgb(16, 120, 55),
+        (false, true) => C::from_rgb(255, 104, 104),
+        (false, false) => C::from_rgb(191, 35, 43),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Status {
+    Missing,
+    Ready(bool),
+}
+
+impl Status {
+    fn label(self) -> u32 {
+        match self {
+            Self::Missing => 9126,
+            Self::Ready(true) => 87,
+            Self::Ready(false) => 88,
+        }
+    }
+}
+
 fn edge(age: Duration, lifetime: Duration) -> f32 {
     (1. - age.saturating_sub(lifetime).as_secs_f32() / FADE.as_secs_f32()).clamp(0., 1.)
 }
 
+fn status_column(free: Rect, welcome: Option<Rect>) -> Rect {
+    let Some(center) = welcome else {
+        return free.with_max_x(free.left() + (free.width() * 0.43).min(304.));
+    };
+    // Use the opposite side if a left panel leaves too little room for a readable row.
+    let before = free.with_max_x(free.right().min(center.left()));
+    let after = free.with_min_x(free.left().max(center.right()));
+    let side = if before.width() < 180. && after.width() > before.width() {
+        after
+    } else {
+        before
+    };
+    side.with_max_x(side.right().min(side.left() + 304.))
+}
+
 impl App {
-    pub fn overlays(&mut self, ui: &Ui, free: Rect, c: Palette) {
+    pub fn overlays(&mut self, ui: &Ui, free: Rect, c: Palette, welcome: Option<Rect>) {
         let now = Instant::now();
         let animated = motion::enabled(ui.ctx());
         let background = c.surface.gamma_multiply(self.motion.osd_alpha);
@@ -58,11 +98,13 @@ impl App {
             .appearance;
         let size = a.chat_font_size as f32;
         let row_height = size + 23.;
-        let left_width = (free.width() * 0.43).min(304.);
+        let column = status_column(free, welcome);
+        let left = column.left();
+        let left_width = column.width();
         let mut y = free.top() + 6.;
         let mut occupied = 0f32;
         let mut badge = |value: &str, icon: &str| {
-            if y + 49. > free.bottom() {
+            if left_width < 62. || y + 49. > free.bottom() {
                 return;
             }
             let width = (ui
@@ -72,7 +114,7 @@ impl App {
                 .x
                 + 62.)
                 .min(left_width);
-            let r = Rect::from_min_size(pos2(free.left(), y), vec2(width, 47.));
+            let r = Rect::from_min_size(pos2(left, y), vec2(width, 47.));
             occupied = occupied.max(width);
             card(r);
             icons::paint(
@@ -97,18 +139,22 @@ impl App {
             Repeat::Off => {}
         }
         let s = &mut self.session;
-        if s.users.len() > 1 {
-            if let Some(u) = s.users.iter().find(|u| u.file.is_none()) {
-                badge(
-                    &format!("{} · {}", u.username, self.lang.tr(9126)),
-                    "folder",
-                );
-            } else if s.mismatch() {
-                badge(&self.lang.tr(9112), "info");
-            }
+        let missing = s.users.len() > 1 && s.users.iter().any(|u| u.file.is_none());
+        if !missing && s.mismatch() {
+            badge(&self.lang.tr(9112), "info");
         }
-        let mut rows = Vec::new();
+        let available = free.bottom() - y;
+        let capacity = |space: f32| ((space - 12.) / row_height).floor() as usize;
+        let limit = capacity(available);
+        let mut files = Vec::new();
+        let mut readiness = Vec::new();
         for user in &s.users {
+            if missing && user.file.is_none() && files.len() < limit {
+                files.push((user, Status::Missing, 1.));
+            }
+            if readiness.len() >= limit {
+                continue;
+            }
             let Some(ready) = user.ready else { continue };
             let opacity = if let Some(at) = s.ready_since.get(&user.username) {
                 let age = now.saturating_duration_since(*at);
@@ -120,37 +166,54 @@ impl App {
             } else {
                 1.
             };
-            if opacity > 0. && y + row_height * (rows.len() + 1) as f32 + 12. <= free.bottom() {
+            if opacity > 0. {
                 if ready {
                     ui.ctx().request_repaint_after(Duration::from_millis(32));
                 }
-                rows.push((user, ready, opacity));
+                readiness.push((user, Status::Ready(ready), opacity));
             }
         }
-        if !rows.is_empty() {
-            let w = left_width.min(237.);
+        if !files.is_empty() && !readiness.is_empty() {
+            // Reserve a second card and the gap between the two.
+            let slots = capacity(available - 22.);
+            files.truncate(slots.saturating_sub(readiness.len()).max(1));
+            readiness.truncate(slots.saturating_sub(files.len()));
+        }
+        let status_size = (size - 2.).max(13.);
+        let measure = |label: &str, size| {
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), FontId::proportional(size), c.text)
+                .size()
+                .x
+                .ceil()
+        };
+        const PAD: f32 = 14.;
+        const MARK: f32 = 28.;
+        let mut name_width = 0f32;
+        let mut label_width = 0f32;
+        for (user, status, _) in files.iter().chain(&readiness) {
+            name_width = name_width.max(measure(&user.username, size));
+            label_width = label_width.max(measure(&self.lang.tr(status.label()), status_size));
+        }
+        let w = (name_width + label_width + MARK + 2. * PAD).min(left_width);
+        let space = w - 2. * PAD - MARK;
+        let name_limit = (space - label_width).max(42f32.min(space * 0.5));
+        for rows in [files, readiness] {
+            if rows.is_empty() || space < 1. {
+                continue;
+            }
             occupied = occupied.max(w);
-            let outer = Rect::from_min_size(
-                pos2(free.left(), y),
-                vec2(w, row_height * rows.len() as f32 + 12.),
-            );
+            let outer =
+                Rect::from_min_size(pos2(left, y), vec2(w, row_height * rows.len() as f32 + 12.));
             card(outer);
-            let status_width = (w * 0.49).clamp(48., 110.);
-            for (i, (user, ready, opacity)) in rows.into_iter().enumerate() {
+            y = outer.bottom() + 10.;
+            for (i, (user, status, opacity)) in rows.into_iter().enumerate() {
                 let r = Rect::from_min_size(
-                    outer.min + vec2(10., 6. + i as f32 * row_height),
-                    vec2(w - 20., row_height),
+                    outer.min + vec2(PAD, 6. + i as f32 * row_height),
+                    vec2(w - 2. * PAD, row_height),
                 );
-                let color = match (ready, c.dark) {
-                    (true, true) => C::from_rgb(122, 224, 190),
-                    (true, false) => C::from_rgb(15, 100, 71),
-                    (false, true) => C::from_rgb(255, 154, 158),
-                    (false, false) => C::from_rgb(173, 41, 58),
-                }
-                .gamma_multiply(opacity);
-                let mut name = r;
-                name.min.x += 4.;
-                name.max.x = r.right() - status_width;
+                let name_width = measure(&user.username, size).min(name_limit);
+                let name = r.with_max_x(r.left() + name_width);
                 text(
                     ui,
                     name,
@@ -158,15 +221,23 @@ impl App {
                     size,
                     person(c, &user.username, &s.name).gamma_multiply(opacity),
                 );
-                let mut status = r;
-                status.min.x = name.right() + 19.;
-                ui.painter()
-                    .circle_filled(status.left_center() - vec2(11., 0.), 3.8, color);
+                let mark = name.right_center() + vec2(MARK / 2., 0.);
+                let color = match status {
+                    Status::Missing => {
+                        icons::paint(ui.painter(), "folder", mark, 16., c.secondary);
+                        c.text
+                    }
+                    Status::Ready(ready) => {
+                        let color = ready_color(ready, c.dark).gamma_multiply(opacity);
+                        ui.painter().circle_filled(mark, 4.5, color);
+                        color
+                    }
+                };
                 text(
                     ui,
-                    status,
-                    &self.lang.tr(if ready { 87 } else { 88 }),
-                    (size - 2.).max(13.),
+                    r.with_min_x(name.right() + MARK),
+                    &self.lang.tr(status.label()),
+                    status_size,
                     color,
                 );
                 if i > 0 {
@@ -181,7 +252,12 @@ impl App {
         s.notices.retain(|m| {
             now.saturating_duration_since(m.at) < if animated { NOTICE + FADE } else { NOTICE }
         });
-        let width = (free.width() - occupied - 16.).min(520.);
+        let mut width = (free.width() - occupied - 16.).min(520.);
+        let mut top = free.top() + 6.;
+        if welcome.is_some() && occupied > 0. && (left != free.left() || width < 160.) {
+            top = y;
+            width = left_width;
+        }
         if width < 100. {
             return;
         }
@@ -210,13 +286,13 @@ impl App {
             job.wrap.break_anywhere = true;
             let galley = ui.painter().layout_job(job);
             let dims = galley.size() + vec2(pad, 24.);
-            if height + dims.y + 8. > free.height() {
+            if top + height + dims.y + 2. > free.bottom() {
                 break;
             }
             height += dims.y + 9.;
             lines.push((m, galley, dims));
         }
-        let mut y = free.top() + 6.;
+        let mut y = top;
         for (m, galley, dims) in lines.into_iter().rev() {
             let age = now.saturating_duration_since(m.at);
             let alpha = if animated {
@@ -256,6 +332,32 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_cards_leave_the_center_clear_with_either_panel_position() {
+        for width in [640., 720., 870., 1152., 1440.] {
+            let window = Rect::from_min_size(pos2(0., 0.), vec2(width, 720.));
+            let free = window.shrink(if width < 870. { 12. } else { 26. });
+            let group = crate::chrome::welcome_rect(free);
+            assert_eq!(group.center(), window.center());
+            let reserved = group.expand(6.);
+            let panel = (reserved.left() - free.left()).min(380.);
+            assert!(panel >= crate::sidebar::MIN_WIDTH);
+            for t in [0., 0.25, 0.5, 0.75, 1.] {
+                let offset = (panel + 18.) * t;
+                for remaining in [
+                    free.with_min_x(free.left() + offset),
+                    free.with_max_x(free.right() - offset),
+                ] {
+                    let column = status_column(remaining, Some(reserved));
+                    assert!(remaining.contains_rect(column));
+                    assert!(!column.intersects(group));
+                    assert!(column.width() >= 180.);
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_ready_indicators_vanish_before_chat() {
         assert_eq!(edge(Duration::from_secs(3), READY), 0.);

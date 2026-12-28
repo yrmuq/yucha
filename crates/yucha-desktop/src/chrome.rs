@@ -14,6 +14,12 @@ use egui::{
 use std::time::{Duration, Instant};
 use yucha_core::player::{Action, clock};
 
+pub(crate) fn welcome_rect(free: Rect) -> Rect {
+    // Leave room for a docked panel on either side, independent of its visibility.
+    let width = (free.width() - 2. * (crate::sidebar::MIN_WIDTH + 6.)).clamp(124., 206.);
+    Rect::from_center_size(free.center(), vec2(width, 204.))
+}
+
 pub fn visuals(ctx: &Context, c: Palette) {
     ctx.set_theme(if c.dark {
         egui::Theme::Dark
@@ -25,6 +31,9 @@ pub fn visuals(ctx: &Context, c: Palette) {
     } else {
         egui::Visuals::light()
     };
+    // A little more ink on glyph edges without changing text metrics.
+    v.text_options.color_transfer_function =
+        egui::epaint::FontColorTransferFunction::Gamma(if c.dark { 0.43 } else { 0.82 });
     v.panel_fill = c.bg;
     v.window_fill = c.surface;
     v.faint_bg_color = c.surface;
@@ -151,21 +160,9 @@ pub(crate) fn line_label(
 
 pub(crate) const MENU_ROW: f32 = 30.;
 
-pub(crate) fn menu_font(ui: &Ui) -> FontId {
-    let bold = crate::sidebar::bold(14.);
-    if ui
-        .ctx()
-        .fonts(|fonts| fonts.definitions().families.contains_key(&bold.family))
-    {
-        bold
-    } else {
-        FontId::proportional(14.)
-    }
-}
-
 fn menu_title(ui: &mut Ui, label: &str, color: C) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
-    line_label(ui, r, label, menu_font(ui), color, true);
+    line_label(ui, r, label, FontId::proportional(14.), color, true);
 }
 
 pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
@@ -191,7 +188,7 @@ pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) 
         ui,
         r.shrink2(vec2(7., 0.)),
         label,
-        menu_font(ui),
+        FontId::proportional(14.),
         color,
         true,
     );
@@ -373,10 +370,12 @@ impl App {
         ui.painter().rect_filled(
             r,
             corners::radius(&ctx),
-            if self.player.loaded && !self.pip {
+            if self.pip {
+                c.bg
+            } else if self.player.loaded {
                 C::BLACK
             } else {
-                c.bg
+                c.bg.lerp_to_gamma(C::BLACK, if c.dark { 0.65 } else { 0.14 })
             },
         );
         let screen = ui.interact(r, ui.scope_id().with("video"), Sense::click());
@@ -424,14 +423,18 @@ impl App {
             self.motion.pip_active = None;
             self.motion.pip_menu = None;
         }
-        if self.pip {
+        let mut free = r.shrink2(vec2(if r.width() < 870. { 12. } else { 26. }, 10.));
+        let welcome = if self.pip {
             self.picture_in_picture(ui, c);
+            None
         } else if let Some(texture) = self.player.frame() {
             corners::video(ui, texture.id(), r);
+            None
         } else {
-            self.welcome(ui, c, side);
-        }
-        let mut free = r.shrink2(vec2(if r.width() < 870. { 12. } else { 26. }, 10.));
+            let group = welcome_rect(free);
+            self.welcome(ui, c, group);
+            Some(group.expand(6.))
+        };
         free.min.y += 10. + 62. * bars.max(side);
         free.max.y -= 10. + 70. * bars.max(side);
         if bars > 0. {
@@ -446,9 +449,9 @@ impl App {
             ctx.set_cursor_icon(CursorIcon::None);
         }
         if side > 0. {
-            self.sidebar(ui, c, &mut free, side);
+            self.sidebar(ui, c, &mut free, side, welcome);
         }
-        self.overlays(ui, free, c);
+        self.overlays(ui, free, c, welcome);
         if bars > 0. {
             let mut buttons = ui.new_child(
                 UiBuilder::new()
@@ -520,73 +523,49 @@ impl App {
         }
     }
 
-    fn welcome(&mut self, ui: &Ui, c: Palette, side_open: f32) {
-        let r = ui.max_rect();
-        let x = if side_open > 0. {
-            let side = if self.store.data().appearance.main_panel == "left" {
-                1.
-            } else {
-                -1.
-            };
-            side_open * side * self.panel_width.min(r.width() * 0.48) * 0.5
-        } else {
-            0.
-        };
-        let center = r.center() + vec2(x, 0.);
-        let image = Rect::from_center_size(center - vec2(0., 74.), vec2(104., 104.));
+    fn welcome(&mut self, ui: &Ui, c: Palette, group: Rect) {
+        // The cup has a transparent rim inside its square texture.
+        let image = Rect::from_center_size(group.center_top() + vec2(0., 36.5), vec2(104., 104.));
         ui.painter().image(
             self.logo.id(),
             image,
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             C::WHITE,
         );
-        let open = Rect::from_center_size(center + vec2(0., 10.), vec2(206., 45.));
-        let b = ui
-            .interact(open, ui.scope_id().with("open"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            open,
-            14,
-            c.accent.lerp_to_gamma(c.secondary, motion::hot(&b)),
-        );
-        icons::paint(
-            ui.painter(),
-            "folder",
-            open.left_center() + vec2(28., 0.),
-            21.,
-            c.on_accent,
-        );
-        ui.painter().text(
-            open.center() + vec2(14., 0.),
-            Align2::CENTER_CENTER,
-            self.lang.tr(9100),
-            FontId::proportional(17.),
-            c.on_accent,
-        );
-        let link = open.translate(vec2(0., 51.));
-        let add = ui
-            .interact(link, ui.scope_id().with("add-link"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            link,
-            14,
-            c.raised.lerp_to_gamma(c.border, motion::hot(&add)),
-        );
-        icons::paint(
-            ui.painter(),
-            "link",
-            link.left_center() + vec2(24., 0.),
-            19.,
-            c.text,
-        );
-        ui.painter().text(
-            link.center() + vec2(15., 0.),
-            Align2::CENTER_CENTER,
-            self.lang.tr(119),
-            FontId::proportional(14.),
-            c.text,
-        );
-        if add.clicked() {
+        let link = group.with_min_y(group.bottom() - 45.);
+        let open = link.translate(vec2(0., -51.));
+        let button = |rect: Rect, label, icon, fill: C, hover, ink| {
+            let response = ui
+                .interact(rect, ui.scope_id().with(label), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let painter = ui.painter();
+            painter.rect_filled(rect, 14, fill.lerp_to_gamma(hover, motion::hot(&response)));
+            let caption = self.lang.tr(label);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &caption)
+            });
+            let font = FontId::proportional(17.);
+            let width = painter
+                .layout_no_wrap(caption.to_string(), font.clone(), ink)
+                .size()
+                .x;
+            let left = rect.center().x - ((width + 31.) / 2.).min(rect.width() / 2. - 12.);
+            icons::paint(painter, icon, pos2(left + 10.5, rect.center().y), 21., ink);
+            line_label(
+                ui,
+                rect.with_min_x(left + 31.).with_max_x(rect.right() - 12.),
+                &caption,
+                font,
+                ink,
+                false,
+            );
+            response.clicked()
+        };
+        let choose = button(open, 9137, "folder", c.accent, c.secondary, c.on_accent);
+        let youtube = button(link, 9138, "link", c.raised, c.border, c.text);
+        if choose {
+            self.choose(ui.ctx(), false);
+        } else if youtube {
             self.add_link();
         }
         if !self.video_busy() && !self.player.available() {
@@ -597,9 +576,6 @@ impl App {
                 FontId::proportional(14.),
                 c.muted,
             );
-        }
-        if b.clicked() {
-            self.choose(ui.ctx(), false);
         }
     }
 
