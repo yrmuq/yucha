@@ -40,7 +40,7 @@
 | YUCHA-309 | Chat is unavailable in this room or the message cannot be sent. |
 | YUCHA-310 | The server does not support this action or the user lacks permission. |
 | YUCHA-9103 | The selected palette image cannot be opened, decoded or sampled. |
-| YUCHA-9104 | Neither a usable wallpaper nor a desktop accent is available. |
+| YUCHA-9104 | The active wallpaper could not be located or decoded. Choose an image in Theme. |
 | YUCHA-9105 | The native settings file could not be saved. |
 | YUCHA-9106 | The media library could not be loaded or initialized. |
 | YUCHA-9107 | The local file was unavailable or failed to play. |

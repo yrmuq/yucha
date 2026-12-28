@@ -195,7 +195,9 @@ impl App {
                 ..Default::default()
             };
             if !m.name.is_empty() {
-                job.append(&m.name, 0., format(person(c, &m.name, &s.name)));
+                let mut name = format(person(c, &m.name, &s.name));
+                name.font_id = crate::sidebar::bold(size);
+                job.append(&m.name, 0., name);
             }
             job.append(
                 &m.text,

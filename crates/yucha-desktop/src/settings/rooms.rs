@@ -117,128 +117,126 @@ impl Editor {
             .inner_margin(20.)
             .corner_radius(16)
             .stroke(Stroke::new(1., p.border));
-        let answer = Modal::new(id)
+        let modal = Modal::new(id)
             .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(132))
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                ui.visuals_mut().extreme_bg_color = p.bg;
-                ui.visuals_mut().override_text_color = Some(p.text);
-                ui.style_mut().override_font_id = Some(FontId::proportional(14.));
-                let (_, head) = ui.allocate_space(vec2(width, 34.));
-                let title = if busy && self.switching {
-                    9
-                } else if self.removing {
-                    9407
-                } else if self.index.is_none() {
-                    9401
+            .backdrop_color(Color32::from_black_alpha(132));
+        let answer = crate::corners::modal(ctx, modal).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.visuals_mut().extreme_bg_color = p.bg;
+            ui.visuals_mut().override_text_color = Some(p.text);
+            ui.style_mut().override_font_id = Some(FontId::proportional(14.));
+            let (_, head) = ui.allocate_space(vec2(width, 34.));
+            let title = if busy && self.switching {
+                9
+            } else if self.removing {
+                9407
+            } else if self.index.is_none() {
+                9401
+            } else {
+                9404
+            };
+            ui.painter().text(
+                head.left_center(),
+                Align2::LEFT_CENTER,
+                lang.tr(title),
+                FontId::proportional(20.),
+                p.text,
+            );
+            let close =
+                Rect::from_center_size(head.right_center() - vec2(15., 0.), Vec2::splat(30.));
+            if view.button(ui, close, 140, "x", Look::Icon).clicked() {
+                result = Some(Action::Cancel);
+            }
+            ui.add_space(12.);
+            if busy && self.switching {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.);
+                    ui.add(egui::Label::new(&self.fields.room).truncate());
+                });
+                return;
+            }
+            let tight = width < 388.;
+            let extra = if tight && can_save && !self.removing {
+                46.
+            } else {
+                0.
+            };
+            ScrollArea::vertical()
+                .id_salt("fields")
+                .max_height((max.y - 191. - extra).max(100.))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if self.removing {
+                        ui.label(lang.trf(9408, &[&self.fields.room]));
+                    } else {
+                        ui.add_enabled_ui(!busy, |ui| self.inputs(ui, &view));
+                    }
+                });
+            ui.add_space(12.);
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.);
+                    ui.label(lang.tr(9).as_ref());
+                });
+            } else if let Some(id) = self.error {
+                ui.colored_label(ui.visuals().error_fg_color, lang.tr(id).as_ref());
+            }
+            ui.add_space(8.);
+            let (_, foot) = ui.allocate_space(vec2(width, 38. + extra));
+            let right = foot.right();
+            let button = |offset: f32, w: f32| {
+                Rect::from_center_size(
+                    pos2(right - offset - w * 0.5, foot.bottom() - 19.),
+                    vec2(w, 38.),
+                )
+            };
+            if !busy && self.index.is_some() && !self.removing {
+                let trash =
+                    Rect::from_center_size(foot.left_bottom() + vec2(18., -19.), Vec2::splat(36.));
+                if view.button(ui, trash, 9407, "trash", Look::Icon).clicked() {
+                    self.removing = true;
+                    self.error = None;
+                }
+            }
+            let primary = if self.removing { 9409 } else { 21 };
+            let primary_w = if self.removing { 106. } else { 144. };
+            if !busy
+                && (view
+                    .button(ui, button(0., primary_w), primary, "", Look::Primary)
+                    .clicked()
+                    || (!self.removing && ctx.input(|i| i.key_pressed(egui::Key::Enter))))
+            {
+                result = Some(if self.removing {
+                    Action::Delete
                 } else {
-                    9404
-                };
-                ui.painter().text(
-                    head.left_center(),
-                    Align2::LEFT_CENTER,
-                    lang.tr(title),
-                    FontId::proportional(20.),
-                    p.text,
-                );
-                let close =
-                    Rect::from_center_size(head.right_center() - vec2(15., 0.), Vec2::splat(30.));
-                if view.button(ui, close, 140, "x", Look::Icon).clicked() {
+                    Action::Connect
+                });
+            }
+            let cancel_at = if busy { 0. } else { primary_w + 8. };
+            if view
+                .button(ui, button(cancel_at, 82.), 44, "", Look::Outline)
+                .clicked()
+            {
+                if self.removing {
+                    self.removing = false;
+                } else {
                     result = Some(Action::Cancel);
                 }
-                ui.add_space(12.);
-                if busy && self.switching {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.add_space(8.);
-                        ui.add(egui::Label::new(&self.fields.room).truncate());
-                    });
-                    return;
-                }
-                let tight = width < 388.;
-                let extra = if tight && can_save && !self.removing {
-                    46.
+            }
+            if can_save && !self.removing && !busy {
+                let save = if tight {
+                    Rect::from_min_size(foot.min, vec2(width, 36.))
                 } else {
-                    0.
+                    button(cancel_at + 90., 102.)
                 };
-                ScrollArea::vertical()
-                    .id_salt("fields")
-                    .max_height((max.y - 191. - extra).max(100.))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if self.removing {
-                            ui.label(lang.trf(9408, &[&self.fields.room]));
-                        } else {
-                            ui.add_enabled_ui(!busy, |ui| self.inputs(ui, &view));
-                        }
-                    });
-                ui.add_space(12.);
-                if busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.add_space(8.);
-                        ui.label(lang.tr(9).as_ref());
-                    });
-                } else if let Some(id) = self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, lang.tr(id).as_ref());
+                if view.button(ui, save, 9406, "", Look::Flat).clicked() {
+                    result = Some(Action::Save);
                 }
-                ui.add_space(8.);
-                let (_, foot) = ui.allocate_space(vec2(width, 38. + extra));
-                let right = foot.right();
-                let button = |offset: f32, w: f32| {
-                    Rect::from_center_size(
-                        pos2(right - offset - w * 0.5, foot.bottom() - 19.),
-                        vec2(w, 38.),
-                    )
-                };
-                if !busy && self.index.is_some() && !self.removing {
-                    let trash = Rect::from_center_size(
-                        foot.left_bottom() + vec2(18., -19.),
-                        Vec2::splat(36.),
-                    );
-                    if view.button(ui, trash, 9407, "trash", Look::Icon).clicked() {
-                        self.removing = true;
-                        self.error = None;
-                    }
-                }
-                let primary = if self.removing { 9409 } else { 21 };
-                let primary_w = if self.removing { 106. } else { 144. };
-                if !busy
-                    && (view
-                        .button(ui, button(0., primary_w), primary, "", Look::Primary)
-                        .clicked()
-                        || (!self.removing && ctx.input(|i| i.key_pressed(egui::Key::Enter))))
-                {
-                    result = Some(if self.removing {
-                        Action::Delete
-                    } else {
-                        Action::Connect
-                    });
-                }
-                let cancel_at = if busy { 0. } else { primary_w + 8. };
-                if view
-                    .button(ui, button(cancel_at, 82.), 44, "", Look::Outline)
-                    .clicked()
-                {
-                    if self.removing {
-                        self.removing = false;
-                    } else {
-                        result = Some(Action::Cancel);
-                    }
-                }
-                if can_save && !self.removing && !busy {
-                    let save = if tight {
-                        Rect::from_min_size(foot.min, vec2(width, 36.))
-                    } else {
-                        button(cancel_at + 90., 102.)
-                    };
-                    if view.button(ui, save, 9406, "", Look::Flat).clicked() {
-                        result = Some(Action::Save);
-                    }
-                }
-            });
+            }
+        });
         if answer.should_close() {
             Some(Action::Cancel)
         } else {

@@ -63,31 +63,25 @@ impl View<'_> {
         let items = Layout::fit(available, text_widths);
         let center = area.left_center() + vec2(title_width + available / 2., 0.);
         let dock = Rect::from_center_size(center, vec2(items.width(), 42.));
-        painter.rect_filled(dock, 21, p.raised);
-        painter.rect_stroke(dock, 21, Stroke::new(1., p.border), StrokeKind::Inside);
-
-        let previous = *active;
-        let mut x = dock.left() + 5.;
-        let responses = TABS.map(|(tab, _, _)| {
-            let rect = Rect::from_min_size(
-                pos2(x, dock.top() + 5.),
-                vec2(items.widths[tab as usize], 32.),
-            );
-            x = rect.right() + 3.;
-            let response = ui
-                .interact(rect, ui.make_persistent_id(tab), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if response.clicked() {
-                *active = tab;
-            }
-            response
-        });
+        let items = std::array::from_fn::<_, 4, _>(|i| (labels[i].text(), TABS[i].2));
+        if let Some(index) = pills(
+            ui,
+            dock,
+            p,
+            ui.scope_id().with("tabs"),
+            *active as usize,
+            &items,
+        ) {
+            *active = TABS[index].0;
+        }
+        let mut free = area;
         if dev {
             let width = separate - 6.;
             let rect = Rect::from_center_size(
                 area.right_center() - vec2(width / 2., 0.),
                 vec2(width, 36.),
             );
+            free.max.x = rect.left();
             let look = Look::Tab {
                 selected: *active == Tab::Dev,
                 compact: width < 50.,
@@ -96,53 +90,141 @@ impl View<'_> {
                 *active = Tab::Dev;
             }
         }
-        let rect = |tab: Tab| responses.get(tab as usize).map(|r| r.rect);
-        if let Some(target) = rect(*active) {
-            let pill = indicator(ui, rect(previous), target);
-            painter.with_clip_rect(dock).rect_filled(pill, 16, p.accent);
-        }
-        for ((response, text), (tab, _, icon)) in responses.into_iter().zip(labels).zip(TABS) {
-            let selected = *active == tab;
-            response.widget_info(|| {
-                WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), selected, text.text())
-            });
-            let rect = response.rect;
-            let hover = motion::hot(&response);
-            let amount = motion::ease(ui.ctx(), response.id.with("ink"), selected, 0.18);
-            let fg = p
-                .muted
-                .lerp_to_gamma(p.text, hover)
-                .lerp_to_gamma(p.on_accent, amount);
-            if response.has_focus() {
-                painter.rect_stroke(
-                    rect.expand(2.),
-                    18,
-                    Stroke::new(1., p.accent),
-                    StrokeKind::Inside,
-                );
-            }
-            if items.icons {
-                let shift = if items.text {
-                    (text.size().x + 6.) / 2.
-                } else {
-                    0.
-                };
-                icons::paint(painter, icon, rect.center() - vec2(shift, 0.), 16., fg);
-            }
-            if items.text {
-                let at =
-                    rect.center() - text.size() / 2. + vec2(if items.icons { 11. } else { 0. }, 0.);
-                painter.galley_with_override_text_color(at, text, fg);
-            } else {
-                response.on_hover_text(text.text());
-            }
+        drag_header(ui, free, dock);
+    }
+}
+
+fn drag_header(ui: &Ui, head: Rect, dock: Rect) {
+    if !ui.is_enabled() || ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+        return;
+    }
+    let middle = head.with_min_x(dock.left()).with_max_x(dock.right());
+    for (index, rect) in [
+        head.with_max_x(dock.left()),
+        head.with_min_x(dock.right()),
+        middle.with_max_y(dock.top()),
+        middle.with_min_y(dock.bottom()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if rect.is_positive()
+            && ui
+                .interact(rect, ui.scope_id().with(("drag", index)), Sense::drag())
+                .drag_started_by(egui::PointerButton::Primary)
+        {
+            crate::chrome::start_drag(ui.ctx());
         }
     }
 }
 
+/// A shared single-selection control. Its owner commits the click, which can
+/// be deferred until a file chooser returns. Labels double as icon tooltips.
+pub(crate) fn pills(
+    ui: &Ui,
+    rect: Rect,
+    p: &crate::palette::Palette,
+    id: egui::Id,
+    active: usize,
+    items: &[(&str, &str)],
+) -> Option<usize> {
+    if items.is_empty() || !rect.is_positive() {
+        return None;
+    }
+    let painter = ui.painter();
+    let labels: Vec<_> = items
+        .iter()
+        .map(|(name, _)| {
+            painter.layout_no_wrap((*name).to_owned(), FontId::proportional(13.), p.text)
+        })
+        .collect();
+    let n = items.len() as f32;
+    let inset = if rect.height() >= 40. { 5. } else { 4. };
+    let inner = rect.shrink(inset);
+    let available = (inner.width() - 3. * (n - 1.)).max(0.);
+    let spare = (available - labels.iter().map(|t| t.size().x.ceil()).sum::<f32>()) / n;
+    let can_hide = items.iter().all(|(_, icon)| !icon.is_empty());
+    let text = !can_hide || (spare >= 12. && items.iter().all(|(name, _)| !name.is_empty()));
+    let icons = can_hide && (!text || spare >= 38.);
+    let mut x = inner.left();
+    let cells: Vec<_> = labels
+        .iter()
+        .map(|t| {
+            let w = if text && spare >= 0. {
+                t.size().x.ceil() + spare
+            } else {
+                available / n
+            };
+            let cell = Rect::from_min_size(pos2(x, inner.top()), vec2(w, inner.height()));
+            x = cell.right() + 3.;
+            cell
+        })
+        .collect();
+    painter.rect_filled(rect, 24, p.raised);
+    painter.rect_stroke(rect, 24, Stroke::new(1., p.border), StrokeKind::Inside);
+    let pill = indicator(ui.ctx(), id, rect, active, &cells);
+    if let Some(pill) = pill {
+        painter.with_clip_rect(rect).rect_filled(pill, 20, p.accent);
+    }
+    let mut clicked = None;
+    for (i, (cell, label)) in cells.into_iter().zip(labels).enumerate() {
+        let (name, icon) = items[i];
+        let response = ui
+            .interact(cell, id.with(i), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), i == active, name)
+        });
+        if response.clicked() {
+            clicked = Some(i);
+            ui.ctx().request_repaint();
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                cell.expand(2.),
+                20,
+                Stroke::new(1., p.accent),
+                StrokeKind::Inside,
+            );
+        }
+        let icon_offset = if text { (label.size().x + 6.) / 2. } else { 0. };
+        let at = cell.center() - label.size() / 2. + vec2(if icons { 11. } else { 0. }, 0.);
+        let ink = |clip: Rect, color| {
+            let painter = painter.with_clip_rect(clip);
+            if icons {
+                icons::paint(
+                    &painter,
+                    icon,
+                    cell.center() - vec2(icon_offset, 0.),
+                    16.,
+                    color,
+                );
+            }
+            if text {
+                painter.galley_with_override_text_color(at, label.clone(), color);
+            }
+        };
+        // Keep the text readable even as the leading edge crosses another label.
+        let normal = p.muted.lerp_to_gamma(p.text, motion::hot(&response));
+        if let Some(pill) = pill.filter(|r| r.intersects(cell)) {
+            if pill.left() > cell.left() {
+                ink(cell.with_max_x(pill.left()), normal);
+            }
+            if pill.right() < cell.right() {
+                ink(cell.with_min_x(pill.right()), normal);
+            }
+            ink(cell.intersect(pill), p.on_accent);
+        } else {
+            ink(cell, normal);
+        }
+        if !text || label.size().x > cell.width() {
+            response.on_hover_text(name);
+        }
+    }
+    clicked
+}
+
 struct Layout {
-    text: bool,
-    icons: bool,
     widths: [f32; 4],
 }
 
@@ -154,16 +236,12 @@ impl Layout {
         let spare = (available - Self::GAPS - text.iter().sum::<f32>()) / 4.;
         if spare < 12. {
             return Self {
-                text: false,
-                icons: true,
                 widths: [((available - Self::GAPS) / 4.).min(48.); 4],
             };
         }
         let icons = spare >= 38.;
         let extra = spare.min(if icons { 50. } else { 28. });
         Self {
-            text: true,
-            icons,
             widths: text.map(|w| w + extra),
         }
     }
@@ -203,46 +281,64 @@ impl Glide {
     }
 }
 
-fn indicator(ui: &Ui, previous: Option<Rect>, target: Rect) -> Rect {
-    let scale = ui.ctx().global_style().animation_time / 0.14;
-    let now = ui.input(|i| i.time);
-    let id = ui.scope_id().with("settings-pill");
-    let mut glide = ui.ctx().data(|data| data.get_temp::<Glide>(id));
-    if scale > 0.
-        && let Some(from) = previous
-        && from != target
-    {
-        // A second click while gliding starts from the visible position.
-        let from = glide
-            .filter(|g| g.to == from)
-            .map_or(from, |g| g.sample((now - g.start) as f32 / scale));
-        let next = Glide {
-            from,
-            to: target,
-            start: now,
-        };
-        ui.ctx().data_mut(|data| data.insert_temp(id, next));
-        glide = Some(next);
+#[derive(Clone, Copy)]
+struct Marker {
+    active: usize,
+    glide: Option<Glide>,
+}
+
+fn indicator(
+    ctx: &egui::Context,
+    id: egui::Id,
+    dock: Rect,
+    active: usize,
+    cells: &[Rect],
+) -> Option<Rect> {
+    let scale = ctx.global_style().animation_time / 0.14;
+    let now = ctx.input(|i| i.time);
+    let id = id.with("indicator");
+    let origin = dock.min.to_vec2();
+    let local = |i| cells.get(i).copied().map(|r: Rect| r.translate(-origin));
+    let target = local(active);
+    let mut marker = ctx.data(|d| d.get_temp::<Marker>(id)).unwrap_or(Marker {
+        active,
+        glide: None,
+    });
+    let elapsed = |g: Glide| (now - g.start) as f32 / scale;
+    if scale <= 0. || target.is_none() {
+        marker.glide = None;
+    } else if marker.active != active {
+        marker.glide = local(marker.active).zip(target).map(|(from, to)| {
+            // Use local coordinates so scrolling or sliding the containing pane
+            // never interrupts a glide. Retarget at the current visual position.
+            let from = marker.glide.map_or(from, |g| g.sample(elapsed(g)));
+            Glide {
+                from,
+                to,
+                start: now,
+            }
+        });
     }
-    if scale > 0.
-        && let Some(g) = glide
-        && g.to == target
-        && previous.is_some()
-    {
-        let elapsed = (now - g.start) as f32 / scale;
-        if elapsed < Glide::DURATION {
-            ui.ctx().request_repaint();
-            return g.sample(elapsed);
+    marker.active = active;
+    let result = match marker.glide {
+        Some(g)
+            if elapsed(g) < Glide::DURATION
+                && target.is_some_and(|r| (r.width() - g.to.width()).abs() < 0.5) =>
+        {
+            ctx.request_repaint();
+            Some(g.sample(elapsed(g)))
         }
-    }
-    if glide.is_some() {
-        ui.ctx().data_mut(|data| data.remove::<Glide>(id));
-    }
-    target
+        _ => {
+            marker.glide = None;
+            target
+        }
+    };
+    ctx.data_mut(|d| d.insert_temp(id, marker));
+    result.map(|r| r.translate(origin))
 }
 
 // CSS cubic-bezier specifies time on the x axis. Invert x before sampling y.
-fn bezier(t: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
+pub(super) fn bezier(t: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
     if t <= 0. || t >= 1. {
         return t.clamp(0., 1.);
     }
@@ -265,6 +361,37 @@ fn bezier(t: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_the_group_preserves_the_glide_and_disabling_effects_finishes_it() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.14);
+        let id = egui::Id::unique("moving-pill");
+        let step = |time, active, y| {
+            let dock = Rect::from_min_size(pos2(40., y), vec2(200., 38.));
+            let cells = [dock.with_max_x(140.), dock.with_min_x(140.)];
+            let mut pill = Rect::NOTHING;
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    pill = indicator(ctx, id, dock, active, &cells).unwrap();
+                },
+            );
+            output.textures_delta.clear();
+            pill
+        };
+        assert_eq!(step(0., 0, 0.).left(), 40.);
+        assert_eq!(step(0.1, 1, 4.).left(), 40.);
+        let stretched = step(0.215, 1, 74.);
+        assert!(stretched.width() > 130.);
+        assert_eq!(stretched.center().y, 93.);
+        assert_eq!(step(0.215, 0, 74.), stretched);
+        ctx.all_styles_mut(|s| s.animation_time = 0.);
+        assert_eq!(step(0.22, 0, 2.).left(), 40.);
+    }
 
     #[test]
     fn glide_stretches_in_both_directions_and_lands_on_the_selected_tab() {
@@ -292,7 +419,6 @@ mod tests {
             let layout = Layout::fit(width, [51., 63., 30., 81.]);
             assert!(layout.width() <= width);
             assert!(layout.widths.iter().all(|w| *w >= 26.));
-            assert!(layout.text || layout.icons);
         }
     }
 }

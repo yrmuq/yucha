@@ -45,20 +45,22 @@ impl Palette {
         let accent = swatch(
             &appearance.accent_color,
             "#9A3A52",
-            tone(0x8e304a, 0xfa91ad),
+            tone(0x77233d, 0xfa91ad),
         );
         let linear = egui::Rgba::from(accent);
         let y = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
         Self {
             dark,
-            bg: tone(0xd6d9e1, 0x101118),
-            surface: tone(0xdfe2e9, 0x191a23),
-            raised: tone(0xc9cdd7, 0x272832),
-            border: tone(0xa6abba, 0x393a46),
-            text: tone(0x191a23, 0xf6f5fa),
-            muted: tone(0x444854, 0xb4b5c3),
+            bg: tone(0xbdc0c6, 0x101118),
+            surface: tone(0xc4c7cc, 0x191a23),
+            raised: tone(0xb0b3b9, 0x272832),
+            border: tone(0x888c94, 0x393a46),
+            text: tone(0x151720, 0xf6f5fa),
+            muted: tone(0x383a44, 0xb4b5c3),
             accent,
-            on_accent: if y < 0.179 {
+            on_accent: if !dark && y < 0.12 {
+                Color32::from_rgb(223, 226, 230)
+            } else if y < 0.179 {
                 Color32::WHITE
             } else {
                 Color32::BLACK
@@ -66,7 +68,7 @@ impl Palette {
             secondary: swatch(
                 &appearance.accent_color2,
                 "#1F6A8A",
-                tone(0x185b76, 0x8dd4f8),
+                tone(0x144762, 0x8dd4f8),
             ),
         }
     }
@@ -77,15 +79,15 @@ impl Palette {
         if !s.is_dark {
             return Self {
                 dark: false,
-                bg: color(s.neutral_palette.tone(86)),
-                surface: color(s.neutral_palette.tone(89)),
-                raised: color(s.neutral_palette.tone(82)),
-                border: color(s.neutral_variant_palette.tone(70)),
+                bg: color(s.neutral_palette.tone(77)),
+                surface: color(s.neutral_palette.tone(80)),
+                raised: color(s.neutral_palette.tone(73)),
+                border: color(s.neutral_variant_palette.tone(58)),
                 text: color(s.on_surface()),
-                muted: color(s.on_surface_variant()),
-                accent: color(s.primary_palette.tone(34)),
-                on_accent: color(s.neutral_palette.tone(95)),
-                secondary: color(s.tertiary_palette.tone(34)),
+                muted: color(s.neutral_variant_palette.tone(25)),
+                accent: color(s.primary_palette.tone(27)),
+                on_accent: color(s.neutral_palette.tone(89)),
+                secondary: color(s.tertiary_palette.tone(27)),
             };
         }
         Self {

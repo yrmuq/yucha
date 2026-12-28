@@ -4,14 +4,16 @@
 //! Room, playback and live appearance preferences. Cancel drops the entire preview.
 
 mod controls;
+mod pages;
 pub(crate) mod rooms;
 mod tabbar;
+pub(crate) use tabbar::pills;
 
 use crate::{CHANNEL, VERSION, motion, palette::Palette};
 use controls::{Look, View};
 use egui::{
-    Align2, Color32, Context, FontId, Frame, Modal, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder,
-    Vec2, vec2,
+    Color32, Context, FontId, Frame, Modal, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
+    vec2,
 };
 use yucha_core::{
     config::{Appearance, Settings, YOUTUBE_QUALITIES},
@@ -43,20 +45,28 @@ enum Tab {
 #[derive(Default)]
 pub struct Dialog {
     draft: Option<Settings>,
-    closing: Option<Settings>,
-    changed_tab: Option<f64>,
+    closing: Option<Closing>,
+    slide: Option<pages::Slide>,
     tab: Tab,
     save_failed: bool,
+}
+
+struct Closing {
+    draft: Settings,
+    palette: Palette,
+    language: Catalog,
 }
 
 impl Dialog {
     pub fn open(&mut self, original: &Settings, theme_tab: bool) {
         self.save_failed = false;
+        self.slide = None;
         self.draft = Some(original.clone());
         self.tab = if theme_tab { Tab::Theme } else { Tab::General };
     }
 
     pub fn retry(&mut self, draft: Settings, failed: bool) {
+        self.slide = None;
         self.draft = Some(draft);
         self.save_failed = failed;
         if !failed {
@@ -79,6 +89,10 @@ impl Dialog {
 
     pub fn draft(&self) -> Option<&Settings> {
         self.draft.as_ref()
+    }
+
+    pub fn visible(&self) -> bool {
+        self.draft.is_some() || self.closing.is_some()
     }
 
     pub fn theme_open(&self) -> bool {
@@ -105,92 +119,106 @@ impl Dialog {
         editing: bool,
     ) -> Option<DialogAction> {
         let open = self.draft.is_some();
-        let opacity = motion::ease(ctx, egui::Id::unique("settings-open"), open, 0.145);
+        let opacity = motion::ease(ctx, egui::Id::unique("settings-open"), open, 0.18);
         if open || opacity <= 0.0 {
             self.closing = None;
         }
-        let draft = self.draft.as_mut().or(self.closing.as_mut())?;
+        // Cancelling a preview restores the player's palette immediately. Keep
+        // the dialog's own last colors and language until its fade has ended.
+        let (draft, palette, lang) = match &mut self.draft {
+            Some(draft) => (draft, palette, lang),
+            None => {
+                let old = self.closing.as_mut()?;
+                (&mut old.draft, &old.palette, &old.language)
+            }
+        };
         let view = View { p: palette, lang };
         let mut action = None;
         let mut save = false;
         let size = (ctx.content_rect().size() - Vec2::splat(22.0))
             .min(Vec2::splat(724.0))
             .max(vec2(256.0, 208.0));
+        let margin = (ctx.content_rect().size() - size) / 2.;
         let frame = Frame::new()
             .fill(palette.surface.gamma_multiply(opacity))
             .corner_radius(16)
             .stroke(Stroke::new(1.0, palette.border.gamma_multiply(opacity)))
-            .shadow(egui::epaint::Shadow {
-                offset: [0, 10],
-                blur: 45,
-                spread: 0,
-                color: Color32::from_black_alpha(85).gamma_multiply(opacity),
+            .shadow(if margin.x < 40. && margin.y < 40. {
+                egui::epaint::Shadow::NONE
+            } else {
+                egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 45,
+                    spread: 0,
+                    color: Color32::from_black_alpha(85).gamma_multiply(opacity),
+                }
             });
         let id = egui::Id::unique("settings");
         let area = Modal::default_area(id)
             // Keep the room editor and proxy dialogs above settings even after rapid reopening.
             .order(egui::Order::Middle)
             .fade_in(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0., (1. - opacity) * 9.));
-        let response = Modal::new(id)
+            .default_size(size + Vec2::splat(2.));
+        let modal = Modal::new(id)
             .area(area)
             .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(142).gamma_multiply(opacity))
-            .show(ctx, |ui| {
-                if !open || editing {
-                    ui.disable();
+            .backdrop_color(Color32::from_black_alpha(142).gamma_multiply(opacity));
+        let response = crate::corners::modal(ctx, modal).show(ctx, |ui| {
+            if !open || editing {
+                ui.disable();
+            }
+            ui.set_opacity(opacity);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (bounds, _) = ui.allocate_exact_size(size, Sense::hover());
+            let compact = size.x < 530.0 || size.y < 500.0;
+            let pad = if compact { 12.0 } else { 23.0 };
+            let head_h = if compact { 58.0 } else { 74.0 };
+            let foot_h = if compact { 52.0 } else { 74.0 };
+            let inside = bounds.shrink2(vec2(pad, 0.0));
+            let head = inside.with_max_y(inside.top() + head_h);
+            let foot = inside.with_min_y(inside.bottom() - foot_h);
+            for y in [head.bottom(), foot.top()] {
+                ui.painter()
+                    .hline(bounds.x_range(), y, Stroke::new(1.0, palette.border));
+            }
+            let close =
+                Rect::from_center_size(head.right_center() - vec2(15.0, 0.0), Vec2::splat(30.0));
+            if view.button(ui, close, 140, "x", Look::Icon).clicked() {
+                ui.close();
+            }
+            let tabs = head.with_max_x(close.left() - if compact { 8.0 } else { 12.0 });
+            let previous = self.tab;
+            view.tabs(ui, tabs, &mut self.tab, draft.appearance.dev_tab);
+            let body = inside
+                .with_min_y(head.bottom() + if compact { 4.0 } else { 10.0 })
+                .with_max_y(foot.top());
+            let pages = pages::Slide::frame(
+                &mut self.slide,
+                previous,
+                self.tab,
+                ctx.input(|i| i.time),
+                ctx.global_style().animation_time * 2.,
+            );
+            if self.slide.is_some() {
+                ctx.request_repaint();
+            }
+            for page in pages {
+                let (rect, clip) = page.bounds(body);
+                if !clip.is_positive() {
+                    continue;
                 }
-                ui.set_opacity(opacity);
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let (bounds, _) = ui.allocate_exact_size(size, Sense::hover());
-                let compact = size.x < 530.0 || size.y < 500.0;
-                let pad = if compact { 12.0 } else { 23.0 };
-                let head_h = if compact { 58.0 } else { 74.0 };
-                let foot_h = if compact { 52.0 } else { 74.0 };
-                let inside = bounds.shrink2(vec2(pad, 0.0));
-                let head = inside.with_max_y(inside.top() + head_h);
-                let foot = inside.with_min_y(inside.bottom() - foot_h);
-                for y in [head.bottom(), foot.top()] {
-                    ui.painter()
-                        .hline(bounds.x_range(), y, Stroke::new(1.0, palette.border));
+                let mut pane = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(page.tab));
+                if self.slide.is_some() {
+                    // Do not activate controls that are still moving under the pointer.
+                    pane.disable();
+                    pane.set_opacity(ui.opacity());
                 }
-                let close = Rect::from_center_size(
-                    head.right_center() - vec2(15.0, 0.0),
-                    Vec2::splat(30.0),
-                );
-                if view.button(ui, close, 140, "x", Look::Icon).clicked() {
-                    ui.close();
-                }
-                let tabs = head.with_max_x(close.left() - if compact { 8.0 } else { 12.0 });
-                let previous = self.tab;
-                view.tabs(ui, tabs, &mut self.tab, draft.appearance.dev_tab);
-                let now = ctx.input(|i| i.time);
-                if self.tab != previous {
-                    self.changed_tab = Some(now);
-                }
-                let progress = self
-                    .changed_tab
-                    .filter(|_| motion::enabled(ctx))
-                    .map_or(1., |start| ((now - start) as f32 / 0.135).clamp(0., 1.));
-                if progress < 1. {
-                    ctx.request_repaint();
-                }
-                let t = (1. - progress).powi(3);
-                let body = inside
-                    .with_min_y(head.bottom() + if compact { 4.0 } else { 10.0 })
-                    .with_max_y(foot.top());
-                let mut pane = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(body.translate(vec2(0., 6. * t)))
-                        .id_salt(self.tab),
-                );
-                pane.multiply_opacity(1. - 0.5 * t);
-                pane.set_clip_rect(body);
+                pane.set_clip_rect(clip);
                 pane.visuals_mut().override_text_color = Some(palette.text);
                 pane.visuals_mut().extreme_bg_color = palette.bg;
                 pane.style_mut().override_font_id = Some(FontId::proportional(14.0));
                 ScrollArea::vertical()
-                    .id_salt(self.tab)
+                    .id_salt(page.tab)
                     .auto_shrink(false)
                     .show(&mut pane, |ui| {
                         ui.add_space(6.0);
@@ -198,7 +226,7 @@ impl Dialog {
                             view.note(ui, &format!("{} · YUCHA-9105", lang.tr(9105)));
                         }
                         let a = &mut draft.appearance;
-                        match self.tab {
+                        match page.tab {
                             Tab::Room => {
                                 if let Some(choice) = view.rooms(ui, draft, session) {
                                     action = Some(DialogAction::Room(choice));
@@ -222,45 +250,46 @@ impl Dialog {
                         }
                         ui.add_space(16.0);
                     });
-                let button = |inset: f32, width| {
-                    Rect::from_center_size(
-                        foot.right_center() - vec2(inset + width / 2.0, 0.0),
-                        vec2(width, 38.0),
-                    )
-                };
-                if matches!(self.tab, Tab::General | Tab::Dev) {
-                    let icon_only = foot.width() < 260.0;
-                    let width = if icon_only { 36.0 } else { 92.0 };
-                    let reset = button(foot.width() - width, width);
-                    if view
-                        .button(
-                            ui,
-                            reset,
-                            70,
-                            "rotate-ccw",
-                            if icon_only { Look::Icon } else { Look::Flat },
-                        )
-                        .clicked()
-                    {
-                        if self.tab == Tab::Dev {
-                            draft.appearance.reset_dev();
-                            action = Some(DialogAction::ResetDev);
-                        } else {
-                            draft.appearance = Appearance::default();
-                            action = Some(DialogAction::Reset);
-                        }
-                    }
-                }
+            }
+            let button = |inset: f32, width| {
+                Rect::from_center_size(
+                    foot.right_center() - vec2(inset + width / 2.0, 0.0),
+                    vec2(width, 38.0),
+                )
+            };
+            if matches!(self.tab, Tab::General | Tab::Dev) {
+                let icon_only = foot.width() < 260.0;
+                let width = if icon_only { 36.0 } else { 92.0 };
+                let reset = button(foot.width() - width, width);
                 if view
-                    .button(ui, button(62.0, 84.0), 44, "", Look::Outline)
+                    .button(
+                        ui,
+                        reset,
+                        70,
+                        "rotate-ccw",
+                        if icon_only { Look::Icon } else { Look::Flat },
+                    )
                     .clicked()
                 {
-                    ui.close();
+                    if self.tab == Tab::Dev {
+                        draft.appearance.reset_dev();
+                        action = Some(DialogAction::ResetDev);
+                    } else {
+                        draft.appearance = Appearance::default();
+                        action = Some(DialogAction::Reset);
+                    }
                 }
-                save = view
-                    .button(ui, button(0.0, 52.0), 43, "", Look::Primary)
-                    .clicked();
-            });
+            }
+            if view
+                .button(ui, button(62.0, 84.0), 44, "", Look::Outline)
+                .clicked()
+            {
+                ui.close();
+            }
+            save = view
+                .button(ui, button(0.0, 52.0), 43, "", Look::Primary)
+                .clicked();
+        });
         if !open {
             return None;
         }
@@ -270,7 +299,11 @@ impl Dialog {
         if response.should_close() || save {
             let committed = self.draft.take()?;
             if motion::enabled(ctx) {
-                self.closing = Some(committed.clone());
+                self.closing = Some(Closing {
+                    draft: committed.clone(),
+                    palette: *palette,
+                    language: lang.clone(),
+                });
                 ctx.request_repaint();
             }
             return if save {

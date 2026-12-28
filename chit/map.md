@@ -9,8 +9,9 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `crates/yucha-media` — canonical YouTube watch URLs shared by room and desktop code.
 - `crates/yucha-core` — settings and separate dev profile, translations, playlist, shortcuts, timeline, participant changes and conversion between room events and player actions.
 - `crates/yucha-desktop` — native egui player. `main.rs` connects the room client, video backend, settings and file picker. `chrome.rs`, `bar.rs`, `sidebar.rs` and `overlay.rs` draw the player, controls, room and notices.
-- `crates/yucha-desktop/src/settings` — live settings draft, sliding tabs in `tabbar.rs` and room cards and editor in `rooms.rs`. Desktop `join.rs` manages confirmed switches, and `crates/yucha-core/src/config/rooms.rs` stores room profiles.
-- `crates/yucha-desktop/src/palette` — follows KDE colors, reads desktop preferences and extracts a light and dark Material You palette from a local image on a worker thread.
+- `crates/yucha-desktop/src/settings` — live settings draft, shared selection indicators in `tabbar.rs`, horizontal page transitions in `pages.rs` and room cards and editor in `rooms.rs`. Desktop `join.rs` manages confirmed switches, and `crates/yucha-core/src/config/rooms.rs` stores room profiles.
+- `crates/yucha-desktop/src/corners.rs` — shared clipping for video, floating windows and modal backdrops.
+- `crates/yucha-desktop/src/palette` — follows system brightness and samples the active wallpaper or a selected image for light and dark Material You palettes on a worker thread.
 - `crates/yucha-desktop/src/drop_files.rs` — Wayland, X11 and document portal file drops for playback and theme images.
 - `crates/yucha-desktop/src/playback` — runtime-loaded libmpv, a shared video texture for both windows and local media commands.
 

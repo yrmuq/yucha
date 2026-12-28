@@ -4,7 +4,7 @@
 use crate::{
     App, CHANNEL,
     bar::{self, Control},
-    icons, motion,
+    corners, icons, motion,
     palette::Palette,
 };
 use egui::{
@@ -45,6 +45,13 @@ pub fn fullscreen(ctx: &Context) {
         !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
     ));
 }
+
+pub fn start_drag(ctx: &Context) {
+    // A Wayland compositor can consume the release after taking over the drag.
+    ctx.stop_dragging();
+    ctx.send_viewport_cmd(Window::StartDrag);
+}
+
 fn maximize(ctx: &Context) {
     if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
         fullscreen(ctx)
@@ -111,9 +118,7 @@ pub fn text(ui: &Ui, r: Rect, value: &str, size: f32, color: C) {
 fn resize_edges(ui: &Ui, r: Rect) {
     use egui::ResizeDirection as D;
     let ctx = ui.ctx();
-    if ctx.input(|i| {
-        i.viewport().fullscreen.unwrap_or(false) || i.viewport().maximized.unwrap_or(false)
-    }) {
+    if !corners::windowed(ctx) {
         return;
     }
     let Some(at) = ctx.pointer_hover_pos() else {
@@ -280,7 +285,7 @@ impl App {
         }
         ui.painter().rect_filled(
             r,
-            0,
+            corners::radius(&ctx),
             if self.player.loaded && !self.pip {
                 C::BLACK
             } else {
@@ -335,12 +340,7 @@ impl App {
         if self.pip {
             self.picture_in_picture(ui, c);
         } else if let Some(texture) = self.player.frame() {
-            ui.painter().image(
-                texture.id(),
-                r,
-                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                C::WHITE,
-            );
+            corners::video(ui, texture.id(), r);
         } else {
             self.welcome(ui, c, side);
         }
@@ -404,7 +404,7 @@ impl App {
         let header = Rect::from_min_max(r.min + vec2(8., 8.), pos2(tools.left() - 12., y + 24.));
         let handle = ui.interact(header, ui.scope_id().with("title"), Sense::click_and_drag());
         if handle.drag_started() && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-            ctx.send_viewport_cmd(Window::StartDrag);
+            start_drag(ctx);
         }
         if handle.double_clicked() {
             maximize(ctx);
@@ -430,43 +430,6 @@ impl App {
                     _ => ctx.send_viewport_cmd(Window::Close),
                 }
             }
-        }
-        let x = r.left() + 25.;
-        let video = self.player.loaded && !self.pip;
-        let fg = if video { C::WHITE } else { c.text };
-        let logo = Rect::from_center_size(pos2(x + 18., y), vec2(38., 38.));
-        ui.painter().image(
-            self.logo.id(),
-            logo,
-            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-            C::WHITE,
-        );
-        let title = self.queue.current().map_or("", |entry| entry.name.as_str());
-        let brand = Rect::from_min_max(pos2(x + 41., y - 17.), pos2(x + 149., y + 17.));
-        let name = Rect::from_min_max(pos2(x + 164., y - 17.), pos2(header.right(), y + 17.));
-        if video {
-            for area in [brand, name] {
-                text(
-                    ui,
-                    area.translate(vec2(1., 1.)),
-                    if area == brand {
-                        CHANNEL.display_name()
-                    } else {
-                        title
-                    },
-                    19.,
-                    C::from_black_alpha(180),
-                );
-            }
-        }
-        text(ui, brand, CHANNEL.display_name(), 19., fg);
-        if !title.is_empty() {
-            ui.painter().vline(
-                x + 146.,
-                y - 12.0..=y + 12.,
-                Stroke::new(1., fg.gamma_multiply(0.5)),
-            );
-            text(ui, name, title, 19., fg);
         }
     }
 
@@ -539,12 +502,11 @@ impl App {
         if add.clicked() {
             self.add_link();
         }
-        if !self.video_busy() {
+        if !self.video_busy() && !self.player.available() {
             ui.painter().text(
                 open.center() + vec2(0., 95.),
                 Align2::CENTER_CENTER,
-                self.lang
-                    .tr(if self.player.available() { 9101 } else { 9106 }),
+                self.lang.tr(9106),
                 FontId::proportional(14.),
                 c.muted,
             );
@@ -581,23 +543,24 @@ impl App {
                 .with_inner_size([520., 325.])
                 .with_min_inner_size([280., 170.])
                 .with_always_on_top()
+                .with_transparent(true)
                 .with_decorations(false),
             |ui, _| {
                 let r = ui.max_rect();
-                ui.painter().rect_filled(r, 0, C::BLACK);
+                ui.painter()
+                    .rect_filled(r, corners::radius(ui.ctx()), C::BLACK);
                 if let Some(texture) = self.player.frame() {
                     let size = texture.resolution_vec2();
                     let k = (r.width() / size.x).min(r.height() / size.y);
-                    ui.painter().image(
+                    corners::video(
+                        ui,
                         texture.id(),
                         Rect::from_center_size(r.center(), size * k),
-                        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                        C::WHITE,
                     );
                 }
                 let drag = ui.interact(r, ui.scope_id().with("pip-drag"), Sense::click_and_drag());
                 if drag.drag_started() {
-                    ui.ctx().send_viewport_cmd(Window::StartDrag);
+                    start_drag(ui.ctx());
                 }
                 let ctx = ui.ctx().clone();
                 if drag.secondary_clicked() {

@@ -15,7 +15,8 @@
 - Save only explicit Dev overrides; opening Dev must not seed its defaults, and resetting Dev clears its overrides and advanced synchronization switches while preserving ordinary appearance settings.
 - Preserve manual side-panel placement until reset from the header context menu, dragging is disabled, or the app restarts. Movement must respect the bottom controls.
 - Detach the same video widget into a separate frameless Picture-in-Picture window; keep the main window usable, preserve playback and room connection, and show its controls immediately on return.
-- Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. Prefer a custom image, then Plasma's Material You or wallpaper accent, then the active wallpaper.
+- Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. Use the chosen image or sample the active desktop wallpaper. Never substitute a desktop accent when the wallpaper is unavailable.
+- Preserve the invisible player title drag area. Moving the Settings heading moves the whole player, while tabs and window controls keep their own actions. Round floating windows only.
 
 ## External Compatibility Constraints
 - KDE's `Window Operations Menu` action targets the active window; activate PiP before invoking that untranslated KGlobalAccel action.

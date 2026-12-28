@@ -14,14 +14,105 @@ use egui::{
 };
 use syncplay_client::Command;
 
-fn title(ui: &Ui, at: egui::Pos2, label: &str, c: Palette, size: f32) {
-    ui.painter().text(
-        at,
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(size),
-        c.text,
+const BOLD: &str = "Yucha semibold";
+
+pub fn install_fonts(ctx: &egui::Context) {
+    use fontique::{Attributes, Collection, FontWeight, GenericFamily, QueryFamily, SourceCache};
+    let mut fonts = egui::FontDefinitions::default();
+    let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
+    let mut system = Collection::default();
+    let mut cache = SourceCache::default();
+    let mut query = system.query(&mut cache);
+    query.set_families([
+        QueryFamily::Generic(GenericFamily::SansSerif),
+        QueryFamily::Named("Noto Sans"),
+        QueryFamily::Named("DejaVu Sans"),
+        QueryFamily::Named("Liberation Sans"),
+    ]);
+    query.set_attributes(Attributes {
+        weight: FontWeight::SEMI_BOLD,
+        ..Default::default()
+    });
+    if let Some(face) = query.first_available_font() {
+        let mut data = egui::FontData::from_blob(face.blob.into_raw_parts().0, face.index);
+        // Fedora also ships variable fonts, which need an explicit weight.
+        data.tweak.coords.push(b"wght", 630.);
+        fonts.font_data.insert(BOLD.into(), data.into());
+        family.insert(0, BOLD.into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(BOLD.into()), family);
+    ctx.set_fonts(fonts);
+}
+
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+}
+
+fn title(ui: &Ui, r: Rect, label: &str, c: Palette, size: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), bold(size), c.text);
+    job.wrap.max_width = r.width();
+    job.wrap.max_rows = 1;
+    let galley = ui.painter().layout_job(job);
+    let top = r.left_center() - vec2(0., galley.size().y * 0.5);
+    ui.painter()
+        .with_clip_rect(r.intersect(ui.clip_rect()))
+        .galley(top, galley, c.text);
+}
+
+fn section(ui: &Ui, r: Rect, c: Palette) {
+    let fill = if c.dark {
+        c.bg.lerp_to_gamma(c.secondary, 0.09)
+    } else {
+        c.surface
+            .lerp_to_gamma(egui::Color32::WHITE, 0.28)
+            .lerp_to_gamma(c.secondary, 0.14)
+    };
+    ui.painter().rect(
+        r,
+        12,
+        fill,
+        Stroke::new(
+            1.,
+            c.secondary.gamma_multiply(if c.dark { 0.12 } else { 0.21 }),
+        ),
+        StrokeKind::Inside,
     );
+}
+
+fn chat_history(
+    ui: &mut Ui,
+    history: Rect,
+    c: Palette,
+    font: f32,
+    session: &crate::room::Session,
+    empty: &str,
+) {
+    section(ui, history, c);
+    let inside = history.shrink2(vec2(12., (history.height() * 0.12).min(10.)));
+    let mut log = ui.new_child(UiBuilder::new().max_rect(inside).id_salt("log"));
+    log.set_clip_rect(inside.intersect(ui.clip_rect()));
+    ScrollArea::vertical()
+        .min_scrolled_height(0.)
+        .stick_to_bottom(true)
+        .show(&mut log, |ui| {
+            if session.chat.is_empty() {
+                ui.label(egui::RichText::new(empty).size(font).color(c.muted));
+            }
+            ui.spacing_mut().item_spacing.y = 2.;
+            for (i, msg) in session.chat.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(8.);
+                }
+                let name = egui::RichText::new(&msg.name)
+                    .font(bold(font))
+                    .color(person(c, &msg.name, &session.name));
+                ui.add(egui::Label::new(name).wrap());
+                let message = egui::RichText::new(&msg.text).size(font).color(c.text);
+                ui.add(egui::Label::new(message).wrap());
+            }
+        });
 }
 
 impl App {
@@ -114,7 +205,7 @@ impl App {
                 self.session.warn(&self.lang, 9105);
             }
         }
-        let inner = r.shrink(18.);
+        let inner = r.shrink2(vec2(18., if h < 300. { 10. } else { 18. }));
         let y = inner.top();
         let x = inner.left();
         let end = inner.right();
@@ -205,52 +296,48 @@ impl App {
             self.dialog.open(self.store.data(), false);
         }
         let compact = inner.height() < 420.;
+        // Reserve space for the headings, editor and at least one complete chat message.
+        let list_limit = (inner.height() * 0.22)
+            .min((inner.height() - 300.) * 0.5)
+            .max(48.);
         let mut top = y + 52.;
         if compact {
-            let item_w = inner.width() / 3.;
-            for (index, (icon, id)) in [("folder", 2), ("users", 1), ("chat", 3)]
-                .into_iter()
-                .enumerate()
-            {
-                let cell = Rect::from_min_size(
-                    pos2(x + item_w * index as f32, top),
-                    vec2(item_w - 3., 31.),
-                );
-                let hit = ui
-                    .interact(cell, ui.scope_id().with(("compact", index)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(self.lang.tr(id));
-                if hit.clicked() {
-                    self.motion.compact_tab = index;
-                }
-                let active = self.motion.compact_tab == index;
-                let alpha = motion::ease(ui.ctx(), hit.id.with("focus"), active, 0.12);
-                ui.painter().rect_filled(
-                    cell,
-                    9,
-                    c.accent
-                        .gamma_multiply(0.14 * alpha + 0.07 * motion::hot(&hit)),
-                );
-                icons::paint(
-                    ui.painter(),
-                    icon,
-                    cell.center(),
-                    17.,
-                    c.muted.lerp_to_gamma(c.accent, alpha),
-                );
+            let users = self.lang.tr(1);
+            let playlist = self.lang.tr(2);
+            let chat = self.lang.tr(3);
+            let items = [
+                (playlist.as_ref(), "folder"),
+                (users.as_ref(), "users"),
+                (chat.as_ref(), "chat"),
+            ];
+            let row = Rect::from_min_size(pos2(x, top), vec2(inner.width(), 36.));
+            if let Some(selected) = crate::settings::pills(
+                ui,
+                row,
+                &c,
+                ui.scope_id().with("compact"),
+                self.motion.compact_tab,
+                &items,
+            ) {
+                self.motion.compact_tab = selected;
             }
-            top += 39.;
+            top += 44.;
         }
         if !compact || self.motion.compact_tab == 1 {
             if !compact {
-                title(ui, pos2(x, top + 16.), &self.lang.tr(1), c, font + 2.);
+                title(
+                    ui,
+                    Rect::from_min_size(pos2(x, top), vec2(inner.width(), 32.)),
+                    &self.lang.tr(1),
+                    c,
+                    font + 2.,
+                );
                 top += 34.;
             }
             let h = if compact {
                 inner.bottom() - top
             } else {
-                (self.session.users.len().max(1) as f32 * 42. + 6.)
-                    .min((inner.height() * 0.22).max(44.))
+                (self.session.users.len().max(1) as f32 * 42. + 6.).min(list_limit)
             };
             self.people(
                 ui,
@@ -265,7 +352,7 @@ impl App {
         }
         if !compact || self.motion.compact_tab == 0 {
             let bar = Rect::from_min_size(pos2(x, top), vec2((inner.width() - 108.).max(40.), 34.));
-            text(ui, bar, &self.lang.tr(2), font + 2., c.text);
+            title(ui, bar, &self.lang.tr(2), c, font + 2.);
             if tool(
                 ui,
                 c,
@@ -303,7 +390,7 @@ impl App {
             let height = if compact {
                 inner.bottom() - top
             } else {
-                (self.queue.entries().len().max(1) as f32 * 36. + 8.).min(inner.height() * 0.22)
+                (self.queue.entries().len().max(1) as f32 * 36. + 8.).min(list_limit)
             };
             let list = Rect::from_min_size(pos2(x, top), vec2(inner.width(), height.max(20.)));
             self.playlist(ui, list, c, font);
@@ -313,26 +400,26 @@ impl App {
             top += height + 11.;
         }
         let input = Rect::from_min_size(pos2(x, inner.bottom() - 44.), vec2(inner.width(), 44.));
-        if input.top() > top + if compact { 12. } else { 35. } {
+        if input.top() > top + if compact { 32. } else { 65. } {
             if !compact {
-                title(ui, pos2(x, top + 13.), &self.lang.tr(3), c, font + 2.);
+                title(
+                    ui,
+                    Rect::from_min_size(pos2(x, top), vec2(inner.width(), 26.)),
+                    &self.lang.tr(3),
+                    c,
+                    font + 2.,
+                );
                 top += 33.;
             }
-            let history = Rect::from_min_max(pos2(x, top), pos2(end, input.top() - 5.));
-            let mut log = ui.new_child(UiBuilder::new().max_rect(history).id_salt("log"));
-            log.set_clip_rect(history);
-            ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .show(&mut log, |ui| {
-                    if self.session.chat.is_empty() {
-                        ui.colored_label(c.muted, self.lang.tr(9116).as_ref());
-                    }
-                    for msg in &self.session.chat {
-                        ui.colored_label(person(c, &msg.name, &self.session.name), &msg.name);
-                        ui.label(egui::RichText::new(&msg.text).size(font).color(c.text));
-                        ui.add_space(6.);
-                    }
-                });
+            let history = Rect::from_min_max(pos2(x, top), pos2(end, input.top() - 8.));
+            chat_history(
+                ui,
+                history,
+                c,
+                font,
+                &self.session,
+                self.lang.tr(9116).as_ref(),
+            );
         }
         if self.session.connected {
             self.write_message(ui, input, c, false);
@@ -355,7 +442,7 @@ impl App {
     }
 
     fn people(&mut self, ui: &mut Ui, r: Rect, c: Palette, font: f32) {
-        ui.painter().rect_filled(r, 12, c.raised);
+        section(ui, r, c);
         if self.session.users.is_empty() {
             text(
                 ui,
@@ -369,71 +456,73 @@ impl App {
         let mut list = ui.new_child(UiBuilder::new().id_salt("people").max_rect(r.shrink(3.)));
         list.set_clip_rect(r);
         let mut toggle = false;
-        ScrollArea::vertical().show(&mut list, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            for u in &self.session.users {
-                let me = u.username == self.session.name;
-                let (r, b) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), 42.),
-                    if me { Sense::click() } else { Sense::hover() },
-                );
-                if b.clicked() {
-                    toggle = true
+        ScrollArea::vertical()
+            .min_scrolled_height(0.)
+            .show(&mut list, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                for u in &self.session.users {
+                    let me = u.username == self.session.name;
+                    let (r, b) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 42.),
+                        if me { Sense::click() } else { Sense::hover() },
+                    );
+                    if b.clicked() {
+                        toggle = true
+                    }
+                    if me {
+                        b.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let color = person(c, &u.username, &self.session.name);
+                    let center = r.left_center() + vec2(22., 0.);
+                    ui.painter()
+                        .circle_filled(center, 14., color.gamma_multiply(0.18));
+                    ui.painter().text(
+                        center,
+                        Align2::CENTER_CENTER,
+                        u.username.chars().next().unwrap_or(' '),
+                        FontId::proportional(font - 2.),
+                        color,
+                    );
+                    let mut name = r;
+                    name.min.x += 44.;
+                    name.max.x -= 108.;
+                    let display = if me {
+                        format!("{} · {}", u.username, self.lang.tr(9129))
+                    } else {
+                        u.username.clone()
+                    };
+                    text(ui, name, &display, font, c.text);
+                    let ready = u.ready == Some(true);
+                    let status = if u.file.is_none() {
+                        self.lang.tr(9117).into_owned()
+                    } else if let Some(video) = u.file.as_ref().and_then(|f| f.youtube.as_ref()) {
+                        format!("{}p", video.height)
+                    } else {
+                        self.lang.tr(if ready { 87 } else { 88 }).into_owned()
+                    };
+                    ui.painter().text(
+                        r.right_center() - vec2(35., 0.),
+                        Align2::RIGHT_CENTER,
+                        status,
+                        FontId::proportional(font - 2.),
+                        c.muted,
+                    );
+                    icons::paint(
+                        ui.painter(),
+                        if ready { "checks" } else { "minus" },
+                        r.right_center() - vec2(16., 0.),
+                        17.,
+                        if ready { c.secondary } else { c.accent },
+                    );
                 }
-                if me {
-                    b.on_hover_cursor(CursorIcon::PointingHand);
-                }
-                let color = person(c, &u.username, &self.session.name);
-                let center = r.left_center() + vec2(22., 0.);
-                ui.painter()
-                    .circle_filled(center, 14., color.gamma_multiply(0.18));
-                ui.painter().text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    u.username.chars().next().unwrap_or(' '),
-                    FontId::proportional(font - 2.),
-                    color,
-                );
-                let mut name = r;
-                name.min.x += 44.;
-                name.max.x -= 108.;
-                let display = if me {
-                    format!("{} · {}", u.username, self.lang.tr(9129))
-                } else {
-                    u.username.clone()
-                };
-                text(ui, name, &display, font, c.text);
-                let ready = u.ready == Some(true);
-                let status = if u.file.is_none() {
-                    self.lang.tr(9117).into_owned()
-                } else if let Some(video) = u.file.as_ref().and_then(|f| f.youtube.as_ref()) {
-                    format!("{}p", video.height)
-                } else {
-                    self.lang.tr(if ready { 87 } else { 88 }).into_owned()
-                };
-                ui.painter().text(
-                    r.right_center() - vec2(35., 0.),
-                    Align2::RIGHT_CENTER,
-                    status,
-                    FontId::proportional(font - 2.),
-                    c.muted,
-                );
-                icons::paint(
-                    ui.painter(),
-                    if ready { "checks" } else { "minus" },
-                    r.right_center() - vec2(16., 0.),
-                    17.,
-                    if ready { c.secondary } else { c.accent },
-                );
-            }
-        });
+            });
         if toggle {
             self.session.send(Command::ToggleReady, &self.lang);
         }
     }
 
     fn playlist(&mut self, ui: &mut Ui, r: Rect, c: Palette, font: f32) {
-        ui.painter().rect_filled(r, 12, c.raised);
+        section(ui, r, c);
         if self.queue.entries().is_empty() {
             text(
                 ui,
@@ -452,7 +541,7 @@ impl App {
             .ctx()
             .pointer_interact_pos()
             .filter(|pos| r.contains(*pos));
-        ScrollArea::vertical().show_rows(
+        ScrollArea::vertical().min_scrolled_height(0.).show_rows(
             &mut list,
             32.,
             self.queue.entries().len(),
@@ -607,6 +696,64 @@ impl App {
             } else {
                 response.surrender_focus();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        palette::ThemeWatcher,
+        room::{Message, Session},
+    };
+    use egui::{Context, Shape};
+
+    #[test]
+    fn small_history_keeps_the_last_sender_and_message_visible() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut session = Session::default();
+        for (name, text) in [
+            ("A", "A long sentence that wraps. ".repeat(6)),
+            ("Лена", "Готово!".to_owned()),
+        ] {
+            session.chat.push_back(Message {
+                name: name.into(),
+                text,
+                icon: "",
+                at: std::time::Instant::now(),
+            });
+        }
+        let palette = ThemeWatcher::new().update(&ctx, &Default::default());
+        let history = Rect::from_min_size(pos2(0., 0.), vec2(256., 60.));
+        let render = || {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                chat_history(ui, history, palette, 15., &session, "")
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let _ = render();
+        let _ = render();
+        let shapes = render();
+        for (word, family) in [
+            ("Лена", bold(15.).family),
+            ("Готово!", egui::FontFamily::Proportional),
+        ] {
+            let (clip, label) = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == word => Some((s.clip_rect, t)),
+                    _ => None,
+                })
+                .expect("chat line missing");
+            assert_eq!(label.galley.job.sections[0].format.font_id.family, family);
+            let line = Rect::from_min_size(label.pos, label.galley.size());
+            assert!(
+                clip.expand(1.).contains_rect(line),
+                "{line:?} outside {clip:?}"
+            );
         }
     }
 }

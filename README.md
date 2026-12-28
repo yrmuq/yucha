@@ -22,9 +22,7 @@
 
 yucha is a Linux media player for watching local files and YouTube together. Its Rust client speaks the Syncplay protocol. The egui window combines video, playback controls, the playlist, and room chat.
 
-<p align="center">
-  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
-</p>
+<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
 
 ---
 
@@ -39,7 +37,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Persistent appearance settings, system/light/dark themes, and system or manual interface language selection.
 - Desktop notifications for background chat and sleep inhibition during playback.
-- Toggle animations in General and Material You in Theme. System, Light and Dark modes can use the Plasma Material You colors, the desktop wallpaper or your own image. Drop an image on the Theme tab to override the desktop colors.
+- Toggle animations in General and Material You in Theme. On KDE Plasma, Material You samples the active wallpaper on the primary display independently of the desktop accent. Choose System, Light or Dark for brightness. Drop an image on the Theme tab to use it instead, or choose Desktop wallpaper to follow wallpaper changes again.
 
 ---
 
@@ -57,6 +55,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | Physical `P` key / minimize with media open | Move the video into a separate frameless window. Drag the video to move it; drag any edge or corner to resize it. Controls appear on hover and remain visible for three seconds. Press `P`, double-click the video, use the up-arrow button, or close the small window to return. Playback and the room connection continue. |
 | Click / drag the PiP progress thumb | Seek to that position. |
 | `Double Click` | Toggle fullscreen outside Picture-in-Picture. |
+| Drag the top of the player or the Settings heading | Move the whole player window. Clicking a tab or a window button still activates that control. |
 | `Left` / `Right` | Seek backward / forward by 5 seconds. |
 | `Up` / `Down` / wheel over video | Adjust volume. |
 | Physical `M` / `R` keys | Toggle mute / cycle repeat: episode, playlist, off. |

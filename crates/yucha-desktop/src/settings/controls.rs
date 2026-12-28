@@ -21,7 +21,6 @@ pub(super) enum Look {
     Flat,
     Icon,
     Tab { selected: bool, compact: bool },
-    Segment(bool),
 }
 
 impl View<'_> {
@@ -32,7 +31,7 @@ impl View<'_> {
             .on_hover_cursor(CursorIcon::PointingHand);
         let label = self.lang.tr(id);
         response.widget_info(|| match look {
-            Look::Segment(on) | Look::Tab { selected: on, .. } => {
+            Look::Tab { selected: on, .. } => {
                 WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, &label)
             }
             _ => WidgetInfo::labeled(Role::Button, ui.is_enabled(), &label),
@@ -40,21 +39,15 @@ impl View<'_> {
         let (mut bg, fg) = match look {
             Look::Primary => (p.accent, p.on_accent),
             Look::Outline | Look::Icon => (p.raised, p.text),
-            Look::Segment(true) => (p.raised, p.accent),
             Look::Tab { selected: true, .. } => (p.surface.lerp_to_gamma(p.accent, 0.12), p.accent),
             Look::Flat => (Color32::TRANSPARENT, p.text),
             _ => (Color32::TRANSPARENT, p.muted),
         };
         let glow = crate::motion::hot(&response);
-        if matches!(look, Look::Tab { .. } | Look::Segment(_)) {
-            let selected = matches!(look, Look::Tab { selected: true, .. } | Look::Segment(true));
+        if let Look::Tab { selected, .. } = look {
             let amount =
                 crate::motion::ease(ui.ctx(), response.id.with("selected"), selected, 0.12);
-            let fill = if matches!(look, Look::Tab { .. }) {
-                p.surface.lerp_to_gamma(p.accent, 0.12)
-            } else {
-                p.raised
-            };
+            let fill = p.surface.lerp_to_gamma(p.accent, 0.12);
             bg = fill.gamma_multiply(amount);
         }
         bg = if bg == Color32::TRANSPARENT {
@@ -73,12 +66,7 @@ impl View<'_> {
             };
             painter.rect_stroke(rect, radius, Stroke::new(1.0, color), StrokeKind::Inside);
         }
-        let size = if matches!(look, Look::Segment(_)) {
-            13.0
-        } else {
-            14.0
-        };
-        let text = painter.layout_no_wrap(label.to_string(), FontId::proportional(size), fg);
+        let text = painter.layout_no_wrap(label.to_string(), FontId::proportional(14.), fg);
         let icon_only = matches!(look, Look::Icon | Look::Tab { compact: true, .. });
         let has_icon = !icon.is_empty();
         let offset = if has_icon { 24.0 } else { 0.0 };
@@ -199,32 +187,30 @@ impl View<'_> {
     }
 
     pub fn segments(&self, ui: &mut Ui, id: u32, value: &mut String, options: &[(&str, u32)]) {
-        let sizes: Vec<_> = options
+        let labels: Vec<_> = options.iter().map(|(_, key)| self.lang.tr(*key)).collect();
+        let items: Vec<_> = labels.iter().map(|text| (text.as_ref(), "")).collect();
+        let width = labels
             .iter()
-            .map(|(_, key)| {
+            .map(|name| {
                 let text = ui.painter().layout_no_wrap(
-                    self.lang.tr(*key).into_owned(),
-                    FontId::proportional(13.0),
+                    name.to_string(),
+                    FontId::proportional(13.),
                     self.p.text,
                 );
-                text.size().x + 26.0
+                text.size().x.ceil() + 28.
             })
-            .collect();
-        let total = sizes.iter().sum::<f32>();
-        self.row(ui, id, total + 6.0, |ui| {
-            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::hover());
-            ui.painter().rect_filled(bar, 10, self.p.bg);
-            let scale = (bar.width() - 6.0) / total;
-            let mut x = bar.left() + 3.0;
-            for (&(name, key), width) in options.iter().zip(sizes) {
-                let segment = bar.shrink(3.0).with_min_x(x).with_max_x(x + width * scale);
-                if self
-                    .button(ui, segment, key, "", Look::Segment(name == value))
-                    .clicked()
-                {
-                    *value = name.to_owned();
-                }
-                x = segment.right();
+            .sum::<f32>()
+            + 10.;
+        self.row(ui, id, width, |ui| {
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.), Sense::hover());
+            let active = options
+                .iter()
+                .position(|(key, _)| *key == value)
+                .unwrap_or(0);
+            if let Some(i) =
+                super::pills(ui, bar, self.p, ui.make_persistent_id(id), active, &items)
+            {
+                *value = options[i].0.to_owned();
             }
         });
     }
@@ -277,25 +263,31 @@ impl View<'_> {
     pub fn source(&self, ui: &mut Ui, file: &mut String) -> bool {
         let mut pick = false;
         self.row(ui, 9010, 370.0, |ui| {
-            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-            ui.painter().rect_filled(bar, 10, self.p.bg);
-            let bar = bar.shrink(3.0);
-            let auto = bar.with_max_x(bar.center().x);
-            let pick_file = bar.with_min_x(bar.center().x);
-            let desktop = self.button(ui, auto, 9011, "monitor", Look::Segment(file.is_empty()));
-            if desktop.on_hover_text(self.lang.tr(9012).as_ref()).clicked() {
-                file.clear();
-            }
-            let image = self.button(
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.), Sense::hover());
+            let id = ui.make_persistent_id("source");
+            let items = [
+                (self.lang.tr(9011), "monitor"),
+                (self.lang.tr(9013), "image"),
+            ];
+            match super::pills(
                 ui,
-                pick_file,
-                9013,
-                "image",
-                Look::Segment(!file.is_empty()),
-            );
-            pick = image.clicked();
-            if !file.is_empty() {
-                image.on_hover_text(file.as_str());
+                bar,
+                self.p,
+                id,
+                usize::from(!file.is_empty()),
+                &items.each_ref().map(|(name, icon)| (name.as_ref(), *icon)),
+            ) {
+                Some(0) => file.clear(),
+                Some(_) => pick = true,
+                None => {}
+            }
+            if let Some(response) = ui.ctx().read_response(id.with(0usize)) {
+                response.on_hover_text(self.lang.tr(9012));
+            }
+            if !file.is_empty()
+                && let Some(response) = ui.ctx().read_response(id.with(1usize))
+            {
+                response.on_hover_text(file.as_str());
             }
         });
         if !file.is_empty() {

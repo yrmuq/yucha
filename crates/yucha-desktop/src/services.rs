@@ -166,7 +166,7 @@ fn change_cookies(path: Option<&Path>) -> io::Result<()> {
 
 impl App {
     pub fn modal_open(&self) -> bool {
-        self.dialog.draft().is_some() || self.services.dialog.is_some()
+        self.dialog.visible() || self.services.dialog.is_some() || self.services.closing.is_some()
     }
     pub fn add_link(&mut self) {
         self.popup = super::bar::Control::None;
@@ -278,74 +278,82 @@ impl App {
         let Some(colors) = self.shown_theme else {
             return;
         };
+        let compact = ctx.content_rect().height() < 500.;
         let frame = egui::Frame::new()
-            .inner_margin(20.)
+            .inner_margin(if compact { 14. } else { 20. })
             .corner_radius(16)
             .fill(colors.surface.gamma_multiply(opacity))
             .stroke(egui::Stroke::new(1., colors.border.gamma_multiply(opacity)));
-        let area = egui::Modal::default_area(id).fade_in(false).anchor(
-            egui::Align2::CENTER_CENTER,
-            egui::vec2(0., (1. - opacity) * 10.),
-        );
-        let response = egui::Modal::new(id)
+        let area = egui::Modal::default_area(id).fade_in(false);
+        let modal = egui::Modal::new(id)
             .area(area)
             .frame(frame)
-            .backdrop_color(egui::Color32::from_black_alpha(135).gamma_multiply(opacity))
-            .show(ctx, |ui| {
-                if !open {
-                    ui.disable();
-                }
-                ui.set_opacity(opacity);
-                ui.spacing_mut().interact_size.y = 30.;
-                ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(8);
-                ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
-                ui.set_width((ctx.content_rect().width() - 60.).clamp(240., 450.));
-                ui.spacing_mut().item_spacing.y = 14.;
-                match &mut dialog {
-                    Dialog::Link { url, focus } => {
-                        ui.heading(tr(119).as_ref());
-                        let edit = ui.add(
-                            TextEdit::singleline(url)
-                                .margin(egui::Margin::symmetric(12, 10))
-                                .min_size(egui::vec2(100., 40.))
-                                .hint_text("https://youtu.be/…")
-                                .desired_width(f32::INFINITY)
-                                .char_limit(4096),
-                        );
-                        if std::mem::take(focus) {
-                            edit.request_focus();
-                        }
-                        if edit.changed() {
-                            self.services.error = None;
-                        }
-                        submit = ui.input(|i| i.key_pressed(Key::Enter));
-                    }
-                    Dialog::Proxy(form) => form.show(ui, &self.lang),
-                    Dialog::Message(text, newer) => {
-                        ui.label(text.as_str());
-                        if *newer {
-                            ui.hyperlink_to(
-                                tr(68).as_ref(),
-                                "https://github.com/yrmuq/yucha/releases/latest",
-                            );
-                        }
-                    }
-                    Dialog::Updating => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(tr(9311).as_ref());
-                        });
-                    }
-                }
-                if !matches!(dialog, Dialog::Updating | Dialog::Message(..))
-                    && let Some(id) = self.services.error
-                {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("{} · YUCHA-{id}", tr(id)),
+            .backdrop_color(egui::Color32::from_black_alpha(135).gamma_multiply(opacity));
+        let response = crate::corners::modal(ctx, modal).show(ctx, |ui| {
+            if !open {
+                ui.disable();
+            }
+            ui.set_opacity(opacity);
+            ui.spacing_mut().interact_size.y = if compact { 24. } else { 30. };
+            ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+            ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+            ui.set_width((ctx.content_rect().width() - 60.).clamp(240., 450.));
+            ui.spacing_mut().item_spacing.y = if compact { 8. } else { 14. };
+            match &mut dialog {
+                Dialog::Link { url, focus } => {
+                    ui.heading(tr(119).as_ref());
+                    let edit = ui.add(
+                        TextEdit::singleline(url)
+                            .margin(egui::Margin::symmetric(12, 10))
+                            .min_size(egui::vec2(100., 40.))
+                            .hint_text("https://youtu.be/…")
+                            .desired_width(f32::INFINITY)
+                            .char_limit(4096),
                     );
+                    if std::mem::take(focus) {
+                        edit.request_focus();
+                    }
+                    if edit.changed() {
+                        self.services.error = None;
+                    }
+                    submit = ui.input(|i| i.key_pressed(Key::Enter));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Dialog::Proxy(form) => {
+                    let reserve = if compact { 114. } else { 144. };
+                    egui::ScrollArea::vertical()
+                        .id_salt("proxy-settings")
+                        .auto_shrink(false)
+                        .max_height((ctx.content_rect().height() - reserve).clamp(112., 360.))
+                        .show(ui, |ui| form.show(ui, &self.lang, &colors));
+                }
+                Dialog::Message(text, newer) => {
+                    ui.label(text.as_str());
+                    if *newer {
+                        ui.hyperlink_to(
+                            tr(68).as_ref(),
+                            "https://github.com/yrmuq/yucha/releases/latest",
+                        );
+                    }
+                }
+                Dialog::Updating => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr(9311).as_ref());
+                    });
+                }
+            }
+            if !matches!(dialog, Dialog::Updating | Dialog::Message(..))
+                && let Some(id) = self.services.error
+            {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("{} · YUCHA-{id}", tr(id)),
+                );
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 36.),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
                     if !matches!(dialog, Dialog::Updating) {
                         let button = egui::Button::new(
                             egui::RichText::new(tr(43).as_ref()).color(colors.on_accent),
@@ -364,8 +372,9 @@ impl App {
                             )
                             .clicked();
                     }
-                });
-            });
+                },
+            );
+        });
         if !open || cancel || response.should_close() {
             if matches!(dialog, Dialog::Updating) {
                 self.services.check = None;
@@ -397,7 +406,11 @@ impl App {
                     }
                     Err(id) => self.services.error = Some(id),
                 },
-                _ => return,
+                _ => {
+                    self.services.closing = Some(dialog);
+                    ctx.request_repaint();
+                    return;
+                }
             }
         }
         self.services.dialog = Some(dialog);
@@ -432,33 +445,46 @@ impl Preferences {
             reveal: false,
         }
     }
-    fn show(&mut self, ui: &mut egui::Ui, lang: &Catalog) {
+    fn show(&mut self, ui: &mut egui::Ui, lang: &Catalog, colors: &crate::palette::Palette) {
         ui.heading(lang.tr(179).as_ref());
         ui.checkbox(&mut self.enabled, lang.tr(180).as_ref());
-        ui.horizontal_wrapped(|ui| {
-            for (id, label) in [
-                ("manual", "HTTP / SOCKS5"),
-                ("xray", "Xray"),
-                ("singbox", "sing-box"),
-            ] {
-                if ui.selectable_label(self.mode == id, label).clicked() {
-                    self.mode = id.into();
-                }
-            }
-        });
+        let group = |ui: &mut egui::Ui, key, selected, labels: &[(&str, &str)]| {
+            let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 38.));
+            crate::settings::pills(
+                ui,
+                rect,
+                colors,
+                ui.make_persistent_id(key),
+                selected,
+                labels,
+            )
+        };
+        let modes = ["manual", "xray", "singbox"];
+        let selected = modes.iter().position(|&id| self.mode == id).unwrap_or(0);
+        let labels = [("HTTP / SOCKS5", ""), ("Xray", ""), ("sing-box", "")];
+        if let Some(i) = group(ui, "proxy-mode", selected, &labels) {
+            self.mode = modes[i].to_owned();
+        }
         let manual = self.mode == "manual";
         if !manual {
             ui.label(lang.tr(9314).as_ref());
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.use_raw, false, lang.tr(182).as_ref());
-                ui.selectable_value(&mut self.use_raw, true, lang.tr(183).as_ref());
-            });
+            let options = [(lang.tr(182), ""), (lang.tr(183), "")];
+            let labels = options
+                .each_ref()
+                .map(|(name, icon)| (name.as_ref(), *icon));
+            if let Some(i) = group(ui, "proxy-source", usize::from(self.use_raw), &labels) {
+                self.use_raw = i == 1;
+            }
         }
         let edit = if manual {
             TextEdit::singleline(&mut self.manual).hint_text("socks5://127.0.0.1:1080")
         } else if self.use_raw {
             TextEdit::multiline(&mut self.raw)
-                .desired_rows(4)
+                .desired_rows(if ui.ctx().content_rect().height() < 450. {
+                    2
+                } else {
+                    4
+                })
                 .hint_text("{ … }")
         } else {
             TextEdit::singleline(&mut self.link).hint_text("vless://…")

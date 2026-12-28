@@ -5,6 +5,7 @@
 
 mod bar;
 mod chrome;
+mod corners;
 mod desktop;
 mod drop_files;
 mod engine;
@@ -98,6 +99,7 @@ fn main() -> std::process::ExitCode {
         .with_app_id(APP_ID)
         .with_inner_size([1440., 900.])
         .with_min_inner_size([640., 400.])
+        .with_transparent(true)
         .with_decorations(false);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
         viewport = viewport.with_icon(icon);
@@ -167,6 +169,7 @@ impl App {
         instance: instance::Instance,
         files: Vec<PathBuf>,
     ) -> Self {
+        sidebar::install_fonts(ctx);
         let a = &store.data().appearance;
         let icon = image::load_from_memory(ICON)
             .expect("bundled icon")
@@ -641,6 +644,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.file_events(&ctx, frame);

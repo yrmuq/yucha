@@ -26,8 +26,10 @@ fn light_palettes_limit_glare_and_keep_text_and_links_legible() {
     let material = [0xe52643, 0x37b15a, 0x295eff, 0xffdd02, 0x808080]
         .map(|rgb| Pair::from_seed(Rgb::from_u32(rgb)).light);
     for palette in std::iter::once(standard).chain(material) {
+        assert!(luminance(palette.surface) > luminance(palette.bg));
+        assert!(luminance(palette.bg) > luminance(palette.raised));
         for fill in [palette.bg, palette.surface, palette.raised] {
-            assert!((0.55..0.79).contains(&luminance(fill)), "{fill:?}");
+            assert!((0.43..0.59).contains(&luminance(fill)), "{fill:?}");
             for ink in [
                 palette.text,
                 palette.muted,
@@ -104,14 +106,34 @@ fn different_images_and_atomic_replacements_change_the_same_path() {
 }
 
 #[test]
-fn invalid_picture_is_reported_and_auto_can_use_the_system_accent() {
+fn wallpaper_decoder_uses_pixels_for_each_supported_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cache = Cache::default();
+    let picture = image::RgbImage::from_pixel(32, 32, image::Rgb([27, 204, 32]));
+    for extension in ["png", "jpg", "webp", "bmp", "gif"] {
+        let path = dir.path().join(format!("photo.{extension}"));
+        picture.save(&path).unwrap();
+        let desktop = Desktop {
+            wallpaper: Some(path),
+            dark: None,
+        };
+        let pair = cache.read(Some(""), desktop).material.unwrap().unwrap();
+        for accent in [pair.dark.accent, pair.light.accent] {
+            assert!(
+                accent.g() > accent.r().max(accent.b()),
+                "{extension}: {accent:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_or_missing_source_reports_an_error_for_both_modes() {
     let dir = tempfile::tempdir().unwrap();
     let mut cache = Cache::default();
     let path = dir.path().join("empty.png");
-    let color = Rgb::new(37, 45, 98);
     let system = || Desktop {
         wallpaper: Some(path.clone()),
-        accent: Some(color),
         dark: Some(true),
     };
     for _ in 0..2 {
@@ -121,7 +143,7 @@ fn invalid_picture_is_reported_and_auto_can_use_the_system_accent() {
         );
         assert_eq!(
             cache.read(Some(""), system()).material,
-            Some(Ok(Pair::from_seed(color)))
+            Some(Err(ThemeError::Desktop))
         );
         save(&path, [0, 0, 0, 0]);
     }

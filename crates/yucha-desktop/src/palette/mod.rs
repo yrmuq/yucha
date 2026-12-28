@@ -147,7 +147,6 @@ impl Cache {
                     .wallpaper
                     .as_deref()
                     .and_then(|path| self.images.read(path))
-                    .or(desktop.accent)
                     .ok_or(ThemeError::Desktop)?
             } else {
                 self.images

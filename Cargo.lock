@@ -5005,6 +5005,7 @@ dependencies = [
  "base64 0.22.1",
  "eframe",
  "egui",
+ "fontique",
  "futures-util",
  "getrandom 0.4.4",
  "image",

@@ -63,6 +63,7 @@ fn reopening_room_editor_keeps_it_above_settings_and_preserves_the_preview() {
     frame(&mut dialog, &ctx, vec![]);
     click(&mut dialog, &ctx, "Material You");
     click(&mut dialog, &ctx, "Комната");
+    settle(&mut dialog, &ctx);
     for _ in 0..3 {
         assert!(matches!(
             click(&mut dialog, &ctx, "Настроить комнату"),
@@ -87,16 +88,30 @@ fn reopening_room_editor_keeps_it_above_settings_and_preserves_the_preview() {
     assert!(!saved.appearance.material_you);
 }
 
-fn click(dialog: &mut Dialog, ctx: &Context, label: &str) -> Option<DialogAction> {
-    let (screen, _) = frame(dialog, ctx, vec![]);
-    let pos = screen
+fn settle(dialog: &mut Dialog, ctx: &Context) {
+    for _ in 0..60 {
+        frame(dialog, ctx, vec![]);
+        if dialog.slide.is_none() {
+            return;
+        }
+    }
+    panic!("page transition did not finish")
+}
+
+fn center(screen: &FullOutput, label: &str) -> Pos2 {
+    screen
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
             Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("Missing control {label}"));
+        .unwrap_or_else(|| panic!("Missing control {label}"))
+}
+
+fn click(dialog: &mut Dialog, ctx: &Context, label: &str) -> Option<DialogAction> {
+    let (screen, _) = frame(dialog, ctx, vec![]);
+    let pos = center(&screen, label);
     let button = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -105,6 +120,93 @@ fn click(dialog: &mut Dialog, ctx: &Context, label: &str) -> Option<DialogAction
     };
     frame(dialog, ctx, vec![Event::PointerMoved(pos), button(true)]);
     frame(dialog, ctx, vec![button(false)]).1
+}
+
+#[test]
+fn quick_page_changes_keep_the_header_and_footer_still() {
+    let ctx = Context::default();
+    let mut dialog = Dialog::default();
+    dialog.open(&Settings::default(), false);
+    frame(&mut dialog, &ctx, vec![]);
+    let (start, _) = frame(&mut dialog, &ctx, vec![]);
+    for (label, tab) in [
+        ("Тема", Tab::Theme),
+        ("О программе", Tab::About),
+        ("Комната", Tab::Room),
+    ] {
+        click(&mut dialog, &ctx, label);
+        assert_eq!(dialog.tab, tab);
+        assert!(dialog.slide.is_some());
+        let (moving, _) = frame(&mut dialog, &ctx, vec![]);
+        for fixed in ["Настройки", "Отмена", "ОК"] {
+            assert_eq!(center(&moving, fixed), center(&start, fixed));
+        }
+    }
+    settle(&mut dialog, &ctx);
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    click(&mut dialog, &ctx, "Тема");
+    assert_eq!(dialog.tab, Tab::Theme);
+    assert!(dialog.slide.is_none());
+    click(&mut dialog, &ctx, "Material You");
+    assert!(dialog.draft().unwrap().appearance.material_you);
+}
+
+#[test]
+fn opening_and_cancelling_keep_the_dialog_centered_during_both_fades() {
+    let ctx = Context::default();
+    let mut dialog = Dialog::default();
+    frame(&mut dialog, &ctx, vec![]);
+    dialog.open(&Settings::default(), true);
+    frame(&mut dialog, &ctx, vec![]);
+    let title = center(&frame(&mut dialog, &ctx, vec![]).0, "Настройки");
+    for _ in 0..16 {
+        let (output, _) = frame(&mut dialog, &ctx, vec![]);
+        assert_eq!(center(&output, "Настройки"), title);
+    }
+    click(&mut dialog, &ctx, "Отмена");
+    assert!(dialog.draft().is_none() && dialog.visible());
+    let (closing, _) = frame(&mut dialog, &ctx, vec![]);
+    assert_eq!(center(&closing, "Настройки"), title);
+    for _ in 0..16 {
+        frame(&mut dialog, &ctx, vec![]);
+    }
+    assert!(!dialog.visible());
+}
+
+#[test]
+fn only_the_free_header_starts_a_window_drag() {
+    for (label, draggable) in [("Настройки", true), ("Тема", false), ("Отмена", false)]
+    {
+        let ctx = Context::default();
+        let mut dialog = Dialog::default();
+        dialog.open(&Settings::default(), false);
+        frame(&mut dialog, &ctx, vec![]);
+        let (screen, _) = frame(&mut dialog, &ctx, vec![]);
+        let pos = center(&screen, label);
+        let press = Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let (down, _) = frame(&mut dialog, &ctx, vec![Event::PointerMoved(pos), press]);
+        let (moved, _) = frame(
+            &mut dialog,
+            &ctx,
+            vec![Event::PointerMoved(pos + vec2(14., 0.))],
+        );
+        let drag = [&down, &moved].iter().any(|out| {
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::StartDrag))
+        });
+        assert_eq!(drag, draggable, "{label}");
+        if draggable {
+            // The compositor can consume the release. A second press must work.
+            assert_eq!(ctx.dragged_id(), None);
+        }
+    }
 }
 
 #[test]
