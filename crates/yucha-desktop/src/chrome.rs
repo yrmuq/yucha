@@ -34,6 +34,7 @@ pub fn visuals(ctx: &Context, c: Palette) {
     // A little more ink on glyph edges without changing text metrics.
     v.text_options.color_transfer_function =
         egui::epaint::FontColorTransferFunction::Gamma(if c.dark { 0.43 } else { 0.82 });
+    v.error_fg_color = crate::overlay::ready_color(false, c.dark);
     v.panel_fill = c.bg;
     v.window_fill = c.surface;
     v.faint_bg_color = c.surface;
@@ -172,7 +173,7 @@ pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) 
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::RadioButton, response.enabled(), selected, label)
     });
-    let color = if selected { p.accent } else { p.text };
+    let color = if selected { p.accent_text() } else { p.text };
     let hot = motion::hot(&response);
     let fill = if selected {
         p.accent.gamma_multiply(0.13 + 0.08 * hot)
@@ -208,16 +209,17 @@ fn resize_edges(ui: &Ui, r: Rect) {
     let Some(at) = ctx.pointer_hover_pos() else {
         return;
     };
-    let x = if at.x < r.left() + 6. {
+    const EDGE: f32 = 12.;
+    let x = if at.x < r.left() + EDGE {
         -1
-    } else if at.x > r.right() - 6. {
+    } else if at.x > r.right() - EDGE {
         1
     } else {
         0
     };
-    let y = if at.y < r.top() + 6. {
+    let y = if at.y < r.top() + EDGE {
         -1
-    } else if at.y > r.bottom() - 6. {
+    } else if at.y > r.bottom() - EDGE {
         1
     } else {
         0
@@ -370,7 +372,7 @@ impl App {
         ui.painter().rect_filled(
             r,
             corners::radius(&ctx),
-            if self.pip {
+            if self.pip || (!self.player.loaded && c.rose) {
                 c.bg
             } else if self.player.loaded {
                 C::BLACK

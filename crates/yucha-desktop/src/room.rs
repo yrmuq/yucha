@@ -24,6 +24,7 @@ pub struct Message {
 pub struct Session {
     pub client: Option<Client>,
     pub connected: bool,
+    pub nudge: bool,
     pub connecting: bool,
     pub name: String,
     pub room: String,
@@ -96,6 +97,7 @@ impl Session {
             } => {
                 self.connecting = false;
                 self.connected = true;
+                self.nudge = features.nudge;
                 self.name = username;
                 self.room = room;
                 self.readiness = features.readiness;
@@ -105,6 +107,7 @@ impl Session {
             }
             Event::Disconnected => {
                 self.connected = false;
+                self.nudge = false;
                 self.connecting = false;
                 self.paused = None;
                 self.users.clear();

@@ -15,6 +15,8 @@ fn frame(
 fn test_palette() -> Palette {
     Palette {
         bg: Color32::BLACK,
+        sidebar: Color32::DARK_GRAY,
+        button: Color32::GRAY,
         surface: Color32::DARK_GRAY,
         raised: Color32::GRAY,
         border: Color32::GRAY,
@@ -24,6 +26,7 @@ fn test_palette() -> Palette {
         on_accent: Color32::BLACK,
         secondary: Color32::LIGHT_BLUE,
         dark: true,
+        rose: false,
     }
 }
 
@@ -51,7 +54,14 @@ fn settings_frame(
             editor.is_some(),
         );
         if let Some(editor) = editor.as_deref_mut() {
-            editor.show(ctx, &palette, &lang, false, true);
+            editor.show(
+                ctx,
+                &palette,
+                &lang,
+                false,
+                true,
+                &Bounce::new(ctx, egui::Id::unique("room-editor"), true),
+            );
         }
     });
     output.textures_delta.clear();
@@ -212,7 +222,7 @@ fn quick_page_changes_keep_the_header_and_footer_still() {
 }
 
 #[test]
-fn settings_bounce_as_one_opaque_panel_over_a_fixed_backdrop() {
+fn settings_bounce_and_fade_as_one_panel_over_a_fixed_backdrop() {
     let ctx = Context::default();
     ctx.all_styles_mut(|style| style.animation_time = 0.14);
     let mut dialog = Dialog::default();
@@ -231,32 +241,51 @@ fn settings_bounce_as_one_opaque_panel_over_a_fixed_backdrop() {
             matches!(&s.shape, Shape::Rect(r) if r.rect == ctx.content_rect() && r.fill.a() > 0)
                 && s.transform_after_tessellation == egui::emath::TSTransform::IDENTITY
         }));
-        assert!(output.shapes.iter().any(|s| {
-            let frame = match &s.shape {
-                Shape::Vec(group) => group.last(),
-                shape => Some(shape),
-            };
-            matches!(frame, Some(Shape::Rect(r)) if r.rect.width() > 720. && r.fill == test_palette().surface)
-                && s.transform_after_tessellation == transform
-        }));
-        transform.scaling
+        let fill = output
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let frame = match &s.shape {
+                    Shape::Vec(group) => group.last(),
+                    shape => Some(shape),
+                };
+                match frame {
+                    Some(Shape::Rect(r))
+                        if r.rect.width() > 720.
+                            && r.rect != ctx.content_rect()
+                            && s.transform_after_tessellation == transform =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                }
+            })
+            .expect("scaled dialog frame");
+        if transform.scaling >= 1. {
+            assert_eq!(fill, test_palette().surface);
+        }
+        (transform.scaling, fill.a())
     };
-    let opening: Vec<_> = (0..20)
+    let opening: Vec<_> = (0..28)
         .map(|_| sample(&frame(&mut dialog, &ctx, vec![]).0))
         .collect();
-    assert!(opening[0] < 1. && opening.iter().any(|&v| v > 1.));
-    assert_eq!(opening.last(), Some(&1.));
+    assert!(opening[0].0 < 1. && opening.iter().any(|v| v.0 > 1.));
+    assert!(opening[0].1 < 80);
+    assert!(opening.windows(2).all(|p| p[0].1 <= p[1].1));
+    assert_eq!(opening.last(), Some(&(1., 255)));
     click(&mut dialog, &ctx, "Отмена");
     assert!(dialog.draft().is_none() && dialog.visible());
     let mut closing = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..28 {
         let (screen, _) = frame(&mut dialog, &ctx, vec![]);
         if !dialog.visible() {
             break;
         }
         closing.push(sample(&screen));
     }
-    assert!(closing.iter().any(|&v| v > 1.) && *closing.last().unwrap() < 1.);
+    assert!(closing.iter().any(|v| v.0 > 1.) && closing.last().unwrap().0 < 1.);
+    assert!(closing.windows(2).all(|p| p[0].1 >= p[1].1));
+    assert!(closing.last().unwrap().1 < 80);
     assert!(!dialog.visible());
 }
 
@@ -317,6 +346,8 @@ fn material_source_and_brightness_remain_independent_until_saved() {
     for (label, mode) in [
         ("Тёмная", "dark"),
         ("Светлая", "light"),
+        ("Rose Black", "rose-black"),
+        ("Rose White", "rose-white"),
         ("Системный", "auto"),
     ] {
         click(&mut dialog, &ctx, label);

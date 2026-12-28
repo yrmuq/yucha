@@ -130,6 +130,38 @@ impl Resolver {
         }
     }
 
+    fn runtime(&mut self) -> Result<&Runtime, Error> {
+        if self.runtime.is_none() {
+            self.runtime = Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("yucha-youtube")
+                    .enable_all()
+                    .build()
+                    .map_err(|_| Error::Unavailable)?,
+            );
+        }
+        self.runtime.as_ref().ok_or(Error::Unavailable)
+    }
+
+    pub fn check_profile(
+        &mut self,
+        session: browser::Session,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), Error>>, Error> {
+        let (mut sender, receiver) = tokio::sync::oneshot::channel();
+        let ctx = self.ctx.clone();
+        self.runtime()?.spawn(async move {
+            tokio::select! {
+                _ = sender.closed() => (),
+                result = timeout(Duration::from_secs(30), formats::check_profile(&session)) => {
+                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)));
+                    ctx.request_repaint();
+                }
+            }
+        });
+        Ok(receiver)
+    }
+
     pub fn request(
         &mut self,
         watch: &str,
@@ -143,22 +175,12 @@ impl Resolver {
             proxy: proxy.map(route).transpose()?,
             session,
         };
-        if self.runtime.is_none() {
-            self.runtime = Some(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("yucha-youtube")
-                    .enable_all()
-                    .build()
-                    .map_err(|_| Error::Unavailable)?,
-            );
-        }
         let (sender, receiver) = mpsc::sync_channel(1);
         let fallback = Arc::new(AtomicBool::new(false));
         let flag = fallback.clone();
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
-        let handle = self.runtime.as_ref().unwrap().spawn(async move {
+        let handle = self.runtime()?.spawn(async move {
             let resolve = resolve(request, height, cache, || {
                 flag.store(true, Ordering::Release);
                 ctx.request_repaint();

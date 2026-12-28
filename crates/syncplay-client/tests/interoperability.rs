@@ -99,7 +99,7 @@ fn wait(client: &Client, check: impl Fn(&Event) -> bool) -> Event {
     }
 }
 
-fn connect(login: &Login) -> (Client, bool) {
+fn connect(login: &Login) -> (Client, syncplay_client::Features) {
     let client = Client::new().unwrap();
     client.send(Command::Connect(login.clone())).unwrap();
     let event = wait(&client, |e| {
@@ -109,7 +109,7 @@ fn connect(login: &Login) -> (Client, bool) {
     let Event::Connected { features, .. } = event else {
         unreachable!()
     };
-    (client, features.set_others_readiness)
+    (client, features)
 }
 
 #[test]
@@ -130,13 +130,17 @@ fn server_interop() {
             }
         )
     });
-    let (alice, can_set_others) = connect(&login);
+    let (alice, features) = connect(&login);
     login.username = "Bob".into();
     let (bob, _) = connect(&login);
     wait(
         &alice,
         |e| matches!(e,Event::Users(users) if users.len()==2),
     );
+    if features.nudge {
+        alice.send(Command::Nudge("Bob".into())).unwrap();
+        wait(&bob, |e| matches!(e, Event::Nudge(from) if from == "Alice"));
+    }
     alice.send(Command::Chat("Привет! 🎬".into())).unwrap();
     wait(
         &bob,
@@ -168,7 +172,7 @@ fn server_interop() {
     alice.send(Command::Index(1)).unwrap();
     wait(&bob, |e| matches!(e, Event::Index { index: Some(1), .. }));
     alice.send(Command::Ready(true)).unwrap();
-    if can_set_others {
+    if features.set_others_readiness {
         alice
             .send(Command::SetOtherReady {
                 username: "Bob".into(),

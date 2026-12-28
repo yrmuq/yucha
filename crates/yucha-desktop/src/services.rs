@@ -7,7 +7,7 @@ use proxy_ui::Preferences;
 use youtube_ui::YouTube;
 
 use super::{
-    Action, App, Pick, VERSION,
+    Action, App, VERSION,
     network::Network,
     settings::{Look, View},
     youtube,
@@ -15,7 +15,7 @@ use super::{
 };
 use egui::{Context, Key, TextEdit};
 use serde_json::Value;
-use std::{io::Read, path::Path, sync::mpsc, time::Duration};
+use std::{io::Read, sync::mpsc, time::Duration};
 use syncplay_client::Proxy;
 use yucha_core::playlist::video_url;
 
@@ -59,6 +59,10 @@ impl Services {
         self.network.starting.is_some() && (!room || self.network.config["routeSyncplay"] == true)
     }
 
+    pub fn message(&mut self, text: String) {
+        self.dialog = Some(Dialog::Message(text, false));
+    }
+
     pub fn open_proxy(&mut self) {
         self.error = self.network.config.is_null().then_some(9308);
         self.dialog = Some(Dialog::Proxy(Box::new(Preferences::read(
@@ -68,13 +72,7 @@ impl Services {
 
     pub fn open_youtube(&mut self, ctx: &Context) {
         self.error = None;
-        self.dialog = Some(Dialog::Youtube(Box::new(YouTube::new(ctx, None))));
-    }
-
-    pub fn browser_image(&mut self, ctx: &Context, image: &Path) {
-        if let Some(Dialog::Youtube(form)) = &mut self.dialog {
-            **form = YouTube::new(ctx, Some(image));
-        }
+        self.dialog = Some(Dialog::Youtube(Box::new(YouTube::new(ctx))));
     }
 
     pub fn update(&mut self, ctx: &Context) {
@@ -213,8 +211,8 @@ impl App {
 
         let open = self.services.dialog.is_some();
         let id = egui::Id::unique("tools");
-        let opacity = super::motion::ease(ctx, id.with("slide"), open, 0.16);
-        if !open && opacity <= 0. {
+        let bounce = crate::settings::Bounce::new(ctx, id, open);
+        if bounce.finished() {
             self.services.closing = None;
             return;
         }
@@ -226,8 +224,30 @@ impl App {
         else {
             return;
         };
+        let mut imported = None;
+        if open
+            && let Dialog::Youtube(form) = &mut dialog
+            && let Some(check) = &mut form.checking
+        {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match check.try_recv() {
+                Err(TryRecvError::Empty) => (),
+                Ok(Ok(())) => {
+                    form.checking = None;
+                    imported = form.selection().cloned();
+                }
+                result => {
+                    form.checking = None;
+                    self.services.error =
+                        Some(if matches!(result, Ok(Err(youtube::Error::MissingTool))) {
+                            9337
+                        } else {
+                            133
+                        });
+                }
+            }
+        }
         let mut submit = false;
-        let mut pick = false;
         let mut remove = false;
         let mut cancel = false;
         let tr = |id| self.lang.tr(id);
@@ -248,18 +268,12 @@ impl App {
         let frame = egui::Frame::new()
             .inner_margin(if compact { 14. } else { 20. })
             .corner_radius(16)
-            .fill(colors.surface.gamma_multiply(opacity))
-            .stroke(egui::Stroke::new(1., colors.border.gamma_multiply(opacity)));
-        let area = egui::Modal::default_area(id).fade_in(false);
+            .fill(colors.surface)
+            .stroke(egui::Stroke::new(1., colors.border));
         let modal = egui::Modal::new(id)
-            .area(area)
             .frame(frame)
-            .backdrop_color(egui::Color32::from_black_alpha(135).gamma_multiply(opacity));
-        let response = crate::corners::modal(ctx, modal).show(ctx, |ui| {
-            if !open {
-                ui.disable();
-            }
-            ui.set_opacity(opacity);
+            .backdrop_color(egui::Color32::from_black_alpha(135));
+        let close = bounce.show(ctx, modal, |ui| {
             ui.spacing_mut().interact_size.y = if compact { 24. } else { 30. };
             ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(8);
             ui.visuals_mut().widgets.hovered.corner_radius = egui::CornerRadius::same(8);
@@ -320,7 +334,13 @@ impl App {
                     }
                 }
                 Dialog::Youtube(form) => {
-                    scroll.show(ui, |ui| form.show(ui, &view, &mut pick, &mut remove));
+                    scroll.show(ui, |ui| {
+                        let before = form.index();
+                        remove = form.show(ui, &view);
+                        if before != form.index() {
+                            self.services.error = None;
+                        }
+                    });
                 }
                 Dialog::Message(text, newer) => {
                     ui.label(text.as_str());
@@ -351,15 +371,14 @@ impl App {
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     if !matches!(dialog, Dialog::Updating) {
-                        let save = matches!(dialog, Dialog::Proxy(_) | Dialog::Youtube(_));
-                        let allowed =
-                            !matches!(&dialog, Dialog::Youtube(form) if form.selection().is_none());
+                        let (button, width, allowed) = match &dialog {
+                            Dialog::Youtube(form) => (9515, 138., form.can_import()),
+                            Dialog::Proxy(_) => (9406, 112., true),
+                            _ => (43, 76., true),
+                        };
                         ui.add_enabled_ui(allowed, |ui| {
-                            let (_, r) =
-                                ui.allocate_space(egui::vec2(if save { 112. } else { 76. }, 36.));
-                            submit |= view
-                                .button(ui, r, if save { 9406 } else { 43 }, "", Look::Primary)
-                                .clicked();
+                            let (_, r) = ui.allocate_space(egui::vec2(width, 36.));
+                            submit |= view.button(ui, r, button, "", Look::Primary).clicked();
                         });
                     }
                     if !matches!(dialog, Dialog::Message(..)) {
@@ -369,7 +388,13 @@ impl App {
                 },
             );
         });
-        if !open || cancel || response.should_close() {
+        if !open || cancel || close {
+            if let Dialog::Youtube(form) = &mut dialog {
+                form.checking = None;
+            }
+            if open {
+                ctx.request_repaint();
+            }
             if matches!(dialog, Dialog::Updating) {
                 self.services.check = None;
             }
@@ -377,12 +402,9 @@ impl App {
             self.services.error = None;
             return;
         }
-        if pick {
-            self.pick(ctx, Pick::BrowserImage);
-        }
-        if submit || remove {
+        if submit || remove || imported.is_some() {
             self.services.error = None;
-            match &dialog {
+            match &mut dialog {
                 Dialog::Link { url, .. } => {
                     if let Some(watch) = video_url(url.trim()) {
                         let fresh = self.queue.entries().len();
@@ -397,14 +419,23 @@ impl App {
                     self.services.error = Some(9301);
                 }
                 Dialog::Youtube(form) => {
-                    let choice = if remove { None } else { form.selection() };
-                    if (remove || choice.is_some()) && Session::apply(choice).is_ok() {
-                        self.video.invalidate();
-                        self.services.closing = Some(dialog);
+                    if remove || imported.is_some() {
+                        if Session::apply(imported.as_ref()).is_ok() {
+                            self.video.invalidate();
+                            self.services.closing = Some(dialog);
+                            ctx.request_repaint();
+                            return;
+                        }
+                        self.services.error = Some(9344);
+                    } else if form.can_import()
+                        && let Some(choice) = form.selection()
+                    {
+                        match self.video.resolver.check_profile(choice.clone()) {
+                            Ok(check) => form.checking = Some(check),
+                            Err(_) => self.services.error = Some(133),
+                        }
                         ctx.request_repaint();
-                        return;
                     }
-                    self.services.error = Some(9344);
                 }
                 Dialog::Proxy(form) => match form.save(&self.services.network.config) {
                     Ok(()) => {

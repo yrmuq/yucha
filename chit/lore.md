@@ -11,15 +11,17 @@
 - Open the first added playlist item paused. Later additions, including links shared by room participants, must leave current playback unchanged.
 - YouTube browser access is opt-in. Remember the selected local profile for fallback playback. Keep it separate from room data and avoid copying browser cookies into the app. Older file sessions remain usable until removed.
 - If an enabled proxy fails, block YouTube and update requests to avoid silently switching to a direct connection. Apply this to Syncplay only when room traffic is routed through that proxy.
+- Send private attention alerts only when the server and recipient both advertise support. Clicking other users must leave the panel open and remain inert on standard Syncplay servers.
 - In a connected room, Space marks an unready user ready without directly toggling playback; once ready, Space toggles playback.
 - Preserve all saved rooms when resetting general settings. Room changes and resets save independently of appearance previews. Wait for server confirmation before changing the startup room. Disconnect keeps the profile and disables auto-join.
 - Save only explicit Dev overrides; opening Dev must not seed its defaults, and resetting Dev clears its overrides and advanced synchronization switches while preserving ordinary appearance settings.
+- Keep diagnostics opt-in and in memory until explicit export. Never record chat, names, credentials, file paths or URLs.
 - Center the empty player's cup and buttons on the entire window so toggling the side panel never moves the targets.
 - Align names and status markers across the missing-file and readiness cards so different nickname lengths never shift individual icons.
 - Keep readiness dots green for ready and red for unready in both participant views so custom accents and wallpaper themes cannot reverse their meaning.
 - Preserve manual side-panel placement until reset from the header context menu, dragging is disabled, or the app restarts. Movement must respect the bottom controls.
 - Detach the same video widget into a separate frameless Picture-in-Picture window; keep the main window usable, preserve playback and room connection, and show its controls immediately on return.
-- Keep Material You independent of the light, dark or system preference so turning it off restores the viewer’s manual colors. Use the chosen image or sample the active desktop wallpaper. Never substitute a desktop accent when the wallpaper is unavailable.
+- Keep Material You independent of the selected theme so turning it off restores the viewer’s manual colors. Use the chosen image or sample the active desktop wallpaper. Never substitute a desktop accent when the wallpaper is unavailable.
 - Preserve the invisible player title drag area. Moving the Settings heading moves the whole player, while tabs and window controls keep their own actions. Round floating windows only.
 
 ## External Compatibility Constraints

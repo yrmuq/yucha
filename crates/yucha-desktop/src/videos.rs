@@ -10,7 +10,7 @@ use std::time::Duration;
 use syncplay_client::Command;
 
 pub struct Video {
-    resolver: Resolver,
+    pub(crate) resolver: Resolver,
     pub height: u16,
     qualities: Vec<u16>,
     paused: bool,
@@ -121,6 +121,7 @@ impl App {
             Error::Playback => 9305,
             Error::Timeout => 9306,
         };
+        self.diagnostics.record("video error", Some(id));
         self.session.warn(&self.lang, id);
     }
 

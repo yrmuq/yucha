@@ -18,6 +18,38 @@ fn luminance(color: Color32) -> f32 {
 }
 
 #[test]
+fn graphite_and_rose_have_fixed_brightness_and_distinct_surfaces() {
+    let mut a = Appearance::default();
+    let state = State::default();
+    a.theme = "dark".into();
+    let p = state.palette(&a, Some(egui::Theme::Light));
+    for c in [
+        p.bg, p.surface, p.sidebar, p.raised, p.button, p.border, p.text, p.muted,
+    ] {
+        assert_eq!(c, Color32::from_gray(c.r()));
+    }
+    for (name, dark, bg, side, accent) in [
+        ("rose-black", true, "#130c0c", "#1a1111", "#764543"),
+        ("rose-white", false, "#fff8f7", "#fff0ef", "#f3a4a1"),
+    ] {
+        a.theme = name.into();
+        let p = state.palette(
+            &a,
+            Some(if dark {
+                egui::Theme::Light
+            } else {
+                egui::Theme::Dark
+            }),
+        );
+        assert_eq!(p.dark, dark);
+        assert_eq!(p.bg, Color32::from_hex(bg).unwrap());
+        assert_eq!(p.sidebar, Color32::from_hex(side).unwrap());
+        assert_eq!(p.accent, Color32::from_hex(accent).unwrap());
+        assert_ne!(p.accent_text(), p.accent);
+    }
+}
+
+#[test]
 fn light_palettes_keep_settings_rows_slightly_lighter_than_the_window() {
     let standard = Palette::standard(&Appearance::default(), false);
     for fill in [standard.bg, standard.surface, standard.raised] {

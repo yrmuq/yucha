@@ -24,10 +24,16 @@ struct Pending {
 #[derive(Default)]
 pub struct Joining {
     editor: Option<Editor>,
+    closing: Option<Editor>,
+    last_view: (bool, bool),
     pending: Option<Pending>,
 }
 
 impl Joining {
+    fn dismiss(&mut self) {
+        self.closing = self.editor.take();
+    }
+
     pub fn is_open(&self) -> bool {
         self.editor.is_some()
     }
@@ -92,9 +98,18 @@ impl App {
     }
 
     pub fn room_editor(&mut self, ctx: &Context, p: Palette) {
+        let id = egui::Id::unique("room-editor");
         let Some(form) = &mut self.joining.editor else {
+            let bounce = crate::settings::Bounce::new(ctx, id, false);
+            if bounce.finished() {
+                self.joining.closing = None;
+            } else if let Some(editor) = &mut self.joining.closing {
+                let (busy, can_save) = self.joining.last_view;
+                editor.show(ctx, &p, &self.lang, busy, can_save, &bounce);
+            }
             return;
         };
+        self.joining.closing = None;
         let current = form.index == Some(0) && self.store.data().connection.configured();
         let can_save = !current || !(self.session.connected || self.session.connecting);
         let busy = self.joining.pending.is_some();
@@ -108,20 +123,23 @@ impl App {
         {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.cancel_join();
-                self.joining.editor = None;
+                self.joining.dismiss();
             }
             return;
         }
         if !busy {
             form.switching = false;
         }
-        let Some(action) = form.show(ctx, &p, &self.lang, busy, can_save) else {
+        let bounce = crate::settings::Bounce::new(ctx, id, true);
+        self.joining.last_view = (busy, can_save);
+        let Some(action) = form.show(ctx, &p, &self.lang, busy, can_save, &bounce) else {
             return;
         };
+        ctx.request_repaint();
         match action {
             Action::Cancel => {
                 self.cancel_join();
-                self.joining.editor = None;
+                self.joining.dismiss();
             }
             Action::Delete if !busy => {
                 let Some(i) = form.index else {
@@ -132,7 +150,7 @@ impl App {
                     if current {
                         self.leave_session();
                     }
-                    self.joining.editor = None;
+                    self.joining.dismiss();
                 }
             }
             Action::Save if !busy && can_save => self.submit_room(false),
@@ -162,14 +180,14 @@ impl App {
                 if current {
                     self.leave_session();
                 }
-                self.joining.editor = None;
+                self.joining.dismiss();
             }
             return;
         }
         let target = if self.session.connected && form.fields.same_server_login(&data.connection) {
             if form.fields.room == self.session.room {
                 if self.persist_rooms(&next) {
-                    self.joining.editor = None;
+                    self.joining.dismiss();
                 }
                 return;
             }
@@ -226,7 +244,7 @@ impl App {
         self.session.send(Command::Media(self.media()), &self.lang);
         self.services.connect_after_start = false;
         self.chat.clear();
-        self.joining.editor = None;
+        self.joining.dismiss();
     }
 
     // A Room event is optimistic. Wait for the server's participant list to confirm the move.

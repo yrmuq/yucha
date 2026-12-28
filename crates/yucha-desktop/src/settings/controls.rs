@@ -92,8 +92,10 @@ impl View<'_> {
         });
         let (mut bg, fg) = match look {
             Look::Primary => (p.accent, p.on_accent),
-            Look::Outline | Look::Icon => (p.raised, p.text),
-            Look::Tab { selected: true, .. } => (p.surface.lerp_to_gamma(p.accent, 0.12), p.accent),
+            Look::Outline | Look::Icon => (p.button, p.text),
+            Look::Tab { selected: true, .. } => {
+                (p.surface.lerp_to_gamma(p.accent, 0.12), p.accent_text())
+            }
             Look::Flat => (Color32::TRANSPARENT, p.text),
             _ => (Color32::TRANSPARENT, p.muted),
         };
@@ -237,6 +239,21 @@ impl View<'_> {
             })
             .sum::<f32>()
             + 10.;
+        if width + 20. > ui.available_width() {
+            self.row(ui, id, 185., |ui| {
+                let active = options
+                    .iter()
+                    .position(|(key, _)| *key == value)
+                    .unwrap_or(0);
+                let names: Vec<_> = labels.iter().map(|name| name.as_ref()).collect();
+                if let Some(i) =
+                    super::dropdown(ui, self.p, ui.make_persistent_id(id), active, &names)
+                {
+                    *value = options[i].0.to_owned();
+                }
+            });
+            return;
+        }
         self.row(ui, id, width, |ui| {
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.), Sense::hover());
             let active = options
@@ -288,10 +305,37 @@ impl View<'_> {
         });
     }
 
-    pub fn source(&self, ui: &mut Ui, file: &mut String) -> bool {
+    pub fn source(&self, ui: &mut Ui, file: &mut String, error: Option<&str>) -> bool {
         let mut pick = false;
         self.row(ui, 9010, 370.0, |ui| {
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.), Sense::hover());
+            let bar = if let Some(message) = error.filter(|_| file.is_empty()) {
+                let (info, rest) = bar.split_left_right_at_x(bar.left() + 28.);
+                let hit = ui
+                    .interact(
+                        info,
+                        ui.make_persistent_id("wallpaper-error"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                hit.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), message));
+                ui.painter()
+                    .circle_filled(info.center(), 10., Color32::from_rgb(248, 149, 40));
+                ui.painter().text(
+                    info.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "i",
+                    crate::sidebar::bold(15.),
+                    Color32::BLACK,
+                );
+                egui::Popup::from_toggle_button_response(&hit).show(|ui| {
+                    ui.set_max_width(266.);
+                    ui.label(message);
+                });
+                rest
+            } else {
+                bar
+            };
             let id = ui.make_persistent_id("source");
             let items = [
                 (self.lang.tr(9011), "monitor"),
@@ -337,13 +381,6 @@ impl View<'_> {
                 )
                 .on_hover_text(crate::chrome::hint_text(text));
             });
-    }
-
-    pub fn swatch(&self, ui: &mut Ui, value: &mut String, color: Color32) {
-        let mut rgb = [color.r(), color.g(), color.b()];
-        if ui.color_edit_button_srgb(&mut rgb).changed() {
-            *value = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-        }
     }
 
     pub fn swatches(&self, ui: &mut Ui) {

@@ -164,6 +164,7 @@ pub enum Command {
     Room(String),
     List,
     Chat(String),
+    Nudge(String),
     Ready(bool),
     ToggleReady,
     SetOtherReady {
@@ -211,6 +212,7 @@ impl User {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Features {
+    pub nudge: bool,
     pub chat: bool,
     pub shared_playlists: bool,
     pub readiness: bool,
@@ -246,6 +248,7 @@ pub enum Event {
     },
     Disconnected,
     Motd(String),
+    Nudge(String),
     Chat {
         user: String,
         text: String,

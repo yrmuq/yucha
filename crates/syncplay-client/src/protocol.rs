@@ -69,6 +69,7 @@ impl Features {
                 .map_or(default, |n| n.min(16_000) as usize)
         };
         Self {
+            nudge: flag("yuchaNudge", false),
             chat: flag("chat", ver >= (1, 5, 0)),
             shared_playlists: flag("sharedPlaylists", ver >= (1, 4, 0)),
             readiness: flag("readiness", ver >= (1, 3, 0)),
@@ -114,7 +115,7 @@ pub(crate) struct Session {
 
 impl Session {
     fn features(&self) -> Value {
-        json!({"sharedPlaylists":self.options.shared_playlists,"chat":self.options.chat,
+        json!({"yuchaNudge":true,"sharedPlaylists":self.options.shared_playlists,"chat":self.options.chat,
             "uiMode":"GUI","featureList":true,"readiness":true,"managedRooms":true,
             "persistentRooms":true,"setOthersReadiness":true})
     }
@@ -332,6 +333,13 @@ impl Session {
                 user,
                 text: message,
             });
+        }
+        if self.server.nudge
+            && let Some(from) = text(&msg["YuchaNudge"])
+            && from != self.username
+            && self.users.get(&from).is_some_and(|u| u.room == self.room)
+        {
+            self.events.push(Event::Nudge(from));
         }
         if let Some(state) = msg.get("State") {
             let response = self.clock.receive(
@@ -787,6 +795,17 @@ impl Session {
             _ if !self.logged => self.events.push(Event::error(204, "No active room")),
             Command::Room(room) => self.room(&room),
             Command::List => self.list(),
+            Command::Nudge(target) => {
+                if self.server.nudge
+                    && target != self.username
+                    && self
+                        .users
+                        .get(&target)
+                        .is_some_and(|u| u.room == self.room && u.features["yuchaNudge"] == true)
+                {
+                    self.outgoing.push(json!({"YuchaNudge":target}));
+                }
+            }
             Command::Chat(message) => {
                 if !self.chat(message) {
                     self.events.push(Event::error(309, "Chat is unavailable"));

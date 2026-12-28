@@ -107,6 +107,7 @@ impl Editor {
         lang: &Catalog,
         busy: bool,
         can_save: bool,
+        bounce: &super::Bounce,
     ) -> Option<Action> {
         let view = View { p, lang };
         let id = Id::unique("room-editor");
@@ -121,7 +122,7 @@ impl Editor {
         let modal = Modal::new(id)
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(132));
-        let answer = crate::corners::modal(ctx, modal).show(ctx, |ui| {
+        let close = bounce.show(ctx, modal, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.visuals_mut().extreme_bg_color = p.bg;
@@ -238,11 +239,7 @@ impl Editor {
                 }
             }
         });
-        if answer.should_close() {
-            Some(Action::Cancel)
-        } else {
-            result
-        }
+        if close { Some(Action::Cancel) } else { result }
     }
 }
 
@@ -298,7 +295,7 @@ impl View<'_> {
                 if r.width() > 340. {
                     let badge = pos2(left + 21., r.center().y);
                     paint.circle_filled(badge, 21., p.accent.gamma_multiply(0.15));
-                    icons::paint(paint, "users", badge, 21., p.accent);
+                    icons::paint(paint, "users", badge, 21., p.accent_text());
                     left += 56.;
                 }
                 let paint = paint.with_clip_rect(body.shrink2(vec2(5., 0.)));
@@ -311,10 +308,8 @@ impl View<'_> {
                 } else {
                     9403
                 };
-                let dot = if live {
-                    p.accent
-                } else if connecting {
-                    p.secondary
+                let dot = if selected {
+                    crate::overlay::connection_color(live, connecting, p.dark)
                 } else {
                     p.muted
                 };
@@ -382,7 +377,7 @@ impl View<'_> {
             );
             let at = area.left_center() + vec2(37., 0.);
             paint.circle_filled(at, 21., p.accent.gamma_multiply(0.15));
-            icons::paint(paint, "users", at, 21., p.accent);
+            icons::paint(paint, "users", at, 21., p.accent_text());
             let label = paint.with_clip_rect(area.shrink2(vec2(58., 0.)));
             for (y, id, size, color) in [(-11., 9400, 18., p.text), (12., 9402, 13., p.muted)] {
                 label.text(
@@ -398,7 +393,7 @@ impl View<'_> {
                 "plus",
                 area.right_center() - vec2(32., 0.),
                 21.,
-                p.accent,
+                p.accent_text(),
             );
             if hit.clicked() {
                 result = Some(Choice::Edit(None));

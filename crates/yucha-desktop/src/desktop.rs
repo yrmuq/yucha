@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_millis(800);
 
 pub struct Desktop {
     playback: watch::Sender<bool>,
-    messages: mpsc::Sender<(String, String)>,
+    messages: mpsc::Sender<(String, String, bool)>,
     active: bool,
 }
 
@@ -52,6 +52,14 @@ impl Desktop {
     }
 
     pub fn notify(&mut self, name: &str, text: &str) {
+        self.notification(name, text, false);
+    }
+
+    pub fn attention(&mut self, name: &str, text: &str) {
+        self.notification(name, text, true);
+    }
+
+    fn notification(&mut self, name: &str, text: &str, attention: bool) {
         let title: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
         let body: String = text
             .chars()
@@ -59,12 +67,12 @@ impl Desktop {
             .take(1024)
             .collect();
         if !body.trim().is_empty() {
-            let _ = self.messages.try_send((title, body));
+            let _ = self.messages.try_send((title, body, attention));
         }
     }
 }
 
-async fn run(mut state: watch::Receiver<bool>, mut rx: mpsc::Receiver<(String, String)>) {
+async fn run(mut state: watch::Receiver<bool>, mut rx: mpsc::Receiver<(String, String, bool)>) {
     let mut held = None;
     let reason = Catalog::bundled("System").tr(53).into_owned();
     loop {
@@ -81,11 +89,11 @@ async fn run(mut state: watch::Receiver<bool>, mut rx: mpsc::Receiver<(String, S
                 }
             }
             msg = rx.recv() => {
-                let Some((title, body)) = msg else { break };
+                let Some((title, body, attention)) = msg else { break };
                 if let Some((bus, _)) = &held {
-                    notify(bus, &title, &body).await;
+                    notify(bus, &title, &body, attention).await;
                 } else if let Some(bus) = connect().await {
-                    notify(&bus, &title, &body).await;
+                    notify(&bus, &title, &body, attention).await;
                 }
             }
         }
@@ -163,8 +171,14 @@ async fn release(held: Option<(Connection, Inhibitor)>) {
     }
 }
 
-async fn notify(bus: &Connection, title: &str, body: &str) {
-    let contents = HashMap::from([("title", Variant::new(title)), ("body", Variant::new(body))]);
+async fn notify(bus: &Connection, title: &str, body: &str, attention: bool) {
+    let mut contents =
+        HashMap::from([("title", Variant::new(title)), ("body", Variant::new(body))]);
+    if attention {
+        contents.insert("sound", Variant::new("default"));
+        contents.insert("priority", Variant::new("high"));
+    }
+    let id = if attention { "attention" } else { "chat" };
     // Replacing the previous chat notification avoids flooding the desktop.
     if bus
         .call_method(
@@ -172,7 +186,7 @@ async fn notify(bus: &Connection, title: &str, body: &str) {
             DESKTOP,
             Some("org.freedesktop.portal.Notification"),
             "AddNotification",
-            &("chat", contents),
+            &(id, contents),
         )
         .await
         .is_ok()
@@ -184,7 +198,10 @@ async fn notify(bus: &Connection, title: &str, body: &str) {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let hints = HashMap::from([("desktop-entry", Variant::new(crate::APP_ID))]);
+    let mut hints = HashMap::from([("desktop-entry", Variant::new(crate::APP_ID))]);
+    if attention {
+        hints.insert("sound-name", Variant::new("message-new-instant"));
+    }
     let _ = bus
         .call_method(
             Some(NOTIFICATIONS),
@@ -227,7 +244,12 @@ mod tests {
         desktop.notify("a", "second");
         desktop.playing(false);
         assert!(!*state.borrow());
-        assert_eq!(rx.try_recv().unwrap(), ("ab".into(), "chat message".into()));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("ab".into(), "chat message".into(), false)
+        );
+        desktop.attention("a", "ping");
+        assert_eq!(rx.try_recv().unwrap(), ("a".into(), "ping".into(), true));
         assert!(rx.try_recv().is_err());
     }
 }

@@ -169,7 +169,7 @@ impl App {
         ui.painter().rect(
             r,
             21,
-            c.surface.gamma_multiply(self.motion.panel_alpha),
+            c.sidebar.gamma_multiply(self.motion.panel_alpha),
             Stroke::new(1., c.border),
             StrokeKind::Inside,
         );
@@ -213,13 +213,13 @@ impl App {
             self.lang.tr(16).into_owned()
         };
         let label = Rect::from_min_max(pos2(x, y), pos2(end - 40., y + 48.));
-        text(
-            ui,
-            Rect::from_min_size(label.min, vec2(label.width(), 24.)),
-            &room,
-            font + 5.,
-            c.text,
-        );
+        let width = ui
+            .painter()
+            .layout_no_wrap(room.clone(), FontId::proportional(font + 5.), c.text)
+            .size()
+            .x;
+        let title_rect = Rect::from_min_size(label.min, vec2(width.ceil().min(label.width()), 24.));
+        text(ui, title_rect, &room, font + 5., c.text);
         let id = if self.session.connected {
             6
         } else if self.session.connecting {
@@ -232,11 +232,11 @@ impl App {
         ui.painter().circle_filled(
             pos2(x + 4., y + 37.),
             3.8,
-            if self.session.connected {
-                c.secondary
-            } else {
-                c.muted
-            },
+            crate::overlay::connection_color(
+                self.session.connected,
+                self.session.connecting,
+                c.dark,
+            ),
         );
         text(
             ui,
@@ -258,15 +258,25 @@ impl App {
         if draggable && action.dragged() {
             self.motion.panel_pos = Some(origin + action.drag_delta());
         }
-        if action.clicked() {
+        if action.clicked()
+            && action
+                .interact_pointer_pos()
+                .is_some_and(|p| title_rect.contains(p))
+        {
             self.dialog.room(self.store.data());
         }
         let cursor = if action.dragged() {
             CursorIcon::Grabbing
+        } else if ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| title_rect.contains(p))
+        {
+            CursorIcon::PointingHand
         } else if draggable {
             CursorIcon::Grab
         } else {
-            CursorIcon::PointingHand
+            CursorIcon::Default
         };
         if self.motion.panel_pos.is_some() {
             action.context_menu(|ui| {
@@ -277,9 +287,10 @@ impl App {
                 }
             });
         }
-        action
-            .on_hover_cursor(cursor)
-            .on_hover_text(crate::chrome::hint_text(&self.lang.tr(16)));
+        let action = action.on_hover_cursor(cursor);
+        if cursor == CursorIcon::PointingHand {
+            action.on_hover_text(crate::chrome::hint_text(&self.lang.tr(16)));
+        }
         let linked = self.session.connected || self.session.connecting;
         if tool(
             ui,
@@ -452,22 +463,29 @@ impl App {
         }
         let mut list = ui.new_child(UiBuilder::new().id_salt("people").max_rect(r.shrink(3.)));
         list.set_clip_rect(r);
-        let mut toggle = false;
+        let mut command = None;
         ScrollArea::vertical()
             .min_scrolled_height(0.)
             .show(&mut list, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for u in &self.session.users {
                     let me = u.username == self.session.name;
-                    let (r, b) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 42.),
-                        if me { Sense::click() } else { Sense::hover() },
-                    );
+                    let nudge = !me && self.session.nudge && u.features["yuchaNudge"] == true;
+                    // Inert rows still consume the click so it cannot dismiss the sidebar.
+                    let (r, b) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
                     if b.clicked() {
-                        toggle = true
+                        if me {
+                            command = Some(Command::ToggleReady);
+                        } else if nudge {
+                            command = Some(Command::Nudge(u.username.clone()));
+                        }
                     }
-                    if me {
-                        b.on_hover_cursor(CursorIcon::PointingHand);
+                    if me || nudge {
+                        let b = b.on_hover_cursor(CursorIcon::PointingHand);
+                        if nudge {
+                            b.on_hover_text(crate::chrome::hint_text(&self.lang.tr(9500)));
+                        }
                     }
                     let color = person(c, &u.username, &self.session.name);
                     let center = r.left_center() + vec2(22., 0.);
@@ -483,12 +501,7 @@ impl App {
                     let mut name = r;
                     name.min.x += 44.;
                     name.max.x -= 108.;
-                    let display = if me {
-                        format!("{} · {}", u.username, self.lang.tr(9129))
-                    } else {
-                        u.username.clone()
-                    };
-                    text(ui, name, &display, font, c.text);
+                    text(ui, name, &u.username, font, c.text);
                     let ready = u.ready == Some(true);
                     let status = if u.file.is_none() {
                         self.lang.tr(9117).into_owned()
@@ -511,8 +524,8 @@ impl App {
                     );
                 }
             });
-        if toggle {
-            self.session.send(Command::ToggleReady, &self.lang);
+        if let Some(command) = command {
+            self.session.send(command, &self.lang);
         }
     }
 
@@ -601,7 +614,7 @@ impl App {
                         Rect::from_min_max(body.min + vec2(32., 0.), body.max),
                         &entry.name,
                         font,
-                        if selected { c.accent } else { c.text },
+                        if selected { c.accent_text() } else { c.text },
                     );
                     let x = ui
                         .interact(

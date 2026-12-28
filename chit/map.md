@@ -9,15 +9,15 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `crates/yucha-media` — canonical YouTube watch URLs shared by room and desktop code.
 - `crates/yucha-core` — settings and separate dev profile, translations, playlist, shortcuts, timeline, participant changes and conversion between room events and player actions.
 - `crates/yucha-desktop` — native egui player. `main.rs` connects the room client, video backend, settings and file picker. `chrome.rs`, `bar.rs`, `sidebar.rs` and `overlay.rs` draw the player, controls, room and notices.
-- `crates/yucha-desktop/src/settings` — live settings draft, shared selection indicators in `tabbar.rs`, system font selection and dropdowns in `menus.rs`, horizontal page transitions in `pages.rs` and room cards and editor in `rooms.rs`. Desktop `join.rs` manages confirmed switches, and `crates/yucha-core/src/config/rooms.rs` stores room profiles.
+- `crates/yucha-desktop/src/settings` — live settings draft, shared selection indicators in `tabbar.rs`, system font selection and dropdowns in `menus.rs`, horizontal page transitions in `pages.rs`, shared dialog motion in `bounce.rs`, color drafts in `color.rs` and room cards and editor in `rooms.rs`. Desktop `join.rs` manages confirmed switches, and `crates/yucha-core/src/config/rooms.rs` stores room profiles.
 - `crates/yucha-desktop/src/corners.rs` — shared clipping for video, floating windows and modal backdrops.
-- `crates/yucha-desktop/src/palette` — follows system brightness and samples the active wallpaper or a selected image for light and dark Material You palettes on a worker thread.
+- `crates/yucha-desktop/src/palette` — defines standard and Rose colors, follows system brightness and samples the active wallpaper or a selected image for light and dark Material You palettes on a worker thread.
 - `crates/yucha-desktop/src/drop_files.rs` — Wayland, X11 and document portal file drops for playback and theme images.
 - `crates/yucha-desktop/src/playback` — runtime-loaded libmpv, a shared video texture for both windows and local media commands.
 
 - `crates/yucha-desktop/src/videos.rs` and `youtube/` — playback requests, quality changes, RustyPipe, profile selection in `youtube/browser.rs`, optional external yt-dlp and local audio/video delivery.
 - `crates/yucha-desktop/src/services.rs`, `services/`, `network.rs`, `engine.rs` — YouTube and proxy dialogs, proxy profiles and local engines, release checks and link dialog.
-- `crates/yucha-desktop/src/instance.rs` — channel-specific window and file handoff. `desktop.rs` handles background notifications and sleep inhibition.
+- `crates/yucha-desktop/src/instance.rs` — channel-specific window and file handoff. `desktop.rs` handles private alerts, background notifications and sleep inhibition. `diagnostics.rs` maintains the optional event log and exports it on request.
 
 ## Legacy Python desktop and compatibility tests
 - `yucha/app.py` — starts Qt with shared OpenGL contexts for detached video, builds the client, calls `launch_player`.

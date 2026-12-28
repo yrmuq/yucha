@@ -43,6 +43,24 @@ fn existing_config_round_trips_and_keeps_private_permissions() {
 }
 
 #[test]
+fn rose_modes_and_debug_round_trip_and_dev_reset_keeps_the_theme() {
+    for name in ["rose-black", "rose-white"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut store = ConfigStore::open(&path).unwrap();
+        let mut draft = store.data().clone();
+        draft.appearance.debug_mode = true;
+        draft.appearance.theme = name.into();
+        store.save(&draft).unwrap();
+        let mut loaded = ConfigStore::open(&path).unwrap();
+        assert!(loaded.data().appearance.debug_mode);
+        loaded.reset_dev().unwrap();
+        assert!(!loaded.data().appearance.debug_mode);
+        assert_eq!(loaded.data().appearance.theme, name);
+    }
+}
+
+#[test]
 fn malformed_fields_do_not_discard_valid_neighbors() {
     let payload = json!({
         "connection": {"name":false, "port":65536, "host":"localhost"},

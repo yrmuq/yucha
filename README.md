@@ -35,9 +35,9 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - RustyPipe opens YouTube videos directly. If a video fails, yucha can try an external `yt-dlp` available in its environment. Neither package includes Python or yt-dlp.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
-- Persistent appearance settings, system/light/dark themes, and system or manual interface language selection.
+- Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
 - Desktop notifications for background chat and sleep inhibition during playback.
-- Toggle animations in General and Material You in Theme. On KDE Plasma, Material You samples the active wallpaper on the primary display independently of the desktop accent. Choose System, Light or Dark for brightness. Drop an image on the Theme tab to use it instead, or choose Desktop wallpaper to follow wallpaper changes again.
+- Toggle animations and Material You in Theme. On KDE Plasma, Material You samples the active wallpaper on the primary display independently of the desktop accent. The selected theme controls brightness. Drop an image on the Theme tab to use it instead, or choose Desktop wallpaper to follow wallpaper changes again.
 
 ---
 
@@ -48,6 +48,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | --- | --- |
 | `Drag & Drop` / `Open With` / playlist `+` | Add local media on Wayland or X11. The first item opens paused. Later additions leave playback unchanged. |
 | `Ctrl+L` / playlist link icon | Add a YouTube video. |
+| Click another participant in `Users` | Send a private desktop alert when the server and recipient support Yucha alerts. Sound follows desktop notification settings. Standard Syncplay servers ignore the click. |
 | Share icon | Send the current YouTube link to the room. Incoming links open paused in an empty playlist and leave existing playback unchanged. |
 | `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
 | `Right Click` on main video / playback button | Toggle playback. |
@@ -64,7 +65,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
 | `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
 | `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
-| `Settings` → `Room` → `YouTube` → `Configure` | Select the browser and profile where you use YouTube. Save the choice or use `Remove session` to forget it and delete any previously imported copy. |
+| `Settings` → `Room` → `YouTube` → `Configure` | Select the browser and profile where you use YouTube. Choose `Import` to check profile access. Use `Clear cookies` to forget the choice and delete any previously imported copy without changing the browser. |
 | `Settings` → `Room` → `Proxy` → `Configure` | Choose a protocol and enter the server and port or paste the proxy URL in the server field. For Xray and sing-box, switch between a link and JSON without losing the other input. |
 | `Settings` → `Theme` → `Subtitles` | Choose an installed font, size and color. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
@@ -72,15 +73,15 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 
 Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube and proxy dialogs save independently of the appearance preview.
 
-YouTube settings list accessible Firefox, Chrome, Chromium, Brave, Vivaldi, Edge and Opera profiles by source. A browser AppImage may share a system profile or use a portable folder beside the executable. Use `Choose AppImage` if a portable browser is outside the usual locations. The chooser never launches it.
+YouTube settings list accessible Firefox, Chrome, Chromium, Brave, Vivaldi, Edge and Opera profiles by source. A browser AppImage may share a system profile or use a portable folder beside the executable. The chooser detects portable folders automatically and never launches the browser.
 
-After you save a choice, [yt-dlp](https://github.com/yt-dlp/yt-dlp#filesystem-options) can use that profile when direct playback fails. Yucha saves the profile reference without exporting cookies. Sign in through the browser and reopen the video if the session expires. Both the profile and yt-dlp must be accessible to the player. The default Flatpak sandbox does not expose host tools or browser profiles.
+After import, [yt-dlp](https://github.com/yt-dlp/yt-dlp#filesystem-options) can use that profile when direct playback fails. Yucha saves the profile reference without exporting cookies. Sign in through the browser and reopen the video if the session expires. Both the profile and yt-dlp must be accessible to the player. The default Flatpak sandbox does not expose host tools or browser profiles.
 
-Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the side panel header to open Room or right-click it to reset the panel position after dragging.
+Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the room name to open Room. Right-click the side panel header to reset its position after dragging. Drag the inner edge to adjust its width.
 
 If a file manager cannot pass a dropped file to Flatpak, open it with `Ctrl+O` using the system file picker.
 
-In `About`, check for updates or enable the `Dev` tab. Its reset button clears advanced synchronization and display overrides while preserving ordinary appearance settings.
+In `About`, check for updates, toggle automatic checks or enable the `Dev` tab. Save `Debug mode` in `Dev` to keep the last 512 connection and playback events in memory. Use `Save log` to export them. Turning debug mode off clears the in-memory log. Resetting `Dev` also clears advanced synchronization and display overrides while preserving ordinary appearance settings.
 
 </details>
 

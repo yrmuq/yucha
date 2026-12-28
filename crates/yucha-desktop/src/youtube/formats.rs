@@ -235,7 +235,7 @@ fn cookie_copy(path: &Path) -> Result<NamedTempFile, Error> {
     Ok(copy)
 }
 
-fn player_command(request: &Request) -> Result<(Command, Option<NamedTempFile>), Error> {
+fn yt_dlp() -> Result<Command, Error> {
     let mut cmd = Command::new("yt-dlp");
     // Run host tools with the original library search path, outside AppRun's bundled libraries.
     if let Some(paths) = std::env::var_os("LD_LIBRARY_PATH") {
@@ -253,34 +253,70 @@ fn player_command(request: &Request) -> Result<(Command, Option<NamedTempFile>),
         .env_remove("no_proxy")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .args([
             "--ignore-config",
             "--no-plugin-dirs",
-            "--no-playlist",
             "--no-cache-dir",
-            "--js-runtimes",
-            "node",
-            "--socket-timeout",
-            "10",
-            "--extractor-retries",
-            "1",
-            "--retries",
-            "1",
             "--quiet",
-            "--dump-single-json",
         ]);
+    Ok(cmd)
+}
+
+fn browser_profile(cmd: &mut Command, key: &str, path: &Path) -> Result<(), Error> {
+    if !path.is_dir() {
+        return Err(Error::Cookies);
+    }
+    cmd.arg("--cookies-from-browser")
+        .arg(format!("{key}:{}", path.display()));
+    Ok(())
+}
+
+// Simulate a local metadata record so yt-dlp imports the profile without contacting a site or writing a cookie jar.
+pub(super) async fn check_profile(session: &super::browser::Session) -> Result<(), Error> {
+    let super::browser::Session::Browser { key, path } = session else {
+        return Err(Error::Cookies);
+    };
+    let mut cmd = yt_dlp()?;
+    browser_profile(&mut cmd, key, path)?;
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .args(["--simulate", "--no-check-formats", "--load-info-json", "-"])
+        .spawn()
+        .map_err(|_| Error::MissingTool)?;
+    let mut stdin = child.stdin.take().ok_or(Error::Unavailable)?;
+    stdin
+        .write_all(br#"{"id":"local","title":"Yucha","url":"https://example.invalid/check.mp4"}"#)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    drop(stdin);
+    if child.wait().await.is_ok_and(|s| s.success()) {
+        Ok(())
+    } else {
+        Err(Error::Cookies)
+    }
+}
+
+fn player_command(request: &Request) -> Result<(Command, Option<NamedTempFile>), Error> {
+    let mut cmd = yt_dlp()?;
+    cmd.stdout(Stdio::piped()).args([
+        "--no-playlist",
+        "--js-runtimes",
+        "node",
+        "--socket-timeout",
+        "10",
+        "--extractor-retries",
+        "1",
+        "--retries",
+        "1",
+        "--dump-single-json",
+    ]);
     use super::browser::Session;
     // The player receives stream metadata only. Browser sessions stay in their profiles.
     let copy = match &request.session {
         Some(Session::Imported(path)) => Some(cookie_copy(path)?),
         Some(Session::Browser { key, path }) => {
-            if !path.is_dir() {
-                return Err(Error::Cookies);
-            }
-            cmd.arg("--cookies-from-browser")
-                .arg(format!("{key}:{}", path.display()));
+            browser_profile(&mut cmd, key, path)?;
             None
         }
         None => None,

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Local profile chooser. Discovery looks at profile directories only.
+//! Local profile chooser. Discovery reads profile names only, never cookies.
 use crate::{CHANNEL, network::save_private};
 use serde_json::{Value, json};
 use std::{
@@ -132,12 +132,63 @@ pub struct Source {
 pub struct Discovery {
     pub sources: Vec<Source>,
     pub available: bool,
-    pub image_missing: bool,
-    pub image_selected: bool,
+}
+
+// Directory names can include random prefixes. Use only display names from browser metadata.
+fn names(root: &Path, firefox: bool) -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    let file = root.join(if firefox {
+        "profiles.ini"
+    } else {
+        "Local State"
+    });
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 4_000_000)
+    {
+        return names;
+    }
+    let Ok(data) = fs::read_to_string(file) else {
+        return names;
+    };
+    let mut add = |path: &str, name: &str| {
+        let name = name.trim();
+        if !name.is_empty()
+            && !name.contains(char::is_control)
+            && name.len() <= 256
+            && !matches!(
+                name,
+                "Default" | "default" | "default-release" | "default-esr"
+            )
+        {
+            names.insert(path.to_owned(), name.to_owned());
+        }
+    };
+    if firefox {
+        for section in data.split('[').filter(|s| s.starts_with("Profile")) {
+            let field = |key| {
+                section
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(key))
+            };
+            if let (Some(path), Some(name)) = (field("Path="), field("Name=")) {
+                add(path, name);
+            }
+        }
+    } else if let Ok(state) = serde_json::from_str::<Value>(&data)
+        && let Some(profiles) = state["profile"]["info_cache"].as_object()
+    {
+        for (dir, profile) in profiles {
+            if let Some(name) = profile["name"].as_str() {
+                add(dir, name);
+            }
+        }
+    }
+    names
 }
 
 impl Discovery {
-    pub fn scan(selected: Option<&Session>, image: Option<&Path>) -> Self {
+    pub fn scan(selected: Option<&Session>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let mut found = Self::default();
         let Some(home) = env::var_os("HOME")
@@ -163,14 +214,6 @@ impl Discovery {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"));
         found.launchers(&data.join("applications"));
-        if let Some(image) = image {
-            if let Some(index) = found.portable(image) {
-                found.sources.swap(0, index);
-                found.image_selected = true;
-            } else {
-                found.image_missing = true;
-            }
-        }
         if let Some(Session::Browser { path, .. }) = selected {
             for ancestor in path.ancestors() {
                 if let Some(s) = ancestor.to_str()
@@ -321,6 +364,7 @@ impl Discovery {
         };
         let name = format!("{} · {origin}", browser.name);
         let mut profiles = Vec::new();
+        let labels = names(root, browser.key == "firefox");
         for entry in entries.flatten() {
             let Ok(label) = entry.file_name().into_string() else {
                 continue;
@@ -361,12 +405,14 @@ impl Discovery {
         if profiles.is_empty() {
             return;
         }
+        profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        for (folder, _) in &mut profiles {
+            *folder = labels.get(folder).cloned().unwrap_or_default();
+        }
         if let Some(source) = self.sources.iter_mut().find(|s| s.name == name) {
             profiles.retain(|p| !source.profiles.iter().any(|other| other.1 == p.1));
             source.profiles.extend(profiles);
-            source.profiles.sort_by(|a, b| a.0.cmp(&b.0));
         } else {
-            profiles.sort_by(|a, b| a.0.cmp(&b.0));
             self.sources.push(Source { name, profiles });
         }
     }
@@ -388,6 +434,34 @@ mod tests {
             fs::write(path.join("prefs.js"), "").unwrap();
         }
         path
+    }
+
+    #[test]
+    fn uses_only_friendly_profile_names_and_keeps_real_paths() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let firefox = profile(base, &BROWSERS[0]);
+        fs::write(
+            firefox.parent().unwrap().join("profiles.ini"),
+            "[Profile0]\nName=Кино\nPath=demo.default\n",
+        )
+        .unwrap();
+        let chrome = profile(base, &BROWSERS[1]);
+        fs::write(
+            chrome.parent().unwrap().join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Personal"}}}}"#,
+        )
+        .unwrap();
+        let mut found = Discovery::default();
+        for (index, (path, expected)) in [(firefox, "Кино"), (chrome, "Personal")]
+            .into_iter()
+            .enumerate()
+        {
+            found.add(&BROWSERS[index], "Local", path.parent().unwrap());
+            let (name, session) = &found.sources[index].profiles[0];
+            assert_eq!(name, expected);
+            assert!(matches!(session, Session::Browser {path:p,..} if p==&path));
+        }
     }
 
     #[test]

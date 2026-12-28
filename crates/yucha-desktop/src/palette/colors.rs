@@ -16,6 +16,8 @@ use yucha_core::config::Appearance;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub bg: Color32,
+    pub sidebar: Color32,
+    pub button: Color32,
     pub surface: Color32,
     pub raised: Color32,
     pub border: Color32,
@@ -25,6 +27,7 @@ pub struct Palette {
     pub on_accent: Color32,
     pub secondary: Color32,
     pub dark: bool,
+    pub rose: bool,
 }
 
 fn color(c: Rgb) -> Color32 {
@@ -32,8 +35,24 @@ fn color(c: Rgb) -> Color32 {
 }
 
 impl Palette {
+    pub fn accent_text(self) -> Color32 {
+        if self.rose {
+            self.secondary
+        } else {
+            self.accent
+        }
+    }
+
     pub(super) fn standard(appearance: &Appearance, dark: bool) -> Self {
         let tone = |light, night| color(Rgb::from_u32(if dark { night } else { light }));
+        let rose = matches!(appearance.theme.as_str(), "rose-black" | "rose-white");
+        let base = |light, night, white, black| {
+            if rose {
+                tone(white, black)
+            } else {
+                tone(light, night)
+            }
+        };
         // Adapt only the built-in swatches. Keep manually chosen colors unchanged.
         let swatch = |value: &str, default: &str, fallback| {
             if value.eq_ignore_ascii_case(default) {
@@ -45,18 +64,21 @@ impl Palette {
         let accent = swatch(
             &appearance.accent_color,
             "#9A3A52",
-            tone(0x91354e, 0xfa91ad),
+            base(0x91354e, 0xfa91ad, 0xf3a4a1, 0x764543),
         );
         let linear = egui::Rgba::from(accent);
         let y = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
         Self {
             dark,
-            bg: tone(0xe6e2dc, 0x101118),
-            surface: tone(0xedeae4, 0x191a23),
-            raised: tone(0xf5f2ec, 0x292929),
-            border: tone(0xd3ccc2, 0x3e3e3e),
-            text: tone(0x28231f, 0xf6f5fa),
-            muted: tone(0x625a54, 0xb4b5c3),
+            rose,
+            bg: base(0xe6e2dc, 0x141414, 0xfff8f7, 0x130c0c),
+            surface: base(0xedeae4, 0x202020, 0xfee9e8, 0x211716),
+            sidebar: base(0xedeae4, 0x202020, 0xfff0ef, 0x1a1111),
+            raised: base(0xf5f2ec, 0x292929, 0xf9e3e2, 0x281d1c),
+            button: base(0xf5f2ec, 0x292929, 0xffdad8, 0x503433),
+            border: base(0xd3ccc2, 0x424242, 0xc3adab, 0x544443),
+            text: base(0x28231f, 0xf6f6f6, 0x3e2f2e, 0xf8e0de),
+            muted: base(0x625a54, 0xb8b8b8, 0x6d5b5a, 0xbca6a5),
             accent,
             on_accent: if !dark && y < 0.16 {
                 Color32::from_rgb(255, 250, 243)
@@ -68,7 +90,7 @@ impl Palette {
             secondary: swatch(
                 &appearance.accent_color2,
                 "#1F6A8A",
-                tone(0x785528, 0xe7bd8e),
+                base(0x785528, 0xe7bd8e, 0x8c4d4b, 0xf8b6b3),
             ),
         }
     }
@@ -79,6 +101,9 @@ impl Palette {
         if !s.is_dark {
             return Self {
                 dark: false,
+                rose: false,
+                sidebar: color(s.neutral_palette.tone(92)),
+                button: color(s.neutral_palette.tone(95)),
                 bg: color(s.neutral_palette.tone(90)),
                 surface: color(s.neutral_palette.tone(92)),
                 raised: color(s.neutral_palette.tone(95)),
@@ -92,6 +117,9 @@ impl Palette {
         }
         Self {
             dark: true,
+            rose: false,
+            sidebar: color(s.surface_container()),
+            button: color(s.surface_container_highest()),
             bg: color(s.surface()),
             surface: color(s.surface_container()),
             raised: color(s.surface_container_highest()),

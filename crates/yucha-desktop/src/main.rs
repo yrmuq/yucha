@@ -7,6 +7,7 @@ mod bar;
 mod chrome;
 mod corners;
 mod desktop;
+mod diagnostics;
 mod drop_files;
 mod engine;
 mod icons;
@@ -122,9 +123,9 @@ fn main() -> std::process::ExitCode {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
+    Logs,
     Media,
     Image,
-    BrowserImage,
 }
 
 struct Picker {
@@ -135,6 +136,7 @@ struct Picker {
 struct App {
     motion: motion::Motion,
     desktop: desktop::Desktop,
+    diagnostics: diagnostics::Diagnostics,
     video: videos::Video,
     services: services::Services,
     instance: instance::Instance,
@@ -179,7 +181,12 @@ impl App {
             [icon.width() as usize, icon.height() as usize],
             icon.as_raw(),
         );
+        let logo = ctx.load_texture("yucha", texture, Default::default());
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("about-logo"), logo.id()));
+        let mut diagnostics = diagnostics::Diagnostics::default();
+        diagnostics.enable(a.debug_mode);
         let mut app = Self {
+            diagnostics,
             motion: motion::Motion::default(),
             desktop: desktop::Desktop::default(),
             video: videos::Video::new(ctx),
@@ -196,7 +203,7 @@ impl App {
             joining: join::Joining::default(),
             queue: Playlist::default(),
             store,
-            logo: ctx.load_texture("yucha", texture, Default::default()),
+            logo,
             picker: None,
             chat: String::new(),
             panel: false,
@@ -244,7 +251,7 @@ impl App {
             .tr(match kind {
                 Pick::Image => 9102,
                 Pick::Media => 9135,
-                Pick::BrowserImage => 9341,
+                Pick::Logs => 198,
             })
             .into_owned();
         let ctx = ctx.clone();
@@ -252,12 +259,8 @@ impl App {
             .name("file-dialog".into())
             .spawn(move || {
                 let dialog = rfd::FileDialog::new().set_title(&title);
-                let files = if kind == Pick::BrowserImage {
-                    dialog
-                        .add_filter("AppImage", &["AppImage", "appimage"])
-                        .pick_file()
-                        .into_iter()
-                        .collect()
+                let files = if kind == Pick::Logs {
+                    dialog.pick_folder().into_iter().collect()
                 } else if kind == Pick::Image {
                     dialog
                         .add_filter(&title, &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
@@ -291,9 +294,15 @@ impl App {
                 Ok(picked) => {
                     let kind = picker.kind;
                     self.picker = None;
-                    if kind == Pick::BrowserImage {
-                        if let Some(file) = picked.first() {
-                            self.services.browser_image(ctx, file);
+                    if kind == Pick::Logs {
+                        if let Some(dir) = picked.first()
+                            && self.store.data().appearance.debug_mode
+                        {
+                            let text = match self.diagnostics.export(dir) {
+                                Ok(file) => self.lang.trf(199, &[&file.to_string_lossy()]),
+                                Err(_) => format!("{} · YUCHA-200", self.lang.tr(9518)),
+                            };
+                            self.services.message(text);
                         }
                         return;
                     }
@@ -371,6 +380,7 @@ impl App {
             playback::Error::InvalidFile | playback::Error::Playback => 9107,
             playback::Error::Command => 9108,
         };
+        self.diagnostics.record("player error", Some(code));
         if code != 9108 {
             self.queue.load_failed();
             self.session.send(Command::Media(None), &self.lang);
@@ -459,13 +469,17 @@ impl App {
                     continue;
                 }
                 playback::Event::Loaded => {
+                    self.diagnostics.record("media loaded", None);
                     self.session.send(Command::Media(self.media()), &self.lang);
                     if let Err(e) = self.player.subtitles(&self.store.data().appearance) {
                         self.player_error(e);
                     }
                     false
                 }
-                playback::Event::Ended => true,
+                playback::Event::Ended => {
+                    self.diagnostics.record("media ended", None);
+                    true
+                }
             };
             self.eof = ended;
             if let Some(item) = self.queue.current() {
@@ -489,6 +503,7 @@ impl App {
             let Some(event) = self.session.client.as_ref().and_then(|c| c.try_recv().ok()) else {
                 break;
             };
+            self.diagnostics.room(&event);
             self.observe_join(&event);
             if let Event::Chat { ref user, ref text } = event
                 && user != &self.session.name
@@ -503,6 +518,11 @@ impl App {
                     {
                         self.apply(action);
                     }
+                }
+                Event::Nudge(user) => {
+                    let body = self.lang.tr(9501).into_owned();
+                    self.desktop.attention(&user, &body);
+                    self.session.say(&user, body, "info");
                 }
                 Event::Shared { ref user, ref url } => {
                     if video_url(url).is_some() {
@@ -650,6 +670,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.diagnostics
+            .enable(self.store.data().appearance.debug_mode);
         self.file_events(&ctx, frame);
         self.events(&ctx);
         self.poll_join(&ctx);
@@ -684,6 +706,13 @@ impl eframe::App for App {
             &self.session,
             self.joining.is_open(),
         ) {
+            Some(DialogAction::Logs) => {
+                if self.store.data().appearance.debug_mode {
+                    self.pick(&ctx, Pick::Logs);
+                } else {
+                    self.services.message(self.lang.tr(9517).into_owned());
+                }
+            }
             Some(DialogAction::PickImage) => self.choose(&ctx, true),
             Some(DialogAction::Save(draft)) => self.save_settings(*draft),
             Some(DialogAction::Room(choice)) => self.room_choice(choice),

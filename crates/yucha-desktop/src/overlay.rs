@@ -14,7 +14,7 @@ use yucha_core::playlist::Repeat;
 
 pub fn person(c: Palette, name: &str, me: &str) -> C {
     if name == me {
-        return c.accent;
+        return c.accent_text();
     }
     let green = if c.dark {
         C::from_rgb(154, 227, 208)
@@ -30,6 +30,18 @@ pub fn person(c: Palette, name: &str, me: &str) -> C {
         c.secondary
     } else {
         green
+    }
+}
+
+pub fn connection_color(connected: bool, connecting: bool, dark: bool) -> C {
+    if connecting && !connected {
+        if dark {
+            C::from_rgb(255, 158, 53)
+        } else {
+            C::from_rgb(190, 85, 0)
+        }
+    } else {
+        ready_color(connected, dark)
     }
 }
 
@@ -186,9 +198,10 @@ impl App {
                 .size()
                 .x
                 .ceil()
+                + 1.
         };
         const PAD: f32 = 14.;
-        const MARK: f32 = 28.;
+        const MARK: f32 = 36.;
         let mut name_width = 0f32;
         let mut label_width = 0f32;
         for (user, status, _) in files.iter().chain(&readiness) {
@@ -198,7 +211,8 @@ impl App {
         let w = (name_width + label_width + MARK + 2. * PAD).min(left_width);
         let space = w - 2. * PAD - MARK;
         // Both cards share the same columns, including when long names are elided.
-        let name_right = left + PAD + (space - label_width).max(42f32.min(space * 0.5));
+        let name_right =
+            left + PAD + (space - label_width).max(name_width.min(42.).min(space * 0.5));
         for rows in [files, readiness] {
             if rows.is_empty() || space < 1. {
                 continue;

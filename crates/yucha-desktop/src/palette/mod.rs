@@ -42,8 +42,8 @@ struct State {
 impl State {
     fn palette(self, appearance: &Appearance, system: Option<egui::Theme>) -> Palette {
         let dark = match appearance.theme.as_str() {
-            "light" => false,
-            "dark" => true,
+            "light" | "rose-white" => false,
+            "dark" | "rose-black" => true,
             _ => self.dark.unwrap_or(system != Some(egui::Theme::Light)),
         };
         match self.material {
@@ -91,7 +91,7 @@ impl ThemeWatcher {
         let image = appearance
             .material_you
             .then_some(appearance.material_image.as_str());
-        let follow_system = !matches!(appearance.theme.as_str(), "light" | "dark");
+        let follow_system = appearance.theme == "auto";
         if self
             .request
             .as_ref()

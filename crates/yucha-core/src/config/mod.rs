@@ -177,7 +177,11 @@ impl Appearance {
     fn from_fields(mut fields: Fields) -> Self {
         let theme = match fields.remove("theme") {
             None => "auto".into(),
-            value => choice(value, &["auto", "dark", "light"], "dark"),
+            value => choice(
+                value,
+                &["auto", "dark", "light", "rose-black", "rose-white"],
+                "dark",
+            ),
         };
         let quality = fields
             .remove("youtubeQuality")
@@ -222,6 +226,7 @@ impl Appearance {
 
     pub fn reset_dev(&mut self) {
         self.dev.clear();
+        self.debug_mode = false;
         self.fastforward_on_desync = true;
         self.slow_on_desync = true;
     }

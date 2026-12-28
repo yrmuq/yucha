@@ -48,6 +48,29 @@ fn managed_room_password_never_leaks_into_public_room_or_hello() {
 }
 
 #[test]
+fn nudges_require_explicit_server_and_peer_support() {
+    for supported in [false, true] {
+        let mut s = joined(
+            "1.7.7",
+            if supported {
+                json!({"yuchaNudge":true})
+            } else {
+                json!({})
+            },
+        );
+        s.receive(json!({"List":{"r":{"B":{"features":{"yuchaNudge":true}},"C":{}}}}))
+            .unwrap();
+        s.events.clear();
+        s.command(Command::Nudge("C".into()));
+        assert!(s.outgoing.is_empty());
+        s.command(Command::Nudge("B".into()));
+        s.receive(json!({"YuchaNudge":"B"})).unwrap();
+        assert_eq!(s.outgoing.len(), usize::from(supported));
+        assert_eq!(s.events.len(), usize::from(supported));
+    }
+}
+
+#[test]
 fn old_servers_negotiate_only_supported_features() {
     let mut legacy = joined("1.2.255", json!({}));
     legacy.command(Command::Chat("hello".into()));
