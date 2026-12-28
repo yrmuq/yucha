@@ -206,14 +206,23 @@ impl Playlist {
         Action::Restart
     }
 
+    fn next_index(&self) -> Option<usize> {
+        let current = self.current?;
+        match self.repeat {
+            Repeat::One => Some(current),
+            Repeat::All => Some((current + 1) % self.entries.len()),
+            Repeat::Off => (current + 1 < self.entries.len()).then_some(current + 1),
+        }
+    }
+
+    pub fn upcoming(&self) -> Option<&Entry> {
+        let next = self.next_index()?;
+        (next != self.current?).then(|| &self.entries[next])
+    }
+
     fn advance(&mut self, autoplay: bool) -> Option<Action> {
         let current = self.current?;
-        let next = match self.repeat {
-            Repeat::One => current,
-            Repeat::All => (current + 1) % self.entries.len(),
-            Repeat::Off if current + 1 == self.entries.len() => return None,
-            Repeat::Off => current + 1,
-        };
+        let next = self.next_index()?;
         if next == current {
             return Some(self.restart());
         }

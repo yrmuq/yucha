@@ -38,7 +38,7 @@ pub(super) struct Formats {
 }
 
 impl Formats {
-    fn new(title: String, fallback: bool) -> Self {
+    pub(super) fn new(title: String, fallback: bool) -> Self {
         Self {
             title: title
                 .chars()
@@ -89,7 +89,7 @@ impl Formats {
             .ok_or(Error::Unavailable)
     }
 
-    pub async fn open(&self, client: &Client, height: u16) -> Result<Stream, Error> {
+    pub async fn open(&self, client: &Client, height: u16, prepare: bool) -> Result<Stream, Error> {
         let video = self.pick(height)?;
         let mut qualities: Vec<_> = self
             .video
@@ -99,16 +99,16 @@ impl Formats {
             .collect();
         qualities.sort_unstable_by(|a, b| b.cmp(a));
         qualities.dedup();
-        let relay = relay::start(
-            client,
-            &video.track,
-            if video.muxed {
-                None
-            } else {
-                self.audio.first()
-            },
-        )
-        .await?;
+        let audio = if video.muxed {
+            None
+        } else {
+            self.audio.first()
+        };
+        let relay = if prepare {
+            relay::start_checked(client, &video.track, audio).await?
+        } else {
+            relay::start(client, &video.track, audio).await?
+        };
         Ok(Stream {
             title: self.title.clone(),
             height: video.height,
@@ -147,7 +147,7 @@ pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
             if video.drm_track_type.is_some() || !video.drm_systems.is_empty() {
                 continue;
             }
-            if let Some(track) = Track::new(&video.url, headers.clone()) {
+            if let Some(track) = Track::new(&video.url, headers.clone(), video.size) {
                 formats.video(
                     track,
                     video.height as u16,
@@ -166,7 +166,7 @@ pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
         if audio.drm_track_type.is_some() || !audio.drm_systems.is_empty() {
             continue;
         }
-        if let Some(track) = Track::new(&audio.url, headers.clone()) {
+        if let Some(track) = Track::new(&audio.url, headers.clone(), Some(audio.size)) {
             formats.audio.push(track);
         }
     }
@@ -192,7 +192,11 @@ fn parse(data: &[u8]) -> Result<Formats, Error> {
                 headers.insert(key, value);
             }
         }
-        let Some(track) = Track::new(row["url"].as_str().unwrap_or(""), headers) else {
+        let Some(track) = Track::new(
+            row["url"].as_str().unwrap_or(""),
+            headers,
+            row["filesize"].as_u64(),
+        ) else {
             continue;
         };
         let vcodec = row["vcodec"].as_str().unwrap_or("none");
@@ -304,6 +308,9 @@ fn player_command(request: &Request) -> Result<(Command, Option<NamedTempFile>),
     let mut cmd = yt_dlp()?;
     cmd.stdout(Stdio::piped()).args([
         "--no-playlist",
+        // Only direct HTTPS tracks are accepted by parse().
+        "--extractor-args",
+        "youtube:skip=hls,dash",
         "--js-runtimes",
         "node",
         "--socket-timeout",

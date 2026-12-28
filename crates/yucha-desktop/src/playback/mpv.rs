@@ -166,6 +166,8 @@ impl Client {
         }
         // SAFETY: only called once, after setting all options.
         ok(unsafe { (lib.mpv_initialize)(self.handle) })?;
+        // The software renderer needs frames in RAM. mpv falls back to CPU decoding if needed.
+        let _ = self.set("hwdec", "auto-copy");
         for (id, name) in PROPERTIES.iter().enumerate() {
             // MPV_FORMAT_NONE only signals changes. Read the latest value on demand.
             ok(unsafe {

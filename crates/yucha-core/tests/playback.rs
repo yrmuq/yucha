@@ -101,6 +101,29 @@ fn moving_and_removing_items_keeps_the_correct_selection() {
 }
 
 #[test]
+fn upcoming_follows_reordering_and_repeat_without_selecting_anything() {
+    let mut list = Playlist::default();
+    assert!(list.upcoming().is_none());
+    list.add(["a", "b", "c"]);
+    assert_eq!(list.upcoming().unwrap().path, "b");
+    list.move_before(2, 1);
+    assert_eq!(list.upcoming().unwrap().path, "c");
+    assert_eq!(list.current().unwrap().path, "a");
+    list.cycle_repeat();
+    assert!(list.upcoming().is_none());
+    list.select(2);
+    list.cycle_repeat();
+    assert_eq!(list.upcoming().unwrap().path, "a");
+    list.cycle_repeat();
+    assert!(list.upcoming().is_none());
+    list.remove(1);
+    list.remove(0);
+    list.cycle_repeat();
+    list.cycle_repeat();
+    assert!(list.upcoming().is_none());
+}
+
+#[test]
 fn advance_and_repeat_ignore_duplicate_eof_and_stale_file_events() {
     let mut list = Playlist::default();
     list.add(["a", "b", "c"]);

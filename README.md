@@ -31,6 +31,8 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
 - Share YouTube links in a room, chat, signal readiness, and synchronize playback.
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
+- Yucha prioritizes the new position after a seek. Once playback has enough data, it prepares the next YouTube video without signing in. Yucha can reuse recently resolved links for up to 30 minutes.
+- The player uses hardware decoding when supported and switches to software if needed.
 - Choose a local browser profile for YouTube playback when a video needs a signed-in session.
 - RustyPipe opens YouTube videos directly. If opening fails, a track stops downloading or playback keeps waiting for data, yucha tries an external `yt-dlp` if available. During playback it keeps the current quality, position and pause state. Neither package includes Python or yt-dlp.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.

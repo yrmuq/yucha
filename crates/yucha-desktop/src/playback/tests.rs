@@ -63,6 +63,10 @@ fn playback() {
     wait(&mut player, |p, seen| {
         seen.contains(&Event::Loaded) && p.frame().is_some()
     });
+    assert_eq!(
+        player.client().unwrap().get("hwdec").as_deref(),
+        Some("auto-copy")
+    );
     assert!(player.paused);
     assert!(
         player
@@ -98,6 +102,24 @@ fn playback() {
         assert!(next.available());
         drop(next);
     }
+}
+
+#[test]
+fn recovery_requires_six_seconds_without_buffer_progress() {
+    let mut buffer = Buffering::default();
+    let start = Instant::now();
+    let mut sample = |seconds, fill| {
+        buffer.update(start + Duration::from_secs(seconds), fill);
+        buffer.stalled
+    };
+    assert!(!sample(0, Some(0)));
+    assert!(!sample(5, Some(0)));
+    assert!(!sample(6, Some(35)));
+    assert!(!sample(11, Some(35)));
+    assert!(sample(12, Some(35)));
+    assert!(!sample(13, Some(65)));
+    assert!(!sample(14, None));
+    assert!(!sample(25, Some(65)));
 }
 
 #[test]

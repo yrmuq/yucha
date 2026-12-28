@@ -11,6 +11,7 @@
 - Open the first added playlist item paused. Later additions, including links shared by room participants, must leave current playback unchanged.
 - YouTube browser access is opt-in. Remember the selected local profile for fallback playback. Keep it separate from room data and avoid copying browser cookies into the app. Older file sessions remain usable until removed.
 - Stream YouTube data as it arrives and resume at the first missing byte after a short interruption so a slow request cannot hold back already downloaded data.
+- Give seeks priority over speculative downloads to avoid waiting on abandoned ranges. Prepare only the next playlist item when playback has enough data, without opening a browser session. Keep cached sources separate by proxy and profile.
 - Recover a failed YouTube source once at the current quality, position and pause state to avoid restarting the video or advancing the room playlist.
 - Apply system proxy settings only to YouTube and update checks when the app proxy is off. Keep the local media connection on loopback.
 - If an enabled proxy fails, block YouTube and update requests to avoid silently switching to a direct connection. Apply this to Syncplay only when room traffic is routed through that proxy.

@@ -6,7 +6,7 @@ use super::{
     youtube::{Error, Resolver, browser::Session},
 };
 use egui::Context;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use syncplay_client::Command;
 
 pub struct Video {
@@ -17,6 +17,7 @@ pub struct Video {
     switching: bool,
     notified: bool,
     recovering: bool,
+    check_next: Instant,
 }
 
 impl Video {
@@ -29,6 +30,7 @@ impl Video {
             switching: false,
             notified: false,
             recovering: false,
+            check_next: Instant::now(),
         }
     }
 
@@ -136,14 +138,54 @@ impl App {
         self.session.warn(&self.lang, id);
     }
 
+    fn prepare_next_video(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        let Some(next) = self
+            .queue
+            .upcoming()
+            .filter(|e| e.path.starts_with("https://"))
+        else {
+            self.video.resolver.cancel_preparation();
+            return;
+        };
+        if now < self.video.check_next {
+            ctx.request_repaint_after(self.video.check_next - now);
+            return;
+        }
+        self.video.check_next = now + Duration::from_secs(1);
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if !self.player.loaded || self.services.starting(false) {
+            self.video.resolver.cancel_preparation();
+            return;
+        }
+        let Ok(route) = self.services.proxy(false) else {
+            self.video.resolver.cancel_preparation();
+            return;
+        };
+        if self.player.youtube_source().is_some()
+            && !self.player.buffered_ranges().iter().any(|&(start, end)| {
+                start <= self.player.position + 0.1
+                    && (end >= self.player.position + 10. || end >= self.player.duration - 0.5)
+            })
+        {
+            self.video.resolver.defer_preparation();
+            return;
+        }
+        let height = self.store.data().appearance.youtube_quality;
+        if let Ok(Some(title)) = self.video.resolver.prepare_next(&next.path, height, route) {
+            self.queue.rename_video(&next.path.clone(), &title);
+        }
+    }
+
     pub fn poll_video(&mut self, ctx: &Context) {
         if !self.video_busy() {
+            self.prepare_next_video(ctx);
             let Some(stream) = self.player.youtube_source() else {
                 return;
             };
             ctx.request_repaint_after(Duration::from_millis(500));
             if stream.failed() || self.player.waiting_for_video() {
-                if !stream.fallback && !self.video.recovering {
+                if !self.video.recovering {
                     self.video.recovering = true;
                     self.request_video(stream.height, self.player.paused, true);
                 } else if stream.failed() {

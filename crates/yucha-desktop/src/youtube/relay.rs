@@ -11,31 +11,47 @@ use reqwest::{
 };
 use std::{
     collections::VecDeque,
+    future::{Future, poll_fn},
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{Notify, watch},
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use url::Url;
 
 const BLOCK: u64 = 1024 * 1024;
+const CACHE_BLOCKS: usize = 64;
+const STALL: Duration = Duration::from_secs(5);
+const MIN_RATE: u64 = 8192;
+const RETRIES_MS: [u64; 4] = [0, 100, 300, 700];
+
+fn budget(total: u64, audio: bool) -> (usize, usize) {
+    if total <= 25 * BLOCK {
+        (if audio { 2 } else { 3 }, 4)
+    } else {
+        (3, 8)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Track {
     url: Url,
     headers: HeaderMap,
+    length: Option<u64>,
 }
 
 impl Track {
-    pub fn new(url: &str, headers: HeaderMap) -> Option<Self> {
+    pub fn new(url: &str, headers: HeaderMap, length: Option<u64>) -> Option<Self> {
         let url = Url::parse(url).ok()?;
         (url.scheme() == "https"
             && url.host_str()?.ends_with(".googlevideo.com")
@@ -43,7 +59,11 @@ impl Track {
             && url.password().is_none()
             && url.port().is_none()
             && url.path() == "/videoplayback")
-            .then_some(Self { url, headers })
+            .then_some(Self {
+                url,
+                headers,
+                length: length.filter(|&n| n > 0),
+            })
     }
 
     async fn download(
@@ -51,26 +71,26 @@ impl Track {
         client: &Client,
         size: &OnceLock<u64>,
         start: u64,
+        mut end: u64,
         data: &watch::Sender<Progress>,
     ) -> Result<(), Error> {
-        let mut end = start.saturating_add(BLOCK - 1);
         if let Some(total) = size.get() {
             end = end.min(total - 1);
         }
-        let mut offset = start;
-        for delay in [0, 100, 300, 700] {
+        let mut offset = start + data.borrow().bytes.len() as u64;
+        for delay in RETRIES_MS {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
-            let response = client
+            let request = client
                 .get(self.url.clone())
                 .headers(self.headers.clone())
                 .header(RANGE, format!("bytes={offset}-{end}"))
                 .header(ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-            let Ok(mut response) = response else { continue };
+                .send();
+            let Ok(Ok(mut response)) = timeout(Duration::from_secs(10), request).await else {
+                continue;
+            };
             let status = response.status();
             if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
                 continue;
@@ -94,12 +114,9 @@ impl Track {
             if range != format!("bytes {offset}-{end}/{total}") {
                 return Err(Error::Playback);
             }
-            if start == offset {
-                data.send_modify(|progress| {
-                    progress.bytes.reserve_exact((end - start + 1) as usize)
-                });
-            }
-            while let Ok(Some(bytes)) = response.chunk().await {
+            data.send_modify(|p| p.bytes.reserve_exact((end - offset + 1) as usize));
+            let mut checkpoint = (Instant::now(), offset);
+            while let Ok(Ok(Some(bytes))) = timeout(STALL, response.chunk()).await {
                 if bytes.len() as u64 > end - offset + 1 {
                     return Err(Error::Playback);
                 }
@@ -108,25 +125,62 @@ impl Track {
                 if offset > end {
                     return Ok(());
                 }
+                let elapsed = checkpoint.0.elapsed();
+                if elapsed >= STALL {
+                    if offset - checkpoint.1 < MIN_RATE * elapsed.as_secs() {
+                        break;
+                    }
+                    checkpoint = (Instant::now(), offset);
+                }
             }
         }
         Err(Error::Playback)
     }
 
-    async fn prepare(&self, client: &Client, audio: bool) -> Result<Media, Error> {
-        let media = Media {
-            origin: self.clone(),
-            size: Arc::default(),
-            cache: Mutex::default(),
-            slots: Arc::new(Semaphore::new(if audio { 2 } else { 3 })),
-            capacity: if audio { 8 } else { 64 },
-            ahead: if audio { 2 } else { 8 },
+    async fn prepare(
+        &self,
+        client: &Client,
+        audio: bool,
+        check_next: bool,
+    ) -> Result<Media, Error> {
+        let shared = Arc::new(Scheduler::default());
+        let mut progress = shared.prime(0);
+        let last_block = |total: u64| {
+            let count = if check_next {
+                2
+            } else {
+                budget(total, audio).0
+            };
+            (count as u64 - 1).min((total - 1) / BLOCK) * BLOCK
         };
-        let first = media.window(client, 0, 0);
-        let mut progress = first.progress.clone();
-        let header = available(&mut progress, 7).await?;
-        if !header.bytes.starts_with(b"\x1aE\xdf\xa3") && header.bytes.get(4..8) != Some(b"ftyp") {
-            return Err(Error::Playback);
+        // Exact track sizes allow parallel startup. Every response must confirm the same size.
+        if let Some(total) = self.length {
+            shared.size.set(total).unwrap();
+            shared.prime(last_block(total));
+        }
+        let media = Media {
+            worker: tokio::spawn(shared.clone().run(self.clone(), client.clone(), audio)),
+            shared,
+        };
+        {
+            let header = available(&mut progress, 7).await?;
+            if !header.bytes.starts_with(b"\x1aE\xdf\xa3")
+                && header.bytes.get(4..8) != Some(b"ftyp")
+            {
+                return Err(Error::Playback);
+            }
+        }
+        let total = *media.shared.size.get().ok_or(Error::Playback)?;
+        let last = last_block(total);
+        let mut next = media.shared.prime(last);
+        if check_next {
+            // Do not publish a prepared source before both ranges finish.
+            let complete = async |progress: &mut watch::Receiver<Progress>, pos: u64| {
+                let end = (total - pos).min(BLOCK) as usize;
+                drop(available(progress, end - 1).await?);
+                Ok::<_, Error>(())
+            };
+            tokio::try_join!(complete(&mut progress, 0), complete(&mut next, last))?;
         }
         Ok(media)
     }
@@ -152,112 +206,220 @@ async fn available(
     Ok(state)
 }
 
+#[derive(Clone)]
 struct Block {
     start: u64,
-    progress: watch::Receiver<Progress>,
-    handle: JoinHandle<()>,
+    data: watch::Sender<Progress>,
 }
 
-impl Drop for Block {
+#[derive(Default)]
+struct Cache {
+    blocks: VecDeque<Block>,
+    readers: Vec<(u64, u64)>,
+    warm: u64,
+}
+
+impl Cache {
+    fn block(&mut self, start: u64) -> Block {
+        let block = self
+            .blocks
+            .iter()
+            .position(|b| b.start == start)
+            .and_then(|i| self.blocks.remove(i))
+            .unwrap_or_else(|| Block {
+                start,
+                data: watch::channel(Progress::default()).0,
+            });
+        if self.blocks.len() == CACHE_BLOCKS {
+            // At most twelve clients can have a block pinned.
+            if let Some(i) = self
+                .blocks
+                .iter()
+                .position(|b| !self.readers.iter().any(|&(s, _)| s == b.start))
+            {
+                self.blocks.remove(i);
+            }
+        }
+        self.blocks.push_back(block.clone());
+        block
+    }
+
+    fn plan(&mut self, total: u64, audio: bool) -> Vec<(Block, u64)> {
+        let (parallel, ahead) = budget(total, audio);
+        let mut candidates: Vec<_> = self.readers.iter().rev().copied().collect();
+        candidates.extend(
+            (0..self.warm)
+                .step_by(BLOCK as usize)
+                .map(|pos| (pos, total - 1)),
+        );
+        for &(start, end) in self.readers.iter().rev() {
+            candidates.extend(
+                (start..=end)
+                    .step_by(BLOCK as usize)
+                    .skip(1)
+                    .take(ahead)
+                    .map(|pos| (pos, end)),
+            );
+        }
+        let mut jobs: Vec<(Block, u64)> = Vec::with_capacity(parallel);
+        for (start, end) in candidates {
+            if jobs.iter().any(|(b, _)| b.start == start) {
+                continue;
+            }
+            let block = self.block(start);
+            let last = end.min(start.saturating_add(BLOCK - 1));
+            let pending = {
+                let progress = block.data.borrow();
+                progress.failed.is_none() && progress.bytes.len() < (last - start + 1) as usize
+            };
+            if pending {
+                jobs.push((block, last));
+                if jobs.len() == parallel {
+                    break;
+                }
+            }
+        }
+        jobs
+    }
+}
+
+#[derive(Default)]
+struct Scheduler {
+    size: OnceLock<u64>,
+    cache: Mutex<Cache>,
+    changed: Notify,
+}
+
+type Download<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+impl Scheduler {
+    async fn run(self: Arc<Self>, track: Track, client: Client, audio: bool) {
+        let mut active: Vec<(watch::Sender<Progress>, Download<'_>)> = Vec::new();
+        loop {
+            let total = self.size.get().copied().unwrap_or(BLOCK);
+            let plan = self.cache.lock().unwrap().plan(total, audio);
+            // Dropping a speculative request frees its slot while the cache retains its bytes.
+            active.retain(|(data, _)| plan.iter().any(|(b, _)| b.data.same_channel(data)));
+            for (block, end) in plan {
+                if active
+                    .iter()
+                    .any(|(data, _)| data.same_channel(&block.data))
+                {
+                    continue;
+                }
+                let (track, client, size) = (&track, &client, &self.size);
+                active.push((
+                    block.data.clone(),
+                    Box::pin(async move {
+                        if let Err(e) = track
+                            .download(client, size, block.start, end, &block.data)
+                            .await
+                        {
+                            block.data.send_modify(|p| p.failed = Some(e));
+                        }
+                    }),
+                ));
+            }
+            let finished = poll_fn(|cx| {
+                for (i, (_, task)) in active.iter_mut().enumerate() {
+                    if task.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(i);
+                    }
+                }
+                Poll::Pending
+            });
+            tokio::select! {
+                _ = self.changed.notified() => (),
+                i = finished => drop(active.swap_remove(i)),
+            }
+        }
+    }
+
+    fn prime(&self, start: u64) -> watch::Receiver<Progress> {
+        let mut cache = self.cache.lock().unwrap();
+        cache.warm = start + BLOCK;
+        let progress = cache.block(start).data.subscribe();
+        self.changed.notify_one();
+        progress
+    }
+
+    fn window(&self, offset: u64, end: u64) -> Reader<'_> {
+        let mut cache = self.cache.lock().unwrap();
+        let mut start = offset / BLOCK * BLOCK;
+        // A short probe should not wait for the preceding bytes of a cold block.
+        if offset > start
+            && end - offset < BLOCK / 4
+            && !cache.blocks.iter().filter(|b| b.start == start).any(|b| {
+                let state = b.data.borrow();
+                state.failed.is_some() || state.bytes.len() as u64 > offset - start
+            })
+        {
+            start = offset;
+        }
+        let progress = cache.block(start).data.subscribe();
+        cache.warm = 0;
+        cache.readers.push((start, end));
+        self.changed.notify_one();
+        Reader {
+            start,
+            end,
+            progress,
+            scheduler: self,
+        }
+    }
+}
+
+struct Reader<'a> {
+    start: u64,
+    end: u64,
+    progress: watch::Receiver<Progress>,
+    scheduler: &'a Scheduler,
+}
+
+impl Drop for Reader<'_> {
     fn drop(&mut self) {
-        self.handle.abort();
+        let mut cache = self.scheduler.cache.lock().unwrap();
+        if let Some(i) = cache
+            .readers
+            .iter()
+            .position(|&entry| entry == (self.start, self.end))
+        {
+            cache.readers.remove(i);
+        }
+        self.scheduler.changed.notify_one();
     }
 }
 
 struct Media {
-    origin: Track,
-    size: Arc<OnceLock<u64>>,
-    cache: Mutex<VecDeque<Arc<Block>>>,
-    slots: Arc<Semaphore>,
-    capacity: usize,
-    ahead: usize,
+    shared: Arc<Scheduler>,
+    worker: JoinHandle<()>,
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
 }
 
 impl Media {
-    fn fetch(&self, client: Client, start: u64) -> Arc<Block> {
-        let (sender, progress) = watch::channel(Progress::default());
-        let track = self.origin.clone();
-        let size = self.size.clone();
-        let slots = self.slots.clone();
-        let ready = slots.clone().try_acquire_owned().ok();
-        let handle = tokio::spawn(async move {
-            let _slot = match ready {
-                Some(permit) => permit,
-                None => slots
-                    .acquire_owned()
-                    .await
-                    .expect("media semaphore stays open"),
-            };
-            let result = timeout(
-                Duration::from_secs(30),
-                track.download(&client, &size, start, &sender),
-            )
-            .await
-            .unwrap_or(Err(Error::Timeout));
-            if let Err(e) = result {
-                sender.send_modify(|p| p.failed = Some(e));
-            }
-        });
-        Arc::new(Block {
-            start,
-            progress,
-            handle,
-        })
-    }
-
-    fn window(&self, client: &Client, offset: u64, end: u64) -> Arc<Block> {
-        let start = offset / BLOCK * BLOCK;
-        let mut cache = self.cache.lock().unwrap();
-        let last = end.min(start.saturating_add(self.ahead as u64 * BLOCK - 1));
-        // A short probe at the tail must not cancel the sequential reader.
-        if end - offset >= BLOCK {
-            cache.retain(|b| {
-                b.handle.is_finished()
-                    || Arc::strong_count(b) > 1
-                    || (start..=last).contains(&b.start)
-            });
-        }
-        let idx = cache.iter().position(|b| b.start == start);
-        if idx.is_none()
-            && offset > start
-            && end - offset < BLOCK / 4
-            && self.size.get().is_some_and(|&n| end == n - 1)
-        {
-            return self.fetch(client.clone(), offset);
-        }
-        let current = idx
-            .and_then(|i| cache.remove(i))
-            .unwrap_or_else(|| self.fetch(client.clone(), start));
-        cache.push_back(current.clone());
-        for pos in (start..=last).step_by(BLOCK as usize).skip(1) {
-            if !cache.iter().any(|b| b.start == pos) {
-                cache.push_back(self.fetch(client.clone(), pos));
-            }
-        }
-        while cache.len() > self.capacity {
-            cache.pop_front();
-        }
-        current
-    }
-
     async fn send(
         &self,
-        client: &Client,
-        socket: &mut TcpStream,
+        socket: &mut tokio::net::tcp::WriteHalf<'_>,
         mut offset: u64,
         end: u64,
         failed: &AtomicBool,
     ) -> Result<(), Error> {
-        while offset <= end {
-            let block = self.window(client, offset, end);
-            let mut progress = block.progress.clone();
+        let mut block = self.shared.window(offset, end);
+        loop {
             let last = end.min(block.start.saturating_add(BLOCK - 1));
             while offset <= last {
                 let from = (offset - block.start) as usize;
                 let bytes = {
-                    let state = available(&mut progress, from).await.inspect_err(|_| {
-                        failed.store(true, Ordering::Release);
-                    })?;
+                    let state = available(&mut block.progress, from)
+                        .await
+                        .inspect_err(|_| {
+                            failed.store(true, Ordering::Release);
+                        })?;
                     let stop = state
                         .bytes
                         .len()
@@ -268,12 +430,15 @@ impl Media {
                 write(socket, &bytes).await?;
                 offset += bytes.len() as u64;
             }
+            if offset > end {
+                return Ok(());
+            }
+            block = self.shared.window(offset, end);
         }
-        Ok(())
     }
 }
 
-async fn write(socket: &mut TcpStream, bytes: &[u8]) -> Result<(), Error> {
+async fn write(socket: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> Result<(), Error> {
     socket.write_all(bytes).await.map_err(|_| Error::Playback)
 }
 
@@ -294,9 +459,26 @@ pub(super) async fn start(
     video: &Track,
     audio: Option<&Track>,
 ) -> Result<Arc<Relay>, Error> {
-    let (video, audio) = tokio::try_join!(video.prepare(client, false), async {
+    serve(client, video, audio, false).await
+}
+
+pub(super) async fn start_checked(
+    client: &Client,
+    video: &Track,
+    audio: Option<&Track>,
+) -> Result<Arc<Relay>, Error> {
+    serve(client, video, audio, true).await
+}
+
+async fn serve(
+    client: &Client,
+    video: &Track,
+    audio: Option<&Track>,
+    check_next: bool,
+) -> Result<Arc<Relay>, Error> {
+    let (video, audio) = tokio::try_join!(video.prepare(client, false, check_next), async {
         match audio {
-            Some(audio) => audio.prepare(client, true).await.map(Some),
+            Some(audio) => audio.prepare(client, true, check_next).await.map(Some),
             None => Ok(None),
         }
     })?;
@@ -317,7 +499,6 @@ pub(super) async fn start(
     let failed = Arc::new(AtomicBool::new(false));
     let origin = Arc::new(Origin {
         failed: failed.clone(),
-        client: client.clone(),
         path,
         video,
         audio,
@@ -346,7 +527,6 @@ pub(super) async fn start(
 
 struct Origin {
     failed: Arc<AtomicBool>,
-    client: Client,
     path: String,
     video: Media,
     audio: Option<Media>,
@@ -401,7 +581,7 @@ impl Origin {
             .filter_map(|l| l.split_once(':'))
             .find(|(k, _)| k.eq_ignore_ascii_case("range"))
             .map(|(_, v)| v.trim());
-        let total = *media.size.get().ok_or(Error::Playback)?;
+        let total = *media.shared.size.get().ok_or(Error::Playback)?;
         let (start, end, status) = match range {
             None => (0, total - 1, "200 OK".to_owned()),
             Some(range) => {
@@ -420,11 +600,16 @@ impl Origin {
             end - start + 1
         );
         write(&mut socket, header.as_bytes()).await?;
-        if method == "GET"
-            && let Err(err) = media
-                .send(&self.client, &mut socket, start, end, &self.failed)
-                .await
-        {
+        if method == "HEAD" {
+            return Ok(());
+        }
+        let (mut reader, mut writer) = socket.split();
+        let result = tokio::select! {
+            biased;
+            _ = reader.read_u8() => return Ok(()),
+            result = media.send(&mut writer, start, end, &self.failed) => result,
+        };
+        if let Err(err) = result {
             if self.failed.load(Ordering::Acquire) {
                 // Hold the connection until the player replaces the source, to avoid a false EOF.
                 let _ = timeout(Duration::from_secs(75), socket.read_u8()).await;
@@ -448,11 +633,12 @@ mod tests {
                 .parse()
                 .unwrap(),
             headers: HeaderMap::new(),
+            length: None,
         };
         (track, server, Client::builder().no_proxy().build().unwrap())
     }
 
-    async fn request(server: &TcpListener, expected: &str) -> TcpStream {
+    async fn incoming(server: &TcpListener) -> (TcpStream, String) {
         let (mut socket, _) = timeout(Duration::from_secs(3), server.accept())
             .await
             .unwrap()
@@ -462,7 +648,17 @@ mod tests {
             buf.push(socket.read_u8().await.unwrap());
         }
         let message = String::from_utf8(buf).unwrap().to_ascii_lowercase();
-        assert!(message.contains(&format!("range: bytes={expected}\r\n")));
+        let range = message
+            .lines()
+            .find_map(|s| s.strip_prefix("range: bytes="))
+            .unwrap()
+            .to_string();
+        (socket, range)
+    }
+
+    async fn request(server: &TcpListener, expected: &str) -> TcpStream {
+        let (socket, range) = incoming(server).await;
+        assert_eq!(range, expected);
         socket
     }
 
@@ -559,7 +755,9 @@ mod tests {
             reply(&mut request(&server, "8-11").await, "8-11/13", 4, b"tail").await;
         });
         let (tx, rx) = watch::channel(Progress::default());
-        let result = track.download(&client, &OnceLock::new(), 0, &tx).await;
+        let result = track
+            .download(&client, &OnceLock::new(), 0, BLOCK - 1, &tx)
+            .await;
         assert_eq!(result, Err(Error::Playback));
         assert_eq!(rx.borrow().bytes, HEADER);
         upstream.await.unwrap();
@@ -571,21 +769,21 @@ mod tests {
         let upstream = tokio::spawn(async move {
             let mut first = request(&server, "0-1048575").await;
             reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
-            request(&server, "2097148-2097151")
+            request(&server, "1048576-2097151")
                 .await
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .await
                 .unwrap();
         });
         let relay = start(&client, &track, None).await.unwrap();
+        upstream.await.unwrap();
         assert!(!relay.failed.load(Ordering::Acquire));
         let mut response = client
             .get(&relay.source)
-            .header(RANGE, "bytes=2097148-")
+            .header(RANGE, "bytes=1048576-")
             .send()
             .await
             .unwrap();
-        upstream.await.unwrap();
         timeout(Duration::from_secs(2), async {
             while !relay.failed.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
@@ -606,6 +804,178 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn prefetch_respects_track_size_and_preserves_active_cache_entries() {
+        for (total, audio, slots, ahead) in [
+            (25 * BLOCK, true, 2, 4),
+            (25 * BLOCK, false, 3, 4),
+            (25 * BLOCK + 1, true, 3, 8),
+        ] {
+            let mut cache = Cache::default();
+            cache.readers.push((0, total - 1));
+            let first = cache.block(0);
+            assert_eq!(cache.plan(total, audio).len(), slots);
+            for _ in 0..=ahead {
+                for (block, _) in cache.plan(total, audio) {
+                    block
+                        .data
+                        .send_modify(|p| p.bytes.resize(BLOCK as usize, 0));
+                }
+            }
+            assert_eq!(cache.blocks.len(), ahead + 1);
+            for i in 1..=CACHE_BLOCKS as u64 {
+                cache.block(i * BLOCK);
+            }
+            assert_eq!(cache.blocks.len(), CACHE_BLOCKS);
+            assert!(cache.block(0).data.same_channel(&first.data));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_seek_preempts_prefetch_and_disconnect_releases_the_origin() {
+        let (track, server, client) = origin().await;
+        let serving = client.clone();
+        let relay = tokio::spawn(async move { start(&serving, &track, None).await.unwrap() });
+        let mut first = request(&server, "0-1048575").await;
+        reply(&mut first, "0-1048575/41943040", 1048576, HEADER).await;
+        let relay = relay.await.unwrap();
+        let (a, _) = incoming(&server).await;
+        let (b, _) = incoming(&server).await;
+        let mut playing = client.get(&relay.source).send().await.unwrap();
+        assert_eq!(playing.chunk().await.unwrap().unwrap().as_ref(), HEADER);
+        let seek = client
+            .get(&relay.source)
+            .header(RANGE, "bytes=33554432-33554435")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        let mut urgent = request(&server, "33554432-33554435").await;
+        reply(&mut urgent, "33554432-33554435/41943040", 4, b"seek").await;
+        assert_eq!(seek.bytes().await.unwrap().as_ref(), b"seek");
+        drop(playing);
+        timeout(Duration::from_secs(2), first.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        drop((a, b));
+        assert!(!relay.failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn reopening_after_disconnect_preserves_the_partial_block() {
+        let (track, server, client) = origin().await;
+        let serving = client.clone();
+        let relay = tokio::spawn(async move { start(&serving, &track, None).await.unwrap() });
+        let mut first = request(&server, "0-1048575").await;
+        reply(&mut first, "0-11/12", 12, HEADER).await;
+        let relay = relay.await.unwrap();
+        let mut playing = client.get(&relay.source).send().await.unwrap();
+        assert_eq!(playing.chunk().await.unwrap().unwrap().as_ref(), HEADER);
+        drop(playing);
+        timeout(Duration::from_secs(2), first.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        let resumed = client
+            .get(&relay.source)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        reply(&mut request(&server, "8-11").await, "8-11/12", 4, b"tail").await;
+        assert_eq!(
+            resumed.bytes().await.unwrap().as_ref(),
+            b"\x1aE\xdf\xa3headtail"
+        );
+        assert!(!relay.failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_response_retries_from_the_first_missing_byte() {
+        let (track, server, client) = origin().await;
+        let upstream = tokio::spawn(async move {
+            let mut stalled = request(&server, "0-1048575").await;
+            reply(&mut stalled, "0-11/12", 12, HEADER).await;
+            timeout(STALL + Duration::from_secs(2), stalled.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err();
+            reply(&mut request(&server, "8-11").await, "8-11/12", 4, b"tail").await;
+        });
+        let relay = start(&client, &track, None).await.unwrap();
+        let data = client
+            .get(&relay.source)
+            .timeout(STALL + Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(data.as_ref(), b"\x1aE\xdf\xa3headtail");
+        upstream.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_check_rejects_a_denied_second_range() {
+        let (track, server, client) = origin().await;
+        let upstream = tokio::spawn(async move {
+            let mut first = request(&server, "0-1048575").await;
+            reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
+            request(&server, "1048576-2097151")
+                .await
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(matches!(
+            start_checked(&client, &track, None).await,
+            Err(Error::Playback)
+        ));
+        upstream.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_check_does_not_publish_an_incomplete_second_range() {
+        let (track, server, client) = origin().await;
+        let serving = client.clone();
+        let relay = tokio::spawn(async move { start_checked(&serving, &track, None).await });
+        let mut first = request(&server, "0-1048575").await;
+        reply(&mut first, "0-1048575/1048580", 1048576, HEADER).await;
+        let mut second = request(&server, "1048576-1048579").await;
+        reply(&mut second, "1048576-1048579/1048580", 4, b"t").await;
+        first
+            .write_all(&vec![0; BLOCK as usize - HEADER.len()])
+            .await
+            .unwrap();
+        drop(second);
+        request(&server, "1048577-1048579")
+            .await
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(relay.await.unwrap(), Err(Error::Playback)));
+    }
+
+    #[tokio::test]
+    async fn known_size_parallelizes_startup_and_rejects_a_changed_length() {
+        let (mut track, server, client) = origin().await;
+        track.length = Some(3 * BLOCK);
+        let task = tokio::spawn(async move { start(&client, &track, None).await });
+        let mut requests = Vec::new();
+        for _ in 0..3 {
+            requests.push(incoming(&server).await);
+        }
+        let (mut first, _) = requests
+            .into_iter()
+            .find(|(_, range)| range == "0-1048575")
+            .unwrap();
+        reply(&mut first, "0-1048575/4194304", 1048576, HEADER).await;
+        assert!(matches!(task.await.unwrap(), Err(Error::Playback)));
+    }
+
     #[test]
     fn bounds_only_accept_single_inclusive_ranges() {
         assert_eq!(bounds("bytes=42-", 50), Some((42, 49)));
@@ -632,7 +1002,7 @@ mod tests {
             "http://media.googlevideo.com/videoplayback",
             "file:///local",
         ] {
-            assert!(Track::new(url, HeaderMap::new()).is_none());
+            assert!(Track::new(url, HeaderMap::new(), None).is_none());
         }
     }
 }

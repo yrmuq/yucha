@@ -13,9 +13,9 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `crates/yucha-desktop/src/corners.rs` — shared clipping for video, floating windows and modal backdrops.
 - `crates/yucha-desktop/src/palette` — defines standard and Rose colors, follows system brightness and samples the active wallpaper or a selected image for light and dark Material You palettes on a worker thread.
 - `crates/yucha-desktop/src/drop_files.rs` — Wayland, X11 and document portal file drops for playback and theme images.
-- `crates/yucha-desktop/src/playback` — runtime-loaded libmpv, a shared video texture for both windows and local media commands.
+- `crates/yucha-desktop/src/playback` — runtime-loaded libmpv with optional hardware decoding, a shared video texture for both windows and local media commands.
 
-- `crates/yucha-desktop/src/videos.rs` and `youtube/` — playback requests, quality changes, RustyPipe, profile selection in `youtube/browser.rs`, optional external yt-dlp recovery and progressive audio/video delivery with a bounded range cache in `youtube/relay.rs`.
+- `crates/yucha-desktop/src/videos.rs` and `youtube/` — playback requests, quality changes, next-video preparation and cached RustyPipe or yt-dlp results by route and profile, profile selection in `youtube/browser.rs`, prioritized audio and video downloads with a bounded range cache in `youtube/relay.rs`.
 - `crates/yucha-desktop/src/services.rs`, `services/`, `network.rs`, `network/system.rs`, `engine.rs` — YouTube and proxy dialogs, proxy profiles, system proxy detection and local engines, release checks and link dialog.
 - `crates/yucha-desktop/src/instance.rs` — channel-specific window and file handoff. `desktop.rs` handles private alerts, background notifications and sleep inhibition. `diagnostics.rs` maintains the optional event log and exports it on request.
 

@@ -11,6 +11,7 @@ use formats::Formats;
 use futures_util::FutureExt;
 use reqwest::{Client, ClientBuilder};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -109,7 +110,75 @@ struct Cached {
     created: Instant,
 }
 
-type Cache = Arc<Mutex<Option<Cached>>>;
+const MAX_CACHED: usize = 64;
+const LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default, Clone)]
+struct Cache(Arc<Mutex<VecDeque<Cached>>>);
+
+impl Cache {
+    fn get(&self, request: &Request) -> Option<Arc<Formats>> {
+        let mut entries = self.0.lock().ok()?;
+        entries.retain(|entry| entry.created.elapsed() < LIFETIME);
+        let index = entries.iter().position(|entry| entry.request == *request)?;
+        let hit = entries.remove(index)?;
+        let formats = hit.formats.clone();
+        entries.push_back(hit);
+        Some(formats)
+    }
+
+    fn remove(&self, request: &Request) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.retain(|entry| entry.request != *request);
+        }
+    }
+
+    fn insert(&self, request: Request, formats: Formats) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.retain(|entry| entry.request != request && entry.created.elapsed() < LIFETIME);
+            if entries.len() == MAX_CACHED {
+                entries.pop_front();
+            }
+            entries.push_back(Cached {
+                request,
+                formats: Arc::new(formats),
+                created: Instant::now(),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Play,
+    Prepare,
+    Recover,
+}
+
+struct Preparation {
+    request: Request,
+    height: u16,
+    started: Instant,
+    title: mpsc::Receiver<String>,
+    task: JoinHandle<Result<Stream, Error>>,
+}
+
+impl Preparation {
+    async fn take_ready(mut self) -> Option<Stream> {
+        // A manual selection must not inherit the entire background timeout.
+        timeout(Duration::from_millis(750), &mut self.task)
+            .await
+            .ok()?
+            .ok()?
+            .ok()
+    }
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 struct Job {
     handle: JoinHandle<()>,
@@ -121,6 +190,7 @@ pub struct Resolver {
     ctx: egui::Context,
     runtime: Option<Runtime>,
     job: Option<Job>,
+    next: Option<Preparation>,
     cache: Cache,
 }
 
@@ -130,7 +200,8 @@ impl Resolver {
             ctx: ctx.clone(),
             runtime: None,
             job: None,
-            cache: Arc::default(),
+            next: None,
+            cache: Cache::default(),
         }
     }
 
@@ -166,6 +237,65 @@ impl Resolver {
         Ok(receiver)
     }
 
+    pub fn prepare_next(
+        &mut self,
+        watch: &str,
+        height: u16,
+        proxy: Option<Proxy>,
+    ) -> Result<Option<String>, Error> {
+        let watch = video_url(watch).ok_or(Error::InvalidUrl)?;
+        let proxy = proxy.map(route).transpose()?;
+        if let Some(next) = &self.next
+            && next.request.watch == watch
+            && next.request.proxy == proxy
+            && next.height == height
+            && next.started.elapsed() < LIFETIME
+        {
+            return Ok(next.title.try_recv().ok());
+        }
+        self.next = None;
+        let request = Request {
+            watch,
+            proxy,
+            session: browser::Session::current(),
+        };
+        let background = request.clone();
+        let cache = self.cache.clone();
+        let (sender, title) = mpsc::channel();
+        let task = self.runtime()?.spawn(async move {
+            let stream = timeout(
+                Duration::from_secs(65),
+                resolve(background, height, cache, Mode::Prepare, || {}),
+            )
+            .await
+            .map_err(|_| Error::Timeout)??;
+            let _ = sender.send(stream.title.clone());
+            Ok(stream)
+        });
+        self.next = Some(Preparation {
+            request,
+            height,
+            started: Instant::now(),
+            task,
+            title,
+        });
+        Ok(None)
+    }
+
+    pub fn defer_preparation(&mut self) {
+        if self
+            .next
+            .as_ref()
+            .is_some_and(|next| !next.task.is_finished())
+        {
+            self.cancel_preparation();
+        }
+    }
+
+    pub fn cancel_preparation(&mut self) {
+        self.next = None;
+    }
+
     pub fn request(
         &mut self,
         watch: &str,
@@ -180,17 +310,33 @@ impl Resolver {
             proxy: proxy.map(route).transpose()?,
             session,
         };
+        let prepared = self.next.take().filter(|next| {
+            !recover
+                && next.request == request
+                && next.height == height
+                && next.started.elapsed() < LIFETIME
+        });
         let (sender, receiver) = mpsc::sync_channel(1);
         let fallback = Arc::new(AtomicBool::new(false));
         let flag = fallback.clone();
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
         let handle = self.runtime()?.spawn(async move {
-            let resolve = resolve(request, height, cache, recover, || {
-                flag.store(true, Ordering::Release);
-                ctx.request_repaint();
-            });
-            let result = timeout(Duration::from_secs(65), resolve)
+            let load = async {
+                if let Some(next) = prepared
+                    && let Some(stream) = next.take_ready().await
+                    && !stream.failed()
+                {
+                    return Ok(stream);
+                }
+                let mode = if recover { Mode::Recover } else { Mode::Play };
+                resolve(request, height, cache, mode, || {
+                    flag.store(true, Ordering::Release);
+                    ctx.request_repaint();
+                })
+                .await
+            };
+            let result = timeout(Duration::from_secs(65), load)
                 .await
                 .unwrap_or(Err(Error::Timeout));
             let _ = sender.send(result);
@@ -226,7 +372,8 @@ impl Resolver {
 
     pub fn invalidate(&mut self) {
         self.cancel();
-        self.cache = Arc::default();
+        self.next = None;
+        self.cache = Cache::default();
     }
 
     pub fn cancel(&mut self) {
@@ -249,25 +396,23 @@ async fn resolve(
     request: Request,
     height: u16,
     cache: Cache,
-    recover: bool,
+    mode: Mode,
     fallback: impl FnOnce(),
 ) -> Result<Stream, Error> {
     let client = request.client()?.build().map_err(|_| Error::Unavailable)?;
-    let cached = cache.lock().ok().and_then(|mut slot| {
-        if recover {
-            *slot = None;
-            return None;
+    let prepare = mode == Mode::Prepare;
+    let mut retry_native = mode != Mode::Recover;
+    if !retry_native {
+        cache.remove(&request);
+    } else if let Some(formats) = cache.get(&request) {
+        if prepare && formats.fallback && request.session.is_some() {
+            return Err(Error::Unavailable);
         }
-        let hit = slot.as_ref()?;
-        (hit.request == request && hit.created.elapsed() < Duration::from_secs(300))
-            .then(|| hit.formats.clone())
-    });
-    let mut retry_native = !recover;
-    if let Some(formats) = cached {
         retry_native = !formats.fallback;
-        if let Ok(stream) = formats.open(&client, height).await {
+        if let Ok(stream) = formats.open(&client, height, prepare).await {
             return Ok(stream);
         }
+        cache.remove(&request);
     }
     let native = async || {
         // RustyPipe 0.11.4 unwraps a failed visitor request. Keep the same route for fallback.
@@ -275,33 +420,124 @@ async fn resolve(
             .catch_unwind()
             .await
             .map_err(|_| Error::Unavailable)??;
-        let stream = formats.open(&client, height).await?;
+        let stream = formats.open(&client, height, prepare).await?;
         Ok::<_, Error>((stream, formats))
     };
     let (stream, formats) =
         if retry_native && let Ok(Ok(pair)) = timeout(Duration::from_secs(12), native()).await {
             pair
         } else {
+            // Never open a browser profile or imported session on behalf of a queued link.
+            if prepare && request.session.is_some() {
+                return Err(Error::Unavailable);
+            }
             fallback();
             let formats = formats::external(&request).await?;
-            (formats.open(&client, height).await?, formats)
+            (formats.open(&client, height, prepare).await?, formats)
         };
-    if recover && stream.height != height {
+    if mode == Mode::Recover && stream.height != height {
         return Err(Error::Unavailable);
     }
-    if let Ok(mut slot) = cache.lock() {
-        *slot = Some(Cached {
-            request,
-            formats: Arc::new(formats),
-            created: Instant::now(),
-        });
-    }
+    cache.insert(request, formats);
     Ok(stream)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(index: usize) -> Request {
+        Request {
+            watch: format!("https://www.youtube.com/watch?v={index:011}"),
+            proxy: None,
+            session: None,
+        }
+    }
+
+    #[test]
+    fn format_cache_is_lru_expires_and_isolates_profiles_and_routes() {
+        let cache = Cache::default();
+        for index in 0..MAX_CACHED {
+            cache.insert(request(index), Formats::new(String::new(), false));
+        }
+        let first = request(0);
+        let hit = cache.get(&first).unwrap();
+        cache.insert(request(MAX_CACHED), Formats::new(String::new(), false));
+        assert!(cache.get(&request(1)).is_none());
+        assert!(Arc::ptr_eq(&hit, &cache.get(&first).unwrap()));
+        let mut other = first.clone();
+        other.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
+        assert!(cache.get(&other).is_none());
+        other.proxy = None;
+        other.session = Some(browser::Session::Imported("test".into()));
+        assert!(cache.get(&other).is_none());
+        cache.remove(&request(2));
+        assert!(cache.get(&request(2)).is_none());
+        cache.0.lock().unwrap().back_mut().unwrap().created -= LIFETIME;
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&request(3)).is_some());
+    }
+
+    #[tokio::test]
+    async fn preparation_never_uses_saved_sessions_or_replaces_their_results() {
+        let mut req = request(0);
+        req.session = Some(browser::Session::Imported("missing".into()));
+        let cache = Cache::default();
+        cache.insert(req.clone(), Formats::new(String::new(), true));
+        let result = resolve(req.clone(), 720, cache.clone(), Mode::Prepare, || {
+            panic!("background login")
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert!(cache.get(&req).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_manual_selection_cancels_stalled_background_preparation() {
+        let (_, title) = mpsc::channel();
+        let (dropped, done) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _guard = dropped;
+            std::future::pending().await
+        });
+        let prep = Preparation {
+            request: request(1),
+            height: 720,
+            started: Instant::now(),
+            title,
+            task,
+        };
+        timeout(Duration::from_secs(3), async {
+            assert!(prep.take_ready().await.is_none());
+            assert!(done.await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn invalidation_discards_background_work_and_cached_sources() {
+        let mut resolver = Resolver::new(&egui::Context::default());
+        let req = request(0);
+        let cache = resolver.cache.clone();
+        let task = resolver.runtime().unwrap().spawn(std::future::pending());
+        let (sender, title) = mpsc::channel();
+        resolver.next = Some(Preparation {
+            request: req.clone(),
+            height: 720,
+            started: Instant::now(),
+            title,
+            task,
+        });
+        sender.send("ready".to_owned()).unwrap();
+        let title = resolver.prepare_next(&req.watch, 720, None).unwrap();
+        assert_eq!(title.as_deref(), Some("ready"));
+        assert!(!resolver.pending());
+        resolver.invalidate();
+        assert!(resolver.next.is_none());
+        cache.insert(req.clone(), Formats::new(String::new(), false));
+        assert!(resolver.cache.get(&req).is_none());
+    }
 
     #[tokio::test]
     async fn failed_proxy_handshake_still_reaches_the_configured_fallback() {
@@ -323,7 +559,10 @@ mod tests {
             }),
         };
         let mut fallback = false;
-        let result = resolve(request, 720, Cache::default(), false, || fallback = true).await;
+        let result = resolve(request, 720, Cache::default(), Mode::Play, || {
+            fallback = true
+        })
+        .await;
         assert!(fallback);
         assert!(matches!(result, Err(Error::Cookies)));
         timeout(Duration::from_secs(2), reject)
@@ -347,7 +586,9 @@ mod tests {
         let mut fallback = false;
         let result = timeout(
             Duration::from_secs(2),
-            resolve(request, 720, Cache::default(), true, || fallback = true),
+            resolve(request, 720, Cache::default(), Mode::Recover, || {
+                fallback = true
+            }),
         )
         .await
         .unwrap();

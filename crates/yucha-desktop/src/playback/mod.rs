@@ -37,11 +37,30 @@ pub struct Track {
     pub title: String,
 }
 
+#[derive(Default)]
+struct Buffering {
+    waiting: Option<(u8, Instant)>,
+    stalled: bool,
+}
+
+impl Buffering {
+    fn update(&mut self, now: Instant, fill: Option<u8>) {
+        if let (Some((previous, since)), Some(current)) = (self.waiting, fill)
+            && current == previous
+        {
+            self.stalled = now.duration_since(since) >= Duration::from_secs(6);
+        } else {
+            self.waiting = fill.map(|percent| (percent, now));
+            self.stalled = false;
+        }
+    }
+}
+
 pub struct Player {
     client: Option<Client>,
     stream: Option<Stream>,
     next_cache_poll: Instant,
-    buffering_since: Option<Instant>,
+    buffering: Buffering,
     buffered: Vec<(f64, f64)>,
     texture: Option<TextureHandle>,
     ended: bool,
@@ -123,7 +142,7 @@ impl Player {
             client: Client::open(ctx).ok(),
             stream: None,
             next_cache_poll: Instant::now(),
-            buffering_since: None,
+            buffering: Buffering::default(),
             buffered: Vec::new(),
             texture: None,
             loaded: false,
@@ -147,11 +166,7 @@ impl Player {
     }
 
     pub fn waiting_for_video(&self) -> bool {
-        self.loaded
-            && !self.paused
-            && self
-                .buffering_since
-                .is_some_and(|start| start.elapsed() >= Duration::from_secs(6))
+        self.loaded && !self.paused && !self.ended && self.buffering.stalled
     }
 
     pub fn buffered_ranges(&self) -> &[(f64, f64)] {
@@ -214,14 +229,12 @@ impl Player {
                 self.next_cache_poll = now + Duration::from_millis(500);
                 let state = client.get("demuxer-cache-state");
                 self.buffered = cache_ranges(state.as_deref(), self.position, self.duration);
-                if self.stream.is_some()
+                let waiting = self.stream.is_some()
                     && !self.paused
-                    && client.get("paused-for-cache").as_deref() == Some("yes")
-                {
-                    self.buffering_since.get_or_insert(now);
-                } else {
-                    self.buffering_since = None;
-                }
+                    && !self.ended
+                    && client.get("paused-for-cache").as_deref() == Some("yes");
+                let fill = waiting.then(|| number(client, "cache-buffering-state", 0.) as u8);
+                self.buffering.update(now, fill);
                 if self.stream.is_some() && self.paused {
                     ctx.request_repaint_after(Duration::from_millis(500));
                 }
@@ -278,7 +291,7 @@ impl Player {
         self.stream = None;
         self.buffered.clear();
         self.next_cache_poll = Instant::now();
-        self.buffering_since = None;
+        self.buffering = Buffering::default();
         self.loaded = false;
         self.ended = false;
         self.texture = None;
@@ -301,6 +314,7 @@ impl Player {
             Action::Restart => {
                 client.command(&["seek", "0", "absolute+exact"])?;
                 client.set("pause", "no")?;
+                self.buffering = Buffering::default();
                 self.paused = false;
                 self.ended = false;
             }
@@ -313,6 +327,9 @@ impl Player {
             Action::TogglePause => return self.apply(&Action::SetPaused(!self.paused)),
             Action::SetPaused(paused) => {
                 client.set("pause", switch(*paused))?;
+                if *paused {
+                    self.buffering = Buffering::default();
+                }
                 self.paused = *paused;
             }
             Action::ToggleMute => {
@@ -333,6 +350,7 @@ impl Player {
                     "relative+exact"
                 };
                 client.command(&["seek", &seconds.to_string(), mode])?;
+                self.buffering = Buffering::default();
             }
             _ => return Err(Error::Command),
         }
