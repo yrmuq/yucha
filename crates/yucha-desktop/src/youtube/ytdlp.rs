@@ -4,7 +4,7 @@
 //! One bundled yt-dlp process per extraction. Only the JSON result leaves the child.
 
 use super::{Error, Request, formats::Formats};
-use crate::diagnostics::Trace;
+use crate::diagnostics::{Trace, quickjs};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     io::Write,
@@ -422,72 +422,6 @@ fn cold(
     })
 }
 
-// Read only this extractor's direct children. A worker thread can launch QuickJS.
-fn running_js(pid: u32) -> std::io::Result<bool> {
-    use std::{fs, io::ErrorKind};
-    let mut supported = false;
-    for thread in fs::read_dir(format!("/proc/{pid}/task"))? {
-        let path = thread?.path().join("children");
-        let children = match fs::read_to_string(path) {
-            Ok(children) => children,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        supported = true;
-        for child in children
-            .split_ascii_whitespace()
-            .filter_map(|s| s.parse::<u32>().ok())
-        {
-            match fs::read_to_string(format!("/proc/{child}/comm")) {
-                Ok(name) if name.trim_end() == "qjs" => return Ok(true),
-                Ok(_) => (),
-                Err(error) if error.kind() == ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    if supported {
-        Ok(false)
-    } else {
-        Err(ErrorKind::Unsupported.into())
-    }
-}
-
-// Count wall time once even when several JS invocations overlap. No detached tasks.
-async fn timed<T>(read: impl Future<Output = T>, pid: u32, trace: &Trace, opening: bool) -> T {
-    let start = std::time::Instant::now();
-    let mut last = start;
-    let mut active = false;
-    let mut elapsed = Duration::ZERO;
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tokio::pin!(read);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut read => {
-                if active { elapsed += last.elapsed(); }
-                trace.lookup(opening, start.elapsed(), Some(elapsed));
-                return result;
-            }
-            _ = tick.tick() => {
-                if !trace.enabled() {
-                    return read.await;
-                }
-                let Ok(current) = running_js(pid) else {
-                    let result = read.await;
-                    trace.lookup(opening, start.elapsed(), None);
-                    return result;
-                };
-                let now = std::time::Instant::now();
-                if active { elapsed += now.duration_since(last); }
-                last = now;
-                active = current;
-            }
-        }
-    }
-}
-
 async fn output(
     mut job: Waiting,
     trace: &Trace,
@@ -506,7 +440,7 @@ async fn output(
     let (json, errors) = if job.diagnostic
         && let Some(pid) = child.id()
     {
-        timed(read, pid, trace, opening).await
+        quickjs::timed(read, pid, trace, opening).await
     } else {
         read.await
     }?;
@@ -732,10 +666,14 @@ printf 'fixture'
         let report = fs::read_to_string(log.export(dir.path()).unwrap()).unwrap();
         assert!(report.contains("yt-dlp opening  total "));
         assert!(!report.contains("fixture") && !report.contains("abcdefghijk"));
-        if running_js(std::process::id()).is_err() {
+        if !quickjs::available() {
             assert!(report.contains("timing unavailable"));
             return;
         }
+        assert!(
+            report.contains("observed 1  #1 +") && report.contains(" CPU "),
+            "{report}"
+        );
         let value = report.split_once("QuickJS-NG ~").unwrap().1;
         let ms = value
             .split_whitespace()

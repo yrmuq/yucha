@@ -1,6 +1,8 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub(crate) mod quickjs;
+
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -15,7 +17,7 @@ enum Detail {
     Code(u32),
     Lookup {
         total: Duration,
-        quickjs: Option<Duration>,
+        quickjs: Option<quickjs::Report>,
     },
 }
 
@@ -33,7 +35,7 @@ impl Trace {
         self.push(label, None);
     }
 
-    pub fn lookup(&self, opening: bool, total: Duration, quickjs: Option<Duration>) {
+    pub fn lookup(&self, opening: bool, total: Duration, quickjs: Option<quickjs::Report>) {
         let label = if opening {
             "yt-dlp opening"
         } else {
@@ -131,8 +133,7 @@ impl Diagnostics {
                 Some(Detail::Lookup { total, quickjs }) => {
                     write!(file, "  total {} ms  QuickJS-NG ", total.as_millis())?;
                     match quickjs {
-                        Some(n) if n.is_zero() => write!(file, "not observed")?,
-                        Some(n) => write!(file, "~{} ms", n.as_millis())?,
+                        Some(report) => report.write(&mut file)?,
                         None => write!(file, "timing unavailable")?,
                     }
                 }
@@ -160,9 +161,13 @@ mod tests {
         trace.lookup(
             true,
             Duration::from_millis(18482),
-            Some(Duration::from_millis(1234)),
+            Some(quickjs::Report::default()),
         );
-        trace.lookup(false, Duration::from_millis(200), Some(Duration::ZERO));
+        trace.lookup(
+            false,
+            Duration::from_millis(200),
+            Some(quickjs::Report::default()),
+        );
         trace.lookup(true, Duration::from_millis(30), None);
         log.youtube(&trace);
         assert!(log.entries.iter().any(|e| e.1 == "yt-dlp warning"));
@@ -178,7 +183,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = std::fs::read_to_string(log.export(dir.path()).unwrap()).unwrap();
         assert!(data.contains("YUCHA-306"));
-        assert!(data.contains("yt-dlp opening  total 18482 ms  QuickJS-NG ~1234 ms"));
+        assert!(data.contains("yt-dlp opening  total 18482 ms  QuickJS-NG not observed"));
         assert!(data.contains("yt-dlp other lookup  total 200 ms  QuickJS-NG not observed"));
         assert!(data.contains("QuickJS-NG timing unavailable"));
         assert!(
