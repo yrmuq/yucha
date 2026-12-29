@@ -49,12 +49,12 @@ fn media_url(raw: &str) -> Option<Url> {
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        || rest.split('?').next() != Some("videoplayback")
+        || rest.split(['?', '/']).next() != Some("videoplayback")
     {
         return None;
     }
     let url = Url::parse(raw).ok()?;
-    (url.host_str()?.ends_with(".googlevideo.com") && url.fragment().is_none()).then_some(url)
+    crate::segments::is_media_url(&url).then_some(url)
 }
 
 fn rate(value: &str) -> Option<u32> {

@@ -3,7 +3,7 @@
 
 //! Select one finite rendition. Remote playlists never reach the decoder.
 
-use super::{Client, Error, Formats, Language, Mode, Stream, relay};
+use super::{Client, Direct, Error, Formats, Language, Mode, Stream, relay};
 use reqwest::{StatusCode, header::USER_AGENT};
 use std::{cmp::Reverse, sync::Arc, time::Duration};
 use tokio::sync::OnceCell;
@@ -129,6 +129,9 @@ fn choices(playlist: Playlist) -> Vec<Choice> {
 }
 
 async fn load(client: &Client, url: &Url) -> Result<Playlist, Error> {
+    if !yucha_youtube::segments::is_hls_url(url) {
+        return Err(Error::Unavailable);
+    }
     let mut res = client
         .get(url.clone())
         .header(USER_AGENT, yucha_youtube::USER_AGENT)
@@ -145,7 +148,11 @@ async fn load(client: &Client, url: &Url) -> Result<Playlist, Error> {
         }
         _ => return Err(Error::Unavailable),
     }
-    if res.content_length().is_some_and(|s| s > MAX_LIST as u64) {
+    // Relative rendition and segment paths refer to the playlist after redirects.
+    let base = res.url().clone();
+    if !yucha_youtube::segments::is_hls_url(&base)
+        || res.content_length().is_some_and(|s| s > MAX_LIST as u64)
+    {
         return Err(Error::Unavailable);
     }
     let mut body = Vec::new();
@@ -155,7 +162,6 @@ async fn load(client: &Client, url: &Url) -> Result<Playlist, Error> {
         }
         body.extend_from_slice(&chunk);
     }
-    let base = url.clone();
     tokio::task::spawn_blocking(move || hls::parse(&base, std::str::from_utf8(&body).ok()?))
         .await
         .map_err(|_| Error::Playback)?
@@ -183,6 +189,14 @@ impl Choice {
                 .iter()
                 .position(|(language, _)| language.key == key),
         }
+    }
+
+    fn selection(&self, height: u16, audio: Option<&str>, mode: &Mode) -> Option<usize> {
+        let exact = matches!(mode, Mode::Switch | Mode::Recover(_));
+        if self.height > height || (exact && self.height != height) {
+            return None;
+        }
+        self.selected(audio)
     }
 
     async fn tracks(
@@ -215,11 +229,9 @@ fn rank<'a>(
     audio: Option<&str>,
     mode: &Mode,
 ) -> Vec<(&'a Choice, usize)> {
-    let exact = matches!(mode, Mode::Switch | Mode::Recover(_));
     let mut ranked: Vec<_> = list
         .into_iter()
-        .filter(|v| v.height <= height && (!exact || height == v.height))
-        .filter_map(|v| Some((v, v.selected(audio)?)))
+        .filter_map(|v| Some((v, v.selection(height, audio, mode)?)))
         .collect();
     ranked.sort_by_key(|(v, _)| Reverse((v.height, !v.audio.is_empty(), v.fps, v.bitrate)));
     ranked
@@ -239,11 +251,20 @@ impl Formats {
             .ok()
             .filter(|_| allow_direct)
             .and_then(|i| self.ranked(height, mode, i).first().map(|v| v.height));
-        let recover_direct = matches!(mode,Mode::Recover(r) if !r.segmented());
+        let recover_direct = matches!(mode, Mode::Recover(r) if !r.segmented());
         let fast = direct == Some(height) && !recover_direct;
         let mut failure = Error::Unavailable;
+        let known_backup = self
+            .adaptive
+            .known()
+            .any(|v| v.selection(height, audio, mode).is_some());
         if fast {
-            match self.open_direct(client, height, audio, mode).await {
+            let fallback = known_backup
+                || (self.adaptive.hls.is_some() && self.adaptive.choices.get().is_none());
+            match self
+                .open_direct(client, height, audio, mode, Direct::Normal { fallback })
+                .await
+            {
                 Err(error @ (Error::Playback | Error::MediaDenied | Error::Unavailable)) => {
                     failure = error
                 }
@@ -251,9 +272,9 @@ impl Formats {
             }
         }
 
-        // Do not make a playable direct stream wait for an optional master playlist.
+        // Do not make playable direct or DASH streams wait for an optional master playlist.
         let fetch = self.adaptive.hls(client);
-        let master = if !fast && direct.is_some() {
+        let master = if (!fast && direct.is_some()) || known_backup {
             tokio::time::timeout(Duration::from_secs(2), fetch)
                 .await
                 .unwrap_or(Err(Error::Timeout))
@@ -277,7 +298,18 @@ impl Formats {
             && !recover_direct
             && direct.is_some_and(|h| candidates.first().is_none_or(|(v, _)| v.height <= h));
         if direct_first {
-            match self.open_direct(client, height, audio, mode).await {
+            match self
+                .open_direct(
+                    client,
+                    height,
+                    audio,
+                    mode,
+                    Direct::Normal {
+                        fallback: !candidates.is_empty(),
+                    },
+                )
+                .await
+            {
                 Err(error @ (Error::Playback | Error::MediaDenied | Error::Unavailable)) => {
                     failure = error
                 }
@@ -336,11 +368,20 @@ impl Formats {
                 audio: v.audio.iter().map(|(lang, _)| lang.clone()).collect(),
                 selected,
                 captions: self.captions.clone(),
+                valid_until: self.valid_until,
                 relay,
             });
         }
         if backup {
-            return self.open_direct(client, height, audio, mode).await;
+            return self
+                .open_direct(
+                    client,
+                    height,
+                    audio,
+                    mode,
+                    Direct::Normal { fallback: false },
+                )
+                .await;
         }
         Err(failure)
     }
@@ -371,6 +412,12 @@ hd.m3u8"#,
         assert!(rank(&list, 480, Some("ru"), &Mode::Play).is_empty());
         let (v, i) = rank(&list, 720, None, &Mode::Play)[0];
         assert_eq!(v.audio[i].0.key, "ru");
+        assert!(
+            matches!(&v.video, Source::Playlist(video) if *video == url.join("hd.m3u8").unwrap())
+        );
+        assert!(
+            matches!(&v.audio[i].1, Source::Playlist(audio) if *audio == url.join("ru.m3u8").unwrap())
+        );
         assert_eq!(rank(&list, 720, Some("en"), &Mode::Switch)[0].1, 1);
         assert!(rank(&list, 720, Some("de"), &Mode::Switch).is_empty());
         let mut formats = Formats::new("cached".into());

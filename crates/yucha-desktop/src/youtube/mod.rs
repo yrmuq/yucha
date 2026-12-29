@@ -61,6 +61,7 @@ pub struct Stream {
     pub audio: Vec<Language>,
     pub selected: usize,
     pub captions: Vec<Caption>,
+    valid_until: Option<Instant>,
     relay: Arc<relay::Relay>,
 }
 
@@ -170,6 +171,12 @@ struct Cached {
     created: Instant,
 }
 
+impl Cached {
+    fn reusable(&self) -> bool {
+        self.created.elapsed() < LIFETIME && self.formats.reusable()
+    }
+}
+
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_CACHED: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
@@ -249,7 +256,7 @@ impl Cache {
     fn get(&self, request: &Request) -> Option<Arc<Formats>> {
         let stamp = request.stamp()?;
         let mut entries = self.entries.lock().ok()?;
-        entries.retain(|entry| entry.created.elapsed() < LIFETIME);
+        entries.retain(Cached::reusable);
         let index = entries.iter().position(|entry| entry.request == *request)?;
         let hit = entries.remove(index)?;
         if hit.stamp != stamp {
@@ -275,7 +282,10 @@ impl Cache {
 
     fn insert(&self, request: Request, stamp: Stamp, formats: Arc<Formats>) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.retain(|entry| entry.request != request && entry.created.elapsed() < LIFETIME);
+            entries.retain(|entry| entry.request != request && entry.reusable());
+            if !formats.reusable() {
+                return;
+            }
             // Expanded playlists can hold thousands of URLs. Keep only the most recent ones.
             let max_expanded = 3 - usize::from(formats.expanded_manifest());
             while entries
@@ -321,8 +331,13 @@ struct Preparation {
 }
 
 impl Preparation {
+    fn fresh(&self, valid_until: Option<Instant>) -> bool {
+        let now = Instant::now();
+        now.duration_since(self.started) < LIFETIME && valid_until.is_none_or(|until| now < until)
+    }
+
     fn matches(&self, request: &Request, height: u16) -> bool {
-        self.request == *request && self.height == height && self.started.elapsed() < LIFETIME
+        self.request == *request && self.height == height && self.fresh(None)
     }
 
     fn poll_title(&mut self, now: Instant) -> Option<String> {
@@ -360,11 +375,13 @@ impl Preparation {
             })
         });
         match result {
-            Some(Ok(stream)) => Ok(Some(stream)),
+            // A finished relay can outlive its cached URLs while the previous item plays.
+            Some(Ok(stream)) if self.fresh(stream.valid_until) => Ok(Some(stream)),
             Some(Err(
                 error @ (Error::TryLater
                 | Error::Blocked
                 | Error::LoginRequired
+                | Error::Verification
                 | Error::MediaDenied),
             )) => Err(error),
             _ => Ok(None),
@@ -633,17 +650,22 @@ async fn resolve(
         return Err(Error::TryLater);
     }
     if let Mode::Recover(previous) = &mode {
-        // Use the alternative offered for this exact session before requesting a fresh player.
-        if !previous.segmented()
-            && let Some(formats) = cache.get(&request)
-            && formats.has_manifest()
-        {
-            match formats
-                .open_adaptive(&media, height, audio, &mode, false)
-                .await
-            {
-                Err(Error::Unavailable | Error::Network | Error::Timeout | Error::Playback) => (),
-                result => return result,
+        // A failed encoding need not discard other tracks authorized for this exact session.
+        if let Some(formats) = cache.get(&request) {
+            match formats.replace_direct(&media, height, audio, &mode).await {
+                Ok(stream) => return Ok(stream),
+                Err(Error::TryLater) => return Err(Error::TryLater),
+                Err(_) => (),
+            }
+            if !previous.segmented() && formats.has_manifest() && formats.reusable() {
+                match formats
+                    .open_adaptive(&media, height, audio, &mode, false)
+                    .await
+                {
+                    Err(Error::Unavailable | Error::Network | Error::Timeout | Error::Playback) => {
+                    }
+                    result => return result,
+                }
             }
         }
         cache.remove(&Request {
@@ -859,6 +881,46 @@ mod tests {
     }
 
     #[test]
+    fn cache_drops_expired_media_even_within_the_local_lifetime() {
+        let cache = Cache::default();
+        let req = request(1);
+        let mut expired = Formats::new(String::new());
+        expired.valid_until = Some(Instant::now());
+        cache.insert(req.clone(), Stamp::Profile, Arc::new(expired));
+        assert!(cache.entries.lock().unwrap().is_empty());
+
+        seed(&cache, request(2));
+        seed(&cache, req.clone());
+        {
+            let mut entries = cache.entries.lock().unwrap();
+            let formats = Arc::get_mut(&mut entries.back_mut().unwrap().formats).unwrap();
+            formats.valid_until = Some(Instant::now());
+        }
+        assert!(cache.get(&req).is_none());
+        assert!(cache.get(&request(2)).is_some());
+    }
+
+    #[tokio::test]
+    async fn prepared_media_must_be_within_both_deadlines() {
+        let (_sender, title) = watch::channel(None);
+        let mut prep = Preparation {
+            request: request(1),
+            height: 720,
+            started: Instant::now(),
+            title,
+            retry_at: None,
+            retries: 0,
+            task: tokio::spawn(std::future::pending()),
+        };
+        let later = Instant::now() + LIFETIME;
+        assert!(prep.fresh(None));
+        assert!(prep.fresh(Some(later)));
+        assert!(!prep.fresh(Some(Instant::now())));
+        prep.started -= LIFETIME;
+        assert!(!prep.fresh(Some(later)));
+    }
+
+    #[test]
     fn format_cache_is_lru_expires_and_isolates_profiles_and_routes() {
         let cache = Cache::default();
         for index in 0..MAX_CACHED {
@@ -934,19 +996,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_preparation_cannot_restart_a_rate_limited_request() {
-        let (sender, title) = watch::channel(None);
-        let prep = Preparation {
-            request: request(1),
-            height: 720,
-            started: Instant::now(),
-            title,
-            retry_at: None,
-            retries: 0,
-            task: tokio::spawn(std::future::pending()),
-        };
-        sender.send_replace(Some(Err(Error::TryLater)));
-        assert!(matches!(prep.take_ready().await, Err(Error::TryLater)));
+    async fn a_failed_preparation_cannot_restart_a_refused_request() {
+        for error in [
+            Error::TryLater,
+            Error::Blocked,
+            Error::LoginRequired,
+            Error::Verification,
+            Error::MediaDenied,
+        ] {
+            let (sender, title) = watch::channel(None);
+            let prep = Preparation {
+                request: request(1),
+                height: 720,
+                started: Instant::now(),
+                title,
+                retry_at: None,
+                retries: 0,
+                task: tokio::spawn(std::future::pending()),
+            };
+            sender.send_replace(Some(Err(error)));
+            assert!(matches!(prep.take_ready().await, Err(actual) if actual == error));
+        }
     }
 
     #[tokio::test]

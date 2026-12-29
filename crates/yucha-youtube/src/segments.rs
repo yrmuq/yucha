@@ -88,12 +88,17 @@ pub(crate) fn playlist_url(base: &Url, raw: &str) -> Option<Url> {
         return None;
     }
     let url = resolve(base, raw)?;
-    let path = url.path().strip_prefix("/api/manifest/")?;
-    matches!(
-        path.split('/').next()?,
-        "hls_playlist" | "hls_variant" | "hls"
-    )
-    .then_some(url)
+    is_hls_url(&url).then_some(url)
+}
+
+pub fn is_hls_url(url: &Url) -> bool {
+    valid_origin(url)
+        && matches!(
+            url.path()
+                .strip_prefix("/api/manifest/")
+                .and_then(|path| path.split('/').next()),
+            Some("hls_playlist" | "hls_variant" | "hls")
+        )
 }
 
 pub(crate) fn manifest_url(raw: &str, dash: bool) -> Option<Url> {

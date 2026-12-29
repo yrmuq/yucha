@@ -14,6 +14,12 @@ use reqwest::{
 };
 use yucha_youtube::{ClientError, Error as Extract, YoutubeClient};
 
+#[derive(PartialEq, Eq)]
+enum Direct {
+    Normal { fallback: bool },
+    Replacement,
+}
+
 struct Video {
     track: Track,
     height: u16,
@@ -25,6 +31,7 @@ struct Video {
 
 pub(super) struct Formats {
     pub(super) title: String,
+    pub(super) valid_until: Option<std::time::Instant>,
     video_id: String,
     chapters: Vec<yucha_youtube::Chapter>,
     duration: Option<std::time::Duration>,
@@ -44,6 +51,7 @@ impl Formats {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" "),
+            valid_until: None,
             video_id: String::new(),
             chapters: Vec::new(),
             duration: None,
@@ -52,6 +60,11 @@ impl Formats {
             captions: Vec::new(),
             adaptive: adaptive::Sources::default(),
         }
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        self.valid_until
+            .is_none_or(|until| std::time::Instant::now() < until)
     }
 
     fn add_soundtracks(
@@ -166,6 +179,23 @@ impl Formats {
     }
 
     #[cfg(test)]
+    pub(super) fn split_fixture(video: Track, audio: [Track; 2]) -> Self {
+        let mut formats = Self::new("fixture".to_owned());
+        formats.video.push(Video {
+            track: video,
+            height: 720,
+            fps: 30,
+            codec: 1,
+            muxed: false,
+            damaged: false,
+        });
+        for track in audio {
+            formats.audio("en", "English", false, track);
+        }
+        formats
+    }
+
+    #[cfg(test)]
     fn pick(&self, height: u16) -> Result<&Video, Error> {
         self.ranked(height, &Mode::Play, None)
             .first()
@@ -181,7 +211,15 @@ impl Formats {
         mode: &Mode,
     ) -> Result<Stream, Error> {
         if self.adaptive.is_empty() {
-            return self.open_direct(client, height, audio, mode).await;
+            return self
+                .open_direct(
+                    client,
+                    height,
+                    audio,
+                    mode,
+                    Direct::Normal { fallback: false },
+                )
+                .await;
         }
         self.open_adaptive(client, height, audio, mode, true).await
     }
@@ -219,16 +257,36 @@ impl Formats {
         !self.adaptive.is_empty()
     }
 
-    async fn open_direct(
+    pub(super) async fn replace_direct(
         &self,
         client: &Client,
         height: u16,
         audio: Option<&str>,
         mode: &Mode,
     ) -> Result<Stream, Error> {
+        if !matches!(mode, Mode::Recover(_)) || !self.reusable() {
+            return Err(Error::Unavailable);
+        }
+        // Leave time to refresh the player if these cached alternatives stall too.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            self.open_direct(client, height, audio, mode, Direct::Replacement),
+        )
+        .await
+        .unwrap_or(Err(Error::Timeout))
+    }
+
+    async fn open_direct(
+        &self,
+        client: &Client,
+        height: u16,
+        audio: Option<&str>,
+        mode: &Mode,
+        strategy: Direct,
+    ) -> Result<Stream, Error> {
         let requested = self.selected(audio)?;
         let selected = requested.unwrap_or_default();
-        let videos = self.ranked(height, mode, requested);
+        let mut videos = self.ranked(height, mode, requested);
         if videos.is_empty() {
             return Err(Error::Unavailable);
         }
@@ -238,7 +296,17 @@ impl Formats {
             .map_or(&[][..], |(_, tracks)| tracks.as_slice());
         let mut sound: Vec<_> = tracks.iter().collect();
         if let Mode::Recover(recovery) = mode {
-            sound.sort_by_key(|track| recovery.avoid(track, true));
+            if strategy == Direct::Replacement {
+                sound.retain(|track| !recovery.avoid(track, true));
+                videos.retain(|video| {
+                    (video.muxed || !sound.is_empty()) && !recovery.avoid(&video.track, false)
+                });
+                if videos.is_empty() {
+                    return Err(Error::Unavailable);
+                }
+            } else {
+                sound.sort_by_key(|track| recovery.avoid(track, true));
+            }
         }
         // Include the lower bitrate alternatives of the same soundtrack.
         sound.truncate(5);
@@ -258,12 +326,16 @@ impl Formats {
             }
             let tracks: Vec<_> = candidates.iter().map(|v| &v.track).collect();
             let audio = if muxed { &[][..] } else { sound.as_slice() };
+            // Reserve time for a combined stream or a manifest after this group stalls.
+            let fallback = matches!(strategy, Direct::Normal { fallback: true })
+                || (!muxed && videos.iter().any(|v| v.muxed));
             let (relay, index) = match relay::start_candidates(
                 client,
                 &tracks,
                 audio,
                 // Retry a stalled stream only after both initial ranges are readable.
                 matches!(mode, Mode::Prepare | Mode::Recover(_)),
+                fallback.then_some(std::time::Duration::from_secs(8)),
             )
             .await
             {
@@ -293,6 +365,7 @@ impl Formats {
                 audio: choices.iter().map(|(lang, _)| lang.clone()).collect(),
                 selected,
                 captions: self.captions.clone(),
+                valid_until: self.valid_until,
                 relay,
             });
         }

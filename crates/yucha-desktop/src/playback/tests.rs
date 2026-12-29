@@ -149,6 +149,29 @@ fn playback() {
 }
 
 #[test]
+fn video_failure_prevents_autoplay_while_local_failure_is_reported() {
+    let mut events = vec![Event::Loaded, Event::Ended];
+    record_failure(&mut events, true);
+    assert!(events.is_empty());
+    record_failure(&mut events, false);
+    assert_eq!(events, vec![Event::Failed(Error::Playback)]);
+}
+
+#[test]
+fn video_failure_survives_mpv_unloading_until_clear() {
+    let mut player = Player::with_client(None);
+    assert!(!player.waiting_for_video());
+    player.video_failed = true;
+    player.position = 37.;
+    assert!(player.waiting_for_video());
+    assert!(!player.loaded);
+    assert!(player.paused);
+    player.clear();
+    assert!(!player.waiting_for_video());
+    assert_eq!(player.position, 0.);
+}
+
+#[test]
 fn recovery_requires_six_seconds_without_buffer_progress() {
     let mut buffer = Buffering::default();
     let start = Instant::now();

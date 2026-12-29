@@ -55,12 +55,17 @@ fn media_url(url: &Url) -> bool {
     yucha_youtube::segments::is_media_url(url)
 }
 
+fn allowed_redirect(previous: &[Url], target: &Url) -> bool {
+    use yucha_youtube::segments::is_hls_url;
+
+    (1..=4).contains(&previous.len())
+        && ((media_url(target) && previous.iter().all(media_url))
+            || (is_hls_url(target) && previous.iter().all(is_hls_url)))
+}
+
 pub(super) fn media_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|step| {
-        if step.previous().len() <= 4
-            && step.previous().first().is_some_and(media_url)
-            && media_url(step.url())
-        {
+        if allowed_redirect(step.previous(), step.url()) {
             step.follow()
         } else {
             step.stop()
@@ -591,9 +596,15 @@ impl Drop for Relay {
 
 #[cfg(test)]
 async fn start(client: &Client, video: &Track, audio: &[Track]) -> Result<Arc<Relay>, Error> {
-    start_candidates(client, &[video], &audio.iter().collect::<Vec<_>>(), false)
-        .await
-        .map(|p| p.0)
+    start_candidates(
+        client,
+        &[video],
+        &audio.iter().collect::<Vec<_>>(),
+        false,
+        None,
+    )
+    .await
+    .map(|p| p.0)
 }
 
 #[cfg(test)]
@@ -602,17 +613,43 @@ async fn start_checked(
     video: &Track,
     audio: &[Track],
 ) -> Result<Arc<Relay>, Error> {
-    start_candidates(client, &[video], &audio.iter().collect::<Vec<_>>(), true)
-        .await
-        .map(|p| p.0)
+    start_candidates(
+        client,
+        &[video],
+        &audio.iter().collect::<Vec<_>>(),
+        true,
+        None,
+    )
+    .await
+    .map(|p| p.0)
 }
 
 type Selected = (usize, Media);
 
+#[derive(Clone, Copy)]
+struct Startup {
+    check_next: bool,
+    deadline: Option<Instant>,
+}
+
+impl Startup {
+    fn remaining(self, more: bool) -> Option<Duration> {
+        let left = self
+            .deadline
+            .map(|until| until.saturating_duration_since(Instant::now()));
+        if more {
+            let per_track = Duration::from_secs(4);
+            Some(left.map_or(per_track, |d| d.min(per_track)))
+        } else {
+            left
+        }
+    }
+}
+
 async fn first_available(
     client: &Client,
     tracks: &[&Track],
-    check_next: bool,
+    startup: Startup,
     start: usize,
     mut failure: Error,
 ) -> Result<Selected, Error> {
@@ -620,11 +657,12 @@ async fn first_available(
         return Err(failure);
     }
     for (index, track) in tracks.iter().enumerate().skip(start) {
-        let prepare = track.prepare(client, check_next);
-        let result = if index + 1 < tracks.len() {
-            timeout(Duration::from_secs(4), prepare)
-                .await
-                .unwrap_or(Err(Error::Timeout))
+        let prepare = track.prepare(client, startup.check_next);
+        let result = if let Some(left) = startup.remaining(index + 1 < tracks.len()) {
+            if left.is_zero() {
+                break;
+            }
+            timeout(left, prepare).await.unwrap_or(Err(Error::Timeout))
         } else {
             prepare.await
         };
@@ -644,7 +682,7 @@ async fn choose(
     client: &Client,
     videos: &[&Track],
     audio: &[&Track],
-    check_next: bool,
+    startup: Startup,
 ) -> Result<(Selected, Option<Media>), Error> {
     async fn rejected(selected: &Option<Selected>) -> (usize, Error) {
         let Some((index, media)) = selected else {
@@ -654,30 +692,20 @@ async fn choose(
     }
     let mut video = None;
     let mut sound = None;
-    let mut open_video = std::pin::pin!(first_available(
-        client,
-        videos,
-        check_next,
-        0,
-        Error::Playback
-    ));
-    let mut open_audio = std::pin::pin!(first_available(
-        client,
-        audio,
-        check_next,
-        0,
-        Error::Playback
-    ));
+    let mut open_video =
+        std::pin::pin!(first_available(client, videos, startup, 0, Error::Playback));
+    let mut open_audio =
+        std::pin::pin!(first_available(client, audio, startup, 0, Error::Playback));
     loop {
         tokio::select! {
             biased;
             (next, error) = rejected(&video) => {
                 video = None;
-                open_video.set(first_available(client, videos, check_next, next, error));
+                open_video.set(first_available(client, videos, startup, next, error));
             }
             (next, error) = rejected(&sound) => {
                 sound = None;
-                open_audio.set(first_available(client, audio, check_next, next, error));
+                open_audio.set(first_available(client, audio, startup, next, error));
             }
             result = &mut open_video, if video.is_none() => video = Some(result?),
             result = &mut open_audio, if !audio.is_empty() && sound.is_none() => sound = Some(result?),
@@ -693,11 +721,17 @@ pub(super) async fn start_candidates(
     videos: &[&Track],
     audio: &[&Track],
     check_next: bool,
+    limit: Option<Duration>,
 ) -> Result<(Arc<Relay>, usize), Error> {
     let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| Error::Playback)?;
-    let ((selected, video), audio) = choose(client, videos, audio, check_next).await?;
+    // Both tracks and every replacement share this deadline, including the final encoding.
+    let startup = Startup {
+        check_next,
+        deadline: limit.map(|d| Instant::now() + d),
+    };
+    let ((selected, video), audio) = choose(client, videos, audio, startup).await?;
     let address = socket.local_addr().map_err(|_| Error::Playback)?;
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::Playback)?;
@@ -884,6 +918,39 @@ mod tests {
         socket.write_all(bytes).await.unwrap();
     }
 
+    #[test]
+    fn only_a_final_encoding_without_fallback_uses_the_outer_deadline() {
+        let last = Startup {
+            check_next: false,
+            deadline: None,
+        };
+        assert_eq!(last.remaining(true), Some(Duration::from_secs(4)));
+        assert_eq!(last.remaining(false), None);
+        let expired = Startup {
+            deadline: Some(Instant::now()),
+            ..last
+        };
+        assert_eq!(expired.remaining(true), Some(Duration::ZERO));
+        assert_eq!(expired.remaining(false), Some(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn stalled_last_track_yields_to_the_next_group() {
+        let (track, server, client) = origin().await;
+        let tracks = [&track];
+        let pending = start_candidates(&client, &tracks, &[], false, Some(Duration::from_secs(1)));
+        let (result, mut stalled) = timeout(Duration::from_secs(3), async {
+            tokio::join!(pending, request(&server, "0-1048575"))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Playback)));
+        timeout(Duration::from_secs(2), stalled.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+    }
+
     #[tokio::test]
     async fn video_fallback_keeps_the_ready_audio_when_the_first_range_is_rejected() {
         let (first, failed, client) = origin().await;
@@ -902,7 +969,7 @@ mod tests {
         let videos = [&first, &second];
         let tracks = [&sound];
         let (result, _, _, _) = tokio::join!(
-            start_candidates(&client, &videos, &tracks, false),
+            start_candidates(&client, &videos, &tracks, false, None),
             reject,
             answer(&video),
             answer(&audio)
@@ -917,6 +984,10 @@ mod tests {
     async fn delayed_second_audio_range_does_not_gate_playback_and_can_signal_recovery() {
         let (video, video_server, client) = origin().await;
         let (audio, audio_server, _) = origin().await;
+        let (mut alternative, alternate_server, _) = origin().await;
+        alternative.itag = 2;
+        let formats =
+            crate::youtube::Formats::split_fixture(video.clone(), [audio.clone(), alternative]);
         let serving = client.clone();
         let tracks = [audio.clone()];
         let task = tokio::spawn(async move { start(&serving, &video, &tracks).await });
@@ -950,6 +1021,25 @@ mod tests {
         assert_eq!(relay.failure(), Some(Error::MediaDenied));
         assert!(relay.recovery().avoid(&audio, true));
         assert!(!relay.recovery().avoid(&audio, false));
+
+        let mode = crate::youtube::Mode::Recover(relay.recovery());
+        let serve = async |server: &TcpListener| {
+            reply(&mut request(server, "0-1048575").await, "0-7/8", 8, HEADER).await;
+        };
+        let (result, _, _) = tokio::join!(
+            formats.replace_direct(&client, 720, Some("en"), &mode),
+            serve(&video_server),
+            serve(&alternate_server)
+        );
+        let stream = result.unwrap();
+        assert_eq!(stream.height, 720);
+        assert_eq!(stream.audio[stream.selected].key, "en");
+        assert_eq!(stream.failure(), None);
+        assert!(
+            timeout(Duration::from_millis(50), audio_server.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1021,7 +1111,10 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (result, _) = tokio::join!(start_candidates(&client, &tracks, &[], false), reject);
+        let (result, _) = tokio::join!(
+            start_candidates(&client, &tracks, &[], false, Some(Duration::from_secs(8))),
+            reject
+        );
         assert!(matches!(result, Err(Error::TryLater)));
         assert!(
             timeout(Duration::from_millis(20), unused.accept())
@@ -1431,6 +1524,32 @@ mod tests {
         ] {
             assert_eq!(bounds(bad, 7), None);
         }
+    }
+
+    #[test]
+    fn redirects_stay_within_the_original_media_kind() {
+        let media = Url::parse("https://cdn.googlevideo.com/videoplayback").unwrap();
+        let other_media = Url::parse("https://other.googlevideo.com/videoplayback").unwrap();
+        let hls =
+            Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8")
+                .unwrap();
+        let other_hls = Url::parse(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/moved/index.m3u8",
+        )
+        .unwrap();
+        let external =
+            Url::parse("https://example.org/api/manifest/hls_variant/index.m3u8").unwrap();
+        let video = std::slice::from_ref(&media);
+        let playlist = std::slice::from_ref(&hls);
+        assert!(allowed_redirect(video, &other_media));
+        assert!(allowed_redirect(playlist, &other_hls));
+        assert!(!allowed_redirect(video, &hls));
+        assert!(!allowed_redirect(playlist, &media));
+        assert!(!allowed_redirect(playlist, &external));
+        assert!(!allowed_redirect(std::slice::from_ref(&external), &hls));
+        let redirects = vec![hls; 5];
+        assert!(allowed_redirect(&redirects[..4], &other_hls));
+        assert!(!allowed_redirect(&redirects, &other_hls));
     }
 
     #[test]

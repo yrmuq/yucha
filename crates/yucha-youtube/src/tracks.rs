@@ -3,7 +3,10 @@
 
 //! Direct-format, audio and subtitle handling from YoutubeIE._extract_formats_and_subtitles.
 
-use super::{Error, check_video};
+use super::{
+    Error, check_video,
+    expiry::{self, Clock},
+};
 use serde_json::Value;
 use std::{cmp::Reverse, collections::HashSet};
 use url::Url;
@@ -52,6 +55,8 @@ pub struct Streams {
     pub captions: Vec<Caption>,
     pub hls: Option<Url>,
     pub dash: Vec<crate::segments::Variant>,
+    /// Latest safe time to reuse these media locations for a new playback session.
+    pub valid_until: Option<std::time::Instant>,
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -88,7 +93,7 @@ impl Track {
             return None;
         }
         let url = https(item["url"].as_str()?)?;
-        if !url.host_str()?.ends_with(".googlevideo.com") || url.path() != "/videoplayback" {
+        if !crate::segments::is_media_url(&url) {
             return None;
         }
         let itag = u32::try_from(number(&item["itag"])?).ok()?;
@@ -157,12 +162,42 @@ impl Streams {
     pub(super) fn with_dash(
         player: &Value,
         id: &str,
-        dash: Vec<crate::segments::Variant>,
+        mut dash: Vec<crate::segments::Variant>,
     ) -> Result<Self, Error> {
         check_video(player, id)?;
+        let clock = Clock::new();
+        let data = &player["streamingData"];
+        let mut lifetime = expiry::lifetime(data);
+        if lifetime == Some(0) {
+            return Err(Error::NoDirectStreams);
+        }
+        let mut shared_audio = std::collections::HashMap::new();
+        dash.retain_mut(|variant| {
+            let video_lifetime = clock.timeline_expiry(&variant.video);
+            if video_lifetime == Some(0) {
+                return false;
+            }
+            let separate = !variant.audio.is_empty();
+            variant.audio.retain(|audio| {
+                let left = *shared_audio
+                    .entry(std::sync::Arc::as_ptr(&audio.audio))
+                    .or_insert_with(|| clock.timeline_expiry(&audio.audio));
+                if left == Some(0) {
+                    return false;
+                }
+                lifetime = lifetime.into_iter().chain(left).min();
+                true
+            });
+            if separate && variant.audio.is_empty() {
+                return false;
+            }
+            lifetime = lifetime.into_iter().chain(video_lifetime).min();
+            true
+        });
         let hls = player["streamingData"]["hlsManifestUrl"]
             .as_str()
-            .and_then(|raw| crate::segments::manifest_url(raw, false));
+            .and_then(|raw| crate::segments::manifest_url(raw, false))
+            .filter(|url| clock.fresh(url));
         let duration = player
             .pointer("/videoDetails/lengthSeconds")
             .and_then(number);
@@ -179,6 +214,9 @@ impl Streams {
                 let Some(track) = Track::parse(item, duration) else {
                     continue;
                 };
+                if !clock.fresh(&track.url) {
+                    continue;
+                }
                 if mime.starts_with("video/") {
                     let Some(height) = number(&item["height"]).filter(|v| (1..=16384).contains(v))
                     else {
@@ -279,9 +317,28 @@ impl Streams {
             .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
             .and_then(Value::as_array)
         {
-            captions.extend(items.iter().take(256).filter_map(|item| caption(item, id)));
+            captions.extend(
+                items
+                    .iter()
+                    .take(256)
+                    .filter_map(|item| caption(item, id))
+                    .filter(|track| clock.fresh(&track.url)),
+            );
         }
+        let dash_url = data["dashManifestUrl"]
+            .as_str()
+            .and_then(|raw| crate::segments::manifest_url(raw, true))
+            .filter(|url| clock.fresh(url));
+        let urls = video
+            .iter()
+            .map(|v| &v.track.url)
+            .chain(audio.iter().map(|a| &a.track.url))
+            .chain(captions.iter().map(|c| &c.url))
+            .chain(&hls)
+            .chain(&dash_url);
+        let valid_until = clock.reuse_until(lifetime, urls);
         Ok(Self {
+            valid_until,
             video,
             audio,
             captions,
@@ -335,6 +392,32 @@ mod tests {
          {"url":url,"itag":139,"mimeType":"audio/mp4","bitrate":51000,"audioTrack":{"id":"ru.0","displayName":"Russian original"}}
         ]}})
     }
+    #[test]
+    fn stale_tracks_do_not_hide_a_working_copy_or_extend_reuse() {
+        let mut data = stream();
+        let tracks = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        let mut valid = tracks[0].clone();
+        let raw = "https://cdn.googlevideo.com/videoplayback/id/sample/itag/137?name=x%2By";
+        valid["url"] = json!(raw);
+        tracks[0]["url"] = json!("https://cdn.googlevideo.com/videoplayback?expire=1");
+        tracks.push(valid);
+        data["streamingData"]["hlsManifestUrl"] =
+            json!("https://cdn.googlevideo.com/api/manifest/hls/expire/1");
+        data["streamingData"]["expiresInSeconds"] = json!("9");
+        let streams = Streams::parse(&data, ID).unwrap();
+        assert_eq!(streams.video.len(), 1);
+        assert_eq!(streams.video[0].track.url.as_str(), raw);
+        assert!(streams.hls.is_none());
+        assert!(streams.valid_until.unwrap() <= std::time::Instant::now());
+        data["streamingData"]["expiresInSeconds"] = json!(0);
+        assert_eq!(
+            Streams::parse(&data, ID).err(),
+            Some(Error::NoDirectStreams)
+        );
+    }
+
     #[test]
     fn prefer_complete_original_audio_and_drop_duplicates() {
         let result = Streams::parse(&stream(), ID).unwrap();

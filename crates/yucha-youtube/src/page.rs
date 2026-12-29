@@ -11,14 +11,26 @@ use std::time::{Duration, Instant};
 pub const MAX_PAGE: usize = 8 * 1024 * 1024;
 
 pub fn player_response(page: &str) -> Result<Value, Error> {
+    player_responses(page)?
+        .into_iter()
+        .next()
+        .ok_or(Error::InvalidData)
+}
+
+/// Preserve source order so the caller can check access and video identity
+/// before using additional data from the same watch page.
+pub(crate) fn player_responses(page: &str) -> Result<Vec<Value>, Error> {
     extract(page, true)
 }
 
 pub fn initial_data(page: &str) -> Result<Value, Error> {
-    extract(page, false)
+    extract(page, false)?
+        .into_iter()
+        .next()
+        .ok_or(Error::InvalidData)
 }
 
-fn extract(page: &str, player: bool) -> Result<Value, Error> {
+fn extract(page: &str, player: bool) -> Result<Vec<Value>, Error> {
     if page.is_empty() || page.len() > MAX_PAGE {
         return Err(Error::InvalidData);
     }
@@ -29,22 +41,39 @@ fn extract(page: &str, player: bool) -> Result<Value, Error> {
     let deadline = Instant::now() + Duration::from_millis(500);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context = Context::full(&runtime).map_err(|_| Error::InvalidData)?;
-    let raw: String = context
+    let entries = context
         .with(|ctx| {
             let scanner = ctx.eval::<Function, _>(include_str!("page.js"))?;
-            scanner.call::<_, String>((page, player))
+            scanner.call::<_, Vec<Vec<String>>>((page, player))
         })
         .map_err(|_| Error::InvalidData)?;
-    // A JSON stream handles braces, semicolons and escaped quotes inside video titles.
-    let data = serde_json::Deserializer::from_str(&raw)
-        .into_iter::<Value>()
-        .next()
-        .ok_or(Error::InvalidData)?
-        .map_err(|_| Error::InvalidData)?;
-    if !data.is_object() {
+    // The scanner counts JS code units. Also limit the total in UTF-8 bytes.
+    let mut remaining = 4 * 1024 * 1024usize;
+    let mut results = Vec::new();
+    for entry in entries {
+        let [kind, raw] = entry.as_slice() else {
+            return Err(Error::InvalidData);
+        };
+        remaining = remaining.checked_sub(raw.len()).ok_or(Error::InvalidData)?;
+        let mut data: Value = serde_json::from_str(raw).map_err(|_| Error::InvalidData)?;
+        if kind == "config" {
+            let Some(response) = data.pointer_mut("/args/player_response") else {
+                continue;
+            };
+            data = match response.take() {
+                Value::String(raw) => serde_json::from_str(&raw).map_err(|_| Error::InvalidData)?,
+                value => value,
+            };
+        }
+        if !data.is_object() {
+            return Err(Error::InvalidData);
+        }
+        results.push(data);
+    }
+    if results.is_empty() {
         return Err(Error::InvalidData);
     }
-    Ok(data)
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -70,6 +99,46 @@ mod tests {
         );
     }
     #[test]
+    fn decodes_player_data_in_source_order_without_skipping_denials() {
+        let page = r#"
+          <script>
+            window["ytInitialPlayerResponse"] = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}};
+            ytplayer.config = {"args":{"player_response":"{\"videoDetails\":{\"videoId\":\"abc\"}}"}};
+            ytplayer.config.args.player_response = '{"title":"second"}';
+            ytplayer.bootstrapPlayerResponse = JSON.parse ( "{\"title\":\"third\"}" );
+            player_response = JSON.parse('\x7b\x22title\x22:\x22it\'s fine\x22\u007d');
+          </script>
+          <script id='yt-initial-player-response' type='application/json'>{"title":"last"}</script>"#;
+        let items = player_responses(page).unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0], player_response(page).unwrap());
+        assert_eq!(items[0]["playabilityStatus"]["status"], "LOGIN_REQUIRED");
+        assert_eq!(items[1]["videoDetails"]["videoId"], "abc");
+        assert_eq!(items[2]["title"], "second");
+        assert_eq!(items[3]["title"], "third");
+        assert_eq!(items[4]["title"], "it's fine");
+        assert_eq!(items[5]["title"], "last");
+    }
+
+    #[test]
+    fn ignores_decoy_assignments_in_comments_strings_and_unrelated_json() {
+        let page = r#"
+          <!-- <script>ytInitialPlayerResponse = {}</script> -->
+          <script type="application/json">{"text":"ytInitialPlayerResponse = {}"}</script>
+          <script>
+            // ytInitialPlayerResponse = {};
+            /* window.ytInitialPlayerResponse = {}; */
+            const a = 'player_response = {}';
+            const b = "ytplayer.config.args.player_response = {}";
+            const c = `ytplayer.bootstrapPlayerResponse = {}`;
+            ytplayer.config = {"args":{"player_response":{"title":"real"}}};
+          </script>"#;
+        let items = player_responses(page).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "real");
+    }
+
+    #[test]
     fn never_evaluate_page_code_or_accept_unbounded_data() {
         for text in [
             "",
@@ -79,9 +148,14 @@ mod tests {
             "ytInitialPlayerResponse=null",
             "ytInitialPlayerResponse=[1]",
             "myytInitialPlayerResponse={}",
+            "ytInitialPlayerResponse={} || sideEffect()",
+            "ytInitialPlayerResponse=JSON.parse('{}'+sideEffect())",
+            "ytInitialPlayerResponse=JSON.parse('{}',sideEffect)",
+            r#"ytInitialPlayerResponse=JSON.parse('{\q}')"#,
         ] {
             assert!(player_response(text).is_err(), "{text}");
         }
         assert!(player_response(&"x".repeat(MAX_PAGE + 1)).is_err());
+        assert!(player_responses(&"player_response={};".repeat(17)).is_err());
     }
 }

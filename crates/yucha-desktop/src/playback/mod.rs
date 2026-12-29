@@ -29,6 +29,15 @@ pub enum Event {
     Failed(Error),
 }
 
+fn record_failure(events: &mut Vec<Event>, video_failed: bool) {
+    if video_failed {
+        // A pending EOF from this batch must not advance the queue during recovery.
+        events.retain(|event| !matches!(event, Event::Loaded | Event::Ended));
+    } else {
+        events.push(Event::Failed(Error::Playback));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Track {
     pub id: i64,
@@ -59,6 +68,7 @@ impl Buffering {
 pub struct Player {
     client: Option<Client>,
     stream: Option<Stream>,
+    video_failed: bool,
     next_cache_poll: Instant,
     buffering: Buffering,
     buffered: Vec<(f64, f64)>,
@@ -184,9 +194,14 @@ fn resolution(points: Vec2, density: f32, limit: usize) -> [usize; 2] {
 
 impl Player {
     pub fn new(ctx: &Context) -> Self {
+        Self::with_client(Client::open(ctx).ok())
+    }
+
+    fn with_client(client: Option<Client>) -> Self {
         Self {
-            client: Client::open(ctx).ok(),
+            client,
             stream: None,
+            video_failed: false,
             next_cache_poll: Instant::now(),
             buffering: Buffering::default(),
             buffered: Vec::new(),
@@ -212,7 +227,7 @@ impl Player {
     }
 
     pub fn waiting_for_video(&self) -> bool {
-        self.loaded && !self.paused && !self.ended && self.buffering.stalled
+        self.video_failed || (self.loaded && !self.paused && !self.ended && self.buffering.stalled)
     }
 
     pub fn buffered_ranges(&self) -> &[(f64, f64)] {
@@ -233,6 +248,7 @@ impl Player {
             match change {
                 Change::Loaded => {
                     self.loaded = true;
+                    self.video_failed = false;
                     self.ended = false;
                     read_tracks = true;
                     self.duration = duration_or(number(client, "duration", 0.), self.duration);
@@ -240,12 +256,17 @@ impl Player {
                 }
                 Change::Failed => {
                     self.loaded = false;
-                    self.stream = None;
-                    self.texture = None;
-                    self.duration = 0.;
+                    // Keep the source and position for recovery on the next resolver poll.
+                    self.video_failed = self.stream.is_some();
+                    if self.video_failed {
+                        ctx.request_repaint();
+                    } else {
+                        self.texture = None;
+                        self.duration = 0.;
+                    }
                     self.tracks.clear();
                     self.buffered.clear();
-                    events.push(Event::Failed(Error::Playback));
+                    record_failure(&mut events, self.video_failed);
                 }
                 Change::Ended | Change::Property("eof-reached") => {
                     let end = matches!(change, Change::Ended)
@@ -259,10 +280,14 @@ impl Player {
                     "duration" if self.loaded => {
                         self.duration = duration_or(number(client, key, 0.), self.duration)
                     }
-                    "time-pos" => self.position = number(client, key, self.position),
+                    "time-pos" if !self.video_failed => {
+                        self.position = number(client, key, self.position)
+                    }
                     "speed" => self.speed = number(client, key, self.speed),
                     "volume" => self.volume = number(client, key, self.volume),
-                    "pause" => self.paused = client.get(key).as_deref() == Some("yes"),
+                    "pause" if !self.video_failed => {
+                        self.paused = client.get(key).as_deref() == Some("yes")
+                    }
                     "mute" => self.muted = client.get(key).as_deref() == Some("yes"),
                     "track-list" => read_tracks = true,
                     _ => (),
@@ -319,7 +344,7 @@ impl Player {
         }
         let position = position.max(0.);
         let same_video = self
-            .youtube()
+            .youtube_source()
             .is_some_and(|old| !stream.video_id.is_empty() && old.video_id == stream.video_id);
         let metadata = stream.duration.unwrap_or_default().as_secs_f64();
         let duration = duration_or(if same_video { self.duration } else { 0. }, metadata);
@@ -355,6 +380,7 @@ impl Player {
 
     fn clear(&mut self) {
         self.stream = None;
+        self.video_failed = false;
         self.buffered.clear();
         self.next_cache_poll = Instant::now();
         self.buffering = Buffering::default();

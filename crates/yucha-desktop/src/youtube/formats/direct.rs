@@ -26,6 +26,7 @@ pub(super) fn adapt_for_locale(
     };
     let mut formats = Formats::new(info.details.title);
     formats.video_id = info.details.id;
+    formats.valid_until = info.streams.valid_until;
     formats.chapters = info.details.chapters;
     formats.duration = info
         .details

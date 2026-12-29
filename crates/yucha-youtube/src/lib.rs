@@ -9,6 +9,7 @@
 mod client;
 mod dash;
 mod dash_segments;
+mod expiry;
 pub mod hls;
 mod login;
 pub mod segments;
@@ -17,6 +18,7 @@ pub mod collection;
 mod metadata;
 pub use metadata::{Chapter, Thumbnail, VideoDetails};
 mod page;
+mod responses;
 mod tracks;
 
 pub use page::{MAX_PAGE, initial_data, player_response};
@@ -85,7 +87,7 @@ impl VideoInfo {
     }
 
     pub fn from_page(page: &str, id: &str) -> Result<Self, Error> {
-        let player = player_response(page)?;
+        let player = responses::watch(page, id)?;
         let streams = Streams::parse(&player, id)?;
         let initial = initial_data(page).ok();
         let details = VideoDetails::parse(&player, initial.as_ref()).ok_or(Error::InvalidData)?;

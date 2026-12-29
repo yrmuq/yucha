@@ -4,7 +4,7 @@
 //! Native YouTube player requests. A session is bound to the YouTube origin,
 //! independent of the client that fetches the resulting media.
 
-use crate::{Error, MAX_PAGE, VideoInfo, login};
+use crate::{Error, MAX_PAGE, VideoInfo, login, responses};
 use reqwest::{
     Client, ClientBuilder, Request, StatusCode,
     header::{COOKIE, HeaderValue, USER_AGENT},
@@ -94,31 +94,52 @@ pub struct YoutubeClient {
     responses: Option<std::sync::Arc<std::sync::Mutex<tests::Script>>>,
 }
 
+struct WebRequest {
+    version: String,
+    player: Option<Value>,
+    data: Option<Value>,
+}
+
 enum Source {
-    Ready(VideoInfo),
+    Ready(Box<VideoInfo>),
     Manifest {
         url: url::Url,
         player: Value,
         data: Option<Value>,
+        fallback: Option<Box<VideoInfo>>,
     },
 }
 
 impl Source {
-    fn parse(player: Value, id: &str, data: Option<Value>) -> Result<Self, ClientError> {
-        let result = VideoInfo::from_player(&player, id, data.as_ref());
+    fn parse(mut player: Value, id: &str, mut data: Option<Value>) -> Result<Self, ClientError> {
+        Self::read(&mut player, id, &mut data)
+    }
+
+    fn read(player: &mut Value, id: &str, data: &mut Option<Value>) -> Result<Self, ClientError> {
+        let result = VideoInfo::from_player(player, id, data.as_ref());
         let needs_manifest = match &result {
             Ok(info) => !info.streams.has_direct(),
             Err(Error::NoDirectStreams) => true,
             _ => false,
         };
         if needs_manifest
+            && crate::expiry::lifetime(&player["streamingData"]) != Some(0)
             && let Some(url) = player["streamingData"]["dashManifestUrl"]
                 .as_str()
                 .and_then(|raw| crate::segments::manifest_url(raw, true))
+            && crate::expiry::Clock::new().fresh(&url)
         {
-            return Ok(Self::Manifest { url, player, data });
+            return Ok(Self::Manifest {
+                url,
+                player: player.take(),
+                data: data.take(),
+                fallback: result.ok().map(Box::new),
+            });
         }
-        result.map(Self::Ready).map_err(ClientError::Parse)
+        result
+            .map(Box::new)
+            .map(Self::Ready)
+            .map_err(ClientError::Parse)
     }
 }
 
@@ -216,19 +237,28 @@ impl YoutubeClient {
 
     async fn resolve(&self, id: &str, source: Source) -> Result<VideoInfo, ClientError> {
         match source {
-            Source::Ready(info) => Ok(info),
+            Source::Ready(info) => Ok(*info),
             Source::Manifest {
                 url,
                 mut player,
                 data,
+                fallback,
             } => {
                 // A media origin must never receive the account cookie.
-                let request = self
-                    .http
-                    .get(url.clone())
-                    .header(USER_AGENT, AGENT)
-                    .build()?;
-                let xml = self.send(request, MAX_MANIFEST, false).await?;
+                let mut request = self.http.get(url.clone()).header(USER_AGENT, AGENT);
+                if fallback.is_some() {
+                    request = request.timeout(Duration::from_secs(2));
+                }
+                let xml = match self.send(request.build()?, MAX_MANIFEST, false).await {
+                    Err(
+                        error @ (ClientError::Network
+                        | ClientError::Timeout
+                        | ClientError::Parse(Error::InvalidData)),
+                    ) => {
+                        return fallback.map(|info| *info).ok_or(error);
+                    }
+                    result => result?,
+                };
                 let id = id.to_owned();
                 tokio::task::spawn_blocking(move || {
                     let variants = if crate::dash::expand(&mut player, &xml) {
@@ -250,10 +280,10 @@ impl YoutubeClient {
 
     /// Use the same anonymous player format as dev.24. A verified web session
     /// stays on the web client version supplied by its own watch page.
-    async fn player(&self, id: &str, version: Option<&str>) -> Result<VideoInfo, ClientError> {
-        let (name, version) = match (&self.session, version) {
+    async fn player(&self, id: &str, web: Option<WebRequest>) -> Result<VideoInfo, ClientError> {
+        let (name, version) = match (&self.session, web.as_ref()) {
             (None, None) => ("IOS", "20.03.02"),
-            (Some(_), Some(version)) => ("WEB", version),
+            (Some(_), Some(request)) => ("WEB", request.version.as_str()),
             _ => return Err(ClientError::InvalidSession),
         };
         let request = self
@@ -270,10 +300,20 @@ impl YoutubeClient {
         let source = tokio::task::spawn_blocking(move || {
             let player: Value =
                 serde_json::from_str(&text).map_err(|_| ClientError::Parse(Error::InvalidData))?;
+            let mut player = responses::unpack(player).map_err(ClientError::Parse)?;
             if signed && login::response_state(&player) != Some(true) {
                 return Err(ClientError::InvalidSession);
             }
-            Source::parse(player, &video_id, None)
+            let data = if let Some(web) = web {
+                crate::check_video(&player, &video_id).map_err(ClientError::Parse)?;
+                if let Some(initial) = web.player {
+                    responses::supplement(&mut player, initial);
+                }
+                web.data
+            } else {
+                None
+            };
+            Source::parse(player, &video_id, data)
         })
         .await
         .map_err(|_| ClientError::Unavailable)??;
@@ -300,36 +340,43 @@ impl YoutubeClient {
         let page = self.fetch(self.http.get(url).build()?, MAX_PAGE).await?;
         let signed = self.signed_in();
         let video_id = id.to_owned();
-        let (info, version) = tokio::task::spawn_blocking(move || {
+        let (info, web) = tokio::task::spawn_blocking(move || {
+            let response = responses::watch(&page, &video_id);
             let version = if signed {
-                match login::parse(&page) {
-                    Some(state) if state.login == Some(true) => state.version,
-                    _ => return (Err(ClientError::InvalidSession), None),
+                let state = login::parse(&page).unwrap_or_default();
+                let confirmed = response.as_ref().ok().and_then(login::response_state);
+                if state.login == Some(false)
+                    || confirmed == Some(false)
+                    || state.login.or(confirmed) != Some(true)
+                {
+                    return (Err(ClientError::InvalidSession), None);
                 }
+                state.version
             } else {
                 None
             };
-            let response = crate::player_response(&page);
-            // A wrapped player response can contain its own logout marker.
-            if signed
-                && response
-                    .as_ref()
-                    .is_ok_and(|p| login::response_state(p) == Some(false))
+            let mut data = if with_metadata
+                || page.contains("chapteredPlayerBarRenderer")
+                || page.contains("macroMarkersListRenderer")
             {
-                return (Err(ClientError::InvalidSession), None);
-            }
-            let info = response.map_err(ClientError::Parse).and_then(|player| {
-                let data = if with_metadata
-                    || page.contains("chapteredPlayerBarRenderer")
-                    || page.contains("macroMarkersListRenderer")
-                {
-                    crate::initial_data(&page).ok()
-                } else {
-                    None
-                };
-                Source::parse(player, &video_id, data)
+                crate::initial_data(&page).ok()
+            } else {
+                None
+            };
+            let mut initial = None;
+            let info = response.map_err(ClientError::Parse).and_then(|mut player| {
+                let result = Source::read(&mut player, &video_id, &mut data);
+                if result.is_err() {
+                    initial = Some(player);
+                }
+                result
             });
-            (info, version)
+            let web = version.map(|version| WebRequest {
+                version,
+                player: initial,
+                data,
+            });
+            (info, web)
         })
         .await
         .map_err(|_| ClientError::Unavailable)?;
@@ -337,11 +384,10 @@ impl YoutubeClient {
             Ok(source) => self.resolve(id, source).await,
             Err(error) => Err(error),
         };
-        match (result, version) {
-            (
-                Err(ClientError::Parse(Error::InvalidData | Error::NoDirectStreams)),
-                Some(version),
-            ) => self.player(id, Some(&version)).await,
+        match (result, web) {
+            (Err(ClientError::Parse(Error::InvalidData | Error::NoDirectStreams)), Some(web)) => {
+                self.player(id, Some(web)).await
+            }
             (result, _) => result,
         }
     }
@@ -533,6 +579,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_dash_failure_keeps_hls_but_respects_rate_limits() {
+        let mut player = sample();
+        let hls = "https://cdn.googlevideo.com/api/manifest/hls_variant/id/test";
+        player["streamingData"] = json!({
+            "hlsManifestUrl":hls,
+            "dashManifestUrl":"https://cdn.googlevideo.com/api/manifest/dash/id/test"
+        });
+        for status in [StatusCode::GATEWAY_TIMEOUT, StatusCode::TOO_MANY_REQUESTS] {
+            let (client, script) = saved([watch(LOGIN, player.clone())]);
+            script
+                .lock()
+                .unwrap()
+                .replies
+                .push_back((status, String::new()));
+            let result = client.playback(ID).await;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(result.err(), Some(ClientError::TryLater));
+            } else {
+                assert_eq!(result.unwrap().streams.hls.unwrap().as_str(), hls);
+            }
+            assert_eq!(script.lock().unwrap().requests.len(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn only_an_authorized_player_can_offer_a_segmented_playlist() {
         let url = "https://manifest.googlevideo.com/api/manifest/hls_variant/id/test";
         let mut player = sample();
@@ -702,6 +773,100 @@ mod tests {
                 "2.20261229.00.00"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn one_watch_request_collects_only_the_requested_video() {
+        let mut first = sample();
+        let mut other = sample();
+        other["videoDetails"]["videoId"] = json!("12345678901");
+        other["streamingData"]["formats"][0]["height"] = json!(2160);
+        first["streamingData"] = json!({"adaptiveFormats":[{
+            "mimeType":"video/mp4","height":1080,"itag":137,
+            "url":"https://v.googlevideo.com/videoplayback/id/current/itag/137"}]});
+        let mut second = sample();
+        second["streamingData"] = json!({"expiresInSeconds":60,"adaptiveFormats":[{
+            "mimeType":"audio/mp4","itag":140,"url":"https://a.googlevideo.com/videoplayback"}]});
+        let config = json!({"args":{"player_response":second.to_string()}});
+        let html = format!(
+            "{}{}<script>ytplayer.config={config};</script>",
+            watch(LOGIN, first),
+            watch("", other)
+        );
+        let info = VideoInfo::from_page(&html, ID).unwrap();
+        assert_eq!(info.streams.video.len(), 1);
+        assert_eq!(info.streams.video[0].height, 1080);
+        assert_eq!(info.streams.audio[0].track.itag, 140);
+        assert!(info.streams.valid_until.is_some());
+        let (client, script) = saved([html]);
+        assert!(client.playback(ID).await.unwrap().streams.has_direct());
+        assert_eq!(script.lock().unwrap().requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn extra_player_data_never_overrides_an_explicit_refusal_or_logout() {
+        let blocked = json!({"playabilityStatus":{"status":"LOGIN_REQUIRED"}});
+        let (client, _) = saved([format!("{}{}", watch(LOGIN, sample()), watch("", blocked))]);
+        assert_eq!(
+            client.playback(ID).await.err(),
+            Some(ClientError::Parse(Error::SignIn))
+        );
+        for first in [true, false] {
+            for logout in [true, false] {
+                let mut denied = sample();
+                let error = if logout {
+                    denied["responseContext"]["mainAppWebResponseContext"]["loggedOut"] =
+                        json!(true);
+                    ClientError::InvalidSession
+                } else {
+                    denied["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
+                    ClientError::Parse(Error::SignIn)
+                };
+                let blocked =
+                    format!("<script>ytplayer.bootstrapPlayerResponse = {denied};</script>");
+                let allowed = watch("", sample());
+                let page = if first {
+                    format!("{LOGIN}{blocked}{allowed}")
+                } else {
+                    format!("{LOGIN}{allowed}{blocked}")
+                };
+                let (client, script) = saved([page]);
+                assert_eq!(client.playback(ID).await.err(), Some(error));
+                assert_eq!(script.lock().unwrap().requests.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapped_web_response_confirms_the_session_and_explicit_logout_still_wins() {
+        let raw = serde_json::to_string(&sample().to_string()).unwrap();
+        let html = format!("<script>ytInitialPlayerResponse = JSON.parse({raw});</script>");
+        let (client, _) = saved([html.clone()]);
+        assert!(client.playback(ID).await.is_ok());
+        let (client, _) = saved([format!("{GUEST}{html}")]);
+        assert_eq!(
+            client.playback(ID).await.err(),
+            Some(ClientError::InvalidSession)
+        );
+    }
+
+    #[tokio::test]
+    async fn web_request_keeps_watch_metadata_but_drops_expired_locations() {
+        let mut initial = sample();
+        initial["streamingData"] = json!({"expiresInSeconds":"0",
+            "dashManifestUrl":"https://cdn.googlevideo.com/api/manifest/dash"});
+        initial["videoDetails"]["title"] = json!("Watch title");
+        initial["videoDetails"]["lengthSeconds"] = json!("302");
+        let mut second = sample();
+        second["videoDetails"] = json!({"videoId":ID});
+        let wrapped = json!({"playerResponse":second.to_string()});
+        let (client, script) = saved([watch(LOGIN, initial), wrapped.to_string()]);
+        let info = client.playback(ID).await.unwrap();
+        assert_eq!(info.details.title, "Watch title");
+        assert_eq!(info.details.duration, Some(302));
+        let script = script.lock().unwrap();
+        assert_eq!(script.requests.len(), 2);
+        assert_eq!(script.requests[1].url().as_str(), PLAYER);
     }
 
     #[tokio::test]
