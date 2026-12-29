@@ -306,3 +306,54 @@ fn buffered_ranges_are_clipped_without_filling_gaps() {
     );
     assert!(cache_ranges(None, 0., 0.).is_empty());
 }
+
+#[test]
+#[ignore = "requires libmpv and isolated yt-dlp and qjs test doubles beside the test binary"]
+fn youtube_backup() {
+    assert_eq!(
+        std::env::var("YUCHA_TEST_MPV_HOOK").as_deref(),
+        Ok("fixture")
+    );
+    let ctx = Context::default();
+    let mut player = Player::new(&ctx);
+    assert!(player.available());
+    let mut resolver = crate::youtube::Resolver::new(&ctx);
+    let mut cookie = tempfile::NamedTempFile::new().unwrap();
+    cookie
+        .write_all(
+            b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture_cookie\n",
+        )
+        .unwrap();
+    let session = crate::youtube::browser::Session::Imported(cookie.path().into());
+    resolver
+        .request(
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            720,
+            None,
+            None,
+            Some(session),
+            crate::youtube::Mode::Play,
+        )
+        .unwrap();
+    let start = Instant::now();
+    let stream = loop {
+        if let Some(result) = resolver.poll() {
+            break result.unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(stream.backup().is_some());
+    player.stream(&stream, 0., false).unwrap();
+    while player.position < 0.25 {
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            player.poll(&ctx, egui::vec2(320., 180.));
+        });
+        output.textures_delta.clear();
+        assert!(!player.video_failed);
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(player.loaded);
+    assert_eq!(player.youtube().unwrap().title, "Backup fixture");
+}

@@ -72,7 +72,42 @@ pub enum Session {
 
 impl Session {
     pub fn current() -> Option<Self> {
+        let dir = CHANNEL.config_dir().ok()?;
+        Self::playback(&dir)
+    }
+
+    pub fn selection() -> Option<Self> {
         Self::read(&CHANNEL.config_dir().ok()?)
+    }
+
+    fn playback(dir: &Path) -> Option<Self> {
+        Self::load(dir, true)
+    }
+
+    pub(super) fn import(&self, jar: &str) -> io::Result<Self> {
+        let dir = CHANNEL.config_dir()?;
+        self.store(&dir, jar)
+    }
+
+    fn store(&self, dir: &Path, jar: &str) -> io::Result<Self> {
+        let snapshot = dir.join(IMPORTED);
+        if let Self::Imported(path) = self {
+            Self::write(dir, Some(self))?;
+            if *path != snapshot && snapshot.try_exists()? {
+                fs::remove_file(snapshot)?;
+            }
+            return Ok(self.clone());
+        }
+        let Self::Browser { key, path } = self else {
+            unreachable!()
+        };
+        if !valid_path(path) || !path.is_dir() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let data = json!({"browser": key, "profile": path, "snapshot": true});
+        save_private(&snapshot, jar.as_bytes())?;
+        save_private(&dir.join(SELECTION), data.to_string().as_bytes())?;
+        Ok(Self::Imported(snapshot))
     }
 
     pub fn supported(&self) -> bool {
@@ -87,6 +122,10 @@ impl Session {
     }
 
     fn read(dir: &Path) -> Option<Self> {
+        Self::load(dir, false)
+    }
+
+    fn load(dir: &Path, playback: bool) -> Option<Self> {
         let file = dir.join(SELECTION);
         if let Ok(meta) = file.symlink_metadata() {
             if !meta.is_file() || meta.len() > 32768 {
@@ -96,6 +135,9 @@ impl Session {
             if let Some(path) = data.get("file") {
                 let path = PathBuf::from(path.as_str()?);
                 return valid_path(&path).then_some(Self::Imported(path));
+            }
+            if playback && data["snapshot"] == true {
+                return Some(Self::Imported(dir.join(IMPORTED)));
             }
             let key = BROWSERS.iter().find(|b| b.key == data["browser"])?.key;
             let path = PathBuf::from(data["profile"].as_str()?);
@@ -557,6 +599,29 @@ mod tests {
         fs::write(portable.join("times.json"), "{}").unwrap();
         let j = found.portable(&base.join("other.AppImage")).unwrap();
         assert_ne!(i, j);
+    }
+
+    #[test]
+    fn browser_import_is_private_reusable_and_scoped_to_the_chosen_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Session::Browser {
+            key: "firefox",
+            path: dir.path().to_owned(),
+        };
+        let saved = profile.store(dir.path(), "test snapshot").unwrap();
+        assert!(Session::playback(dir.path()).unwrap() == saved);
+        assert!(Session::read(dir.path()).unwrap() == profile);
+        let path = dir.path().join(IMPORTED);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        let other = dir.path().join("export.txt");
+        fs::write(&other, "external").unwrap();
+        let file = Session::Imported(other.clone());
+        file.store(dir.path(), "ignored").unwrap();
+        assert!(!path.exists());
+        assert!(Session::playback(dir.path()).unwrap() == file);
+        Session::write(dir.path(), None).unwrap();
+        assert_eq!(fs::read_to_string(other).unwrap(), "external");
     }
 
     #[test]

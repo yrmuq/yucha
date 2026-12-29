@@ -311,7 +311,7 @@ impl Formats {
                 selected,
                 captions: self.captions.clone(),
                 valid_until: self.valid_until,
-                relay,
+                source: crate::youtube::Source::Relay(relay),
             });
         }
         Err(failure)

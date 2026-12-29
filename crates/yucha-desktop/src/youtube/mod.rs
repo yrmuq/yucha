@@ -4,6 +4,8 @@
 //! Resolve only canonical YouTube videos. Keep upstream URLs private.
 
 mod auth;
+mod backup;
+pub(crate) use backup::mpv_options;
 pub(crate) mod browser;
 mod captions;
 mod expiry;
@@ -12,7 +14,7 @@ mod hls;
 mod relay;
 mod segments;
 mod ytdlp;
-pub(crate) use ytdlp::show_tool_versions;
+pub(crate) use ytdlp::{format as youtube_format, show_tool_versions};
 
 pub use captions::{Caption, CaptionFile, CaptionJob};
 use formats::Formats;
@@ -71,7 +73,13 @@ pub struct Stream {
     pub selected: usize,
     pub captions: Vec<Caption>,
     valid_until: Option<Instant>,
-    relay: Arc<relay::Relay>,
+    source: Source,
+}
+
+#[derive(Clone)]
+enum Source {
+    Relay(Arc<relay::Relay>),
+    Mpv(Arc<backup::Backup>),
 }
 
 impl Stream {
@@ -81,15 +89,31 @@ impl Stream {
     }
 
     pub fn failure(&self) -> Option<Error> {
-        self.relay.failure()
+        match &self.source {
+            Source::Relay(relay) => relay.failure(),
+            Source::Mpv(_) => None,
+        }
     }
 
     pub fn recovery(&self) -> Mode {
-        Mode::Recover(self.relay.recovery())
+        Mode::Recover(match &self.source {
+            Source::Relay(relay) => relay.recovery(),
+            Source::Mpv(_) => Default::default(),
+        })
     }
 
     pub(crate) fn source(&self) -> &str {
-        &self.relay.source
+        match &self.source {
+            Source::Relay(relay) => &relay.source,
+            Source::Mpv(backup) => &backup.url,
+        }
+    }
+
+    pub(crate) fn backup(&self) -> Option<&backup::Backup> {
+        match &self.source {
+            Source::Mpv(backup) => Some(backup),
+            Source::Relay(_) => None,
+        }
     }
 }
 
@@ -186,7 +210,8 @@ impl Cached {
     }
 }
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(65);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_CACHED: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -198,6 +223,11 @@ pub struct Verified {
 }
 
 impl Verified {
+    pub fn save(&mut self) -> std::io::Result<bool> {
+        self.session = self.session.import(&self.cookies)?;
+        Ok(auth::account(&self.cookies))
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(session: browser::Session) -> Self {
         Self {
@@ -215,6 +245,7 @@ struct MediaConnection {
 
 #[derive(Default, Clone)]
 struct Cache {
+    trace: crate::diagnostics::Trace,
     media: Arc<Mutex<Option<MediaConnection>>>,
     entries: Arc<Mutex<VecDeque<Cached>>>,
 }
@@ -308,6 +339,7 @@ pub enum Mode {
 type Progress = Option<Result<String, Error>>;
 
 struct Preparation {
+    stamp: Option<Stamp>,
     request: Request,
     height: u16,
     started: Instant,
@@ -324,7 +356,10 @@ impl Preparation {
     }
 
     fn matches(&self, request: &Request, height: u16) -> bool {
-        self.request == *request && self.height == height && self.fresh(None)
+        self.request == *request
+            && self.height == height
+            && self.fresh(None)
+            && self.stamp == request.stamp()
     }
 
     fn poll_title(&mut self, now: Instant) -> Option<String> {
@@ -353,7 +388,6 @@ impl Preparation {
                 Ok(Some(Err(error))) => Some(Err(*error)),
                 _ => None,
             },
-            _ = tokio::time::sleep(Duration::from_millis(750)) => None,
         };
         let result = result.map(|r| {
             r.and_then(|stream| match stream.failure() {
@@ -392,6 +426,8 @@ pub struct Resolver {
     runtime: Option<Runtime>,
     job: Option<Job>,
     next: Option<Preparation>,
+    extra: Option<Preparation>,
+    queued: VecDeque<String>,
     cache: Cache,
 }
 
@@ -402,6 +438,8 @@ impl Resolver {
             runtime: None,
             job: None,
             next: None,
+            extra: None,
+            queued: VecDeque::new(),
             cache: Cache::default(),
         }
     }
@@ -431,7 +469,7 @@ impl Resolver {
         self.runtime()?.spawn(async move {
             tokio::select! {
                 _ = sender.closed() => (),
-                result = timeout(Duration::from_secs(30), auth::verify(proxy.as_ref(), &session)) => {
+                result = timeout(Duration::from_secs(30), auth::cookies(&session)) => {
                     let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|cookies| Verified { session, proxy, cookies }));
                     ctx.request_repaint();
                 }
@@ -440,19 +478,97 @@ impl Resolver {
         Ok(receiver)
     }
 
+    pub fn trace(&self) -> &crate::diagnostics::Trace {
+        &self.cache.trace
+    }
+
+    pub fn enqueue(&mut self, watch: &str) {
+        if let Some(url) = video_url(watch)
+            && !self.queued.contains(&url)
+        {
+            self.queued.push_back(url);
+        }
+    }
+
+    pub fn has_queue(&self) -> bool {
+        self.extra.is_some() || !self.queued.is_empty()
+    }
+
+    // Keep a warm relay for the next video. Other locally added links share the
+    // metadata cache; release their media buffers as each lookup completes.
+    pub fn prepare_added(
+        &mut self,
+        height: u16,
+        proxy: Option<Proxy>,
+        session: Option<browser::Session>,
+        local: impl Fn(&str) -> bool,
+    ) -> Option<(String, String)> {
+        let proxy = proxy.map(route).transpose().ok()?;
+        let mut update = None;
+        if let Some(extra) = &mut self.extra {
+            let watch = extra.request.watch.clone();
+            if local(&watch)
+                && extra.matches(
+                    &Request {
+                        watch: watch.clone(),
+                        proxy: proxy.clone(),
+                        session: session.clone(),
+                    },
+                    height,
+                )
+            {
+                let finished = extra.task.is_finished();
+                update = extra.poll_title(Instant::now()).map(|title| (watch, title));
+                if !finished {
+                    return update;
+                }
+            }
+            self.extra = None;
+        }
+        if self.pending() && self.next.as_ref().is_some_and(|p| !p.task.is_finished()) {
+            return update;
+        }
+        while let Some(watch) = self.queued.pop_front() {
+            if local(&watch) {
+                self.extra = self
+                    .prepare(
+                        Request {
+                            watch,
+                            proxy,
+                            session,
+                        },
+                        height,
+                        0,
+                    )
+                    .ok();
+                break;
+            }
+        }
+        update
+    }
+
     pub fn prepare_next(
         &mut self,
         watch: &str,
         height: u16,
         proxy: Option<Proxy>,
+        session: Option<browser::Session>,
     ) -> Result<Option<String>, Error> {
         let watch = video_url(watch).ok_or(Error::InvalidUrl)?;
         let proxy = proxy.map(route).transpose()?;
+        self.queued.retain(|url| url != &watch);
         let request = Request {
             watch,
             proxy,
-            session: None,
+            session,
         };
+        if self
+            .extra
+            .as_ref()
+            .is_some_and(|p| p.matches(&request, height))
+        {
+            self.next = self.extra.take();
+        }
         let mut retries = 0;
         if let Some(next) = self.next.as_mut()
             && next.matches(&request, height)
@@ -465,17 +581,30 @@ impl Resolver {
             retries = next.retries + 1;
         }
         self.next = None;
+        self.next = Some(self.prepare(request, height, retries)?);
+        Ok(None)
+    }
+
+    fn prepare(
+        &mut self,
+        request: Request,
+        height: u16,
+        retries: usize,
+    ) -> Result<Preparation, Error> {
+        let stamp = request.stamp();
         let background = request.clone();
         let cache = self.cache.clone();
         let (sender, title) = watch::channel(None);
+        let ctx = self.ctx.clone();
         let task = self.runtime()?.spawn(async move {
+            cache.trace.record("YouTube prefetch started");
             let result = timeout(
                 RESOLVE_TIMEOUT,
                 resolve(
                     background,
                     height,
                     None,
-                    cache,
+                    cache.clone(),
                     Mode::Prepare,
                     Some(&sender),
                 ),
@@ -484,10 +613,15 @@ impl Resolver {
             .unwrap_or(Err(Error::Timeout));
             if let Err(error) = &result {
                 sender.send_replace(Some(Err(*error)));
+                cache.trace.record("YouTube prefetch failed");
+            } else {
+                cache.trace.record("YouTube prefetch ready");
             }
+            ctx.request_repaint();
             result
         });
-        self.next = Some(Preparation {
+        Ok(Preparation {
+            stamp,
             request,
             height,
             started: Instant::now(),
@@ -495,18 +629,7 @@ impl Resolver {
             title,
             retry_at: None,
             retries,
-        });
-        Ok(None)
-    }
-
-    pub fn defer_preparation(&mut self) {
-        if self
-            .next
-            .as_ref()
-            .is_some_and(|next| !next.task.is_finished())
-        {
-            self.cancel_preparation();
-        }
+        })
     }
 
     pub fn cancel_preparation(&mut self) {
@@ -525,10 +648,10 @@ impl Resolver {
         self.cancel();
         let request = Request {
             watch: video_url(watch).ok_or(Error::InvalidUrl)?,
-            proxy: proxy.map(route).transpose()?,
+            proxy: proxy.clone().map(route).transpose()?,
             session,
         };
-        self.start(request, height, audio, mode)
+        self.start(request, height, audio, mode, proxy)
     }
 
     pub fn after_login(
@@ -539,6 +662,7 @@ impl Resolver {
         verified: Verified,
         audio: Option<String>,
     ) -> Result<(), Error> {
+        let settings = proxy.clone();
         let proxy = proxy.map(route).transpose()?;
         if proxy != verified.proxy {
             return Err(Error::Proxy);
@@ -549,7 +673,13 @@ impl Resolver {
             session: Some(verified.session),
         };
         self.cancel();
-        self.start(request, height, audio, Mode::AfterLogin(verified.cookies))
+        self.start(
+            request,
+            height,
+            audio,
+            Mode::AfterLogin(verified.cookies),
+            settings,
+        )
     }
 
     fn start(
@@ -558,25 +688,69 @@ impl Resolver {
         height: u16,
         audio: Option<String>,
         mode: Mode,
+        settings: Option<Proxy>,
     ) -> Result<(), Error> {
-        let prepared = self.next.take().filter(|next| {
-            matches!(mode, Mode::Play) && audio.is_none() && next.matches(&request, height)
-        });
+        self.queued.retain(|url| url != &request.watch);
+        let prepared = [&mut self.next, &mut self.extra]
+            .into_iter()
+            .find_map(|slot| {
+                if slot.as_ref()?.request.watch != request.watch {
+                    return None;
+                }
+                slot.take().filter(|p| {
+                    matches!(mode, Mode::Play) && audio.is_none() && p.matches(&request, height)
+                })
+            });
+        let stamp = request.stamp();
         let (sender, receiver) = mpsc::sync_channel(1);
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
         let handle = self.runtime()?.spawn(async move {
+            let deadline = tokio::time::Instant::now() + HANDOFF_TIMEOUT;
+            let allow_backup = matches!(mode, Mode::Play | Mode::AfterLogin(_));
             let load = async {
                 if let Some(next) = prepared
                     && let Some(stream) = next.take_ready().await?
                 {
+                    if stamp != request.stamp() {
+                        return Err(Error::Profile);
+                    }
+                    cache.trace.record("YouTube prefetch reused");
                     return Ok(stream);
                 }
-                resolve(request, height, audio.as_deref(), cache, mode, None).await
+                resolve(
+                    request.clone(),
+                    height,
+                    audio.as_deref(),
+                    cache.clone(),
+                    mode,
+                    None,
+                )
+                .await
             };
             let result = timeout(RESOLVE_TIMEOUT, load)
                 .await
                 .unwrap_or(Err(Error::Timeout));
+            let result = match result {
+                Err(error)
+                    if allow_backup
+                        && backup::eligible(error)
+                        && stamp.is_some()
+                        && stamp == request.stamp() =>
+                {
+                    cache.trace.record("YouTube mpv fallback");
+                    match tokio::time::timeout_at(
+                        deadline,
+                        backup::prepare(&request, height, settings),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) if stamp == request.stamp() => Ok(stream),
+                        _ => Err(error),
+                    }
+                }
+                result => result,
+            };
             let _ = sender.send(result);
             ctx.request_repaint();
         });
@@ -601,7 +775,12 @@ impl Resolver {
     pub fn invalidate(&mut self) {
         self.cancel();
         self.next = None;
-        self.cache = Cache::default();
+        self.extra = None;
+        self.queued.clear();
+        self.cache = Cache {
+            trace: self.cache.trace.clone(),
+            ..Default::default()
+        };
     }
 
     pub fn cancel(&mut self) {
@@ -628,10 +807,6 @@ async fn resolve(
     mode: Mode,
     progress: Option<&watch::Sender<Progress>>,
 ) -> Result<Stream, Error> {
-    let prepare = matches!(mode, Mode::Prepare);
-    if prepare && request.session.is_some() {
-        return Err(Error::Unavailable);
-    }
     let media = cache.media(&request.proxy)?;
     if matches!(&mode, Mode::Recover(r) if r.limited()) {
         return Err(Error::TryLater);
@@ -684,6 +859,7 @@ async fn fetch_source(
         // Re-select defaults at the new cap. An explicit switch already names the exact track.
         && (matches!(mode, Mode::Switch) || formats.requested_height == height)
     {
+        cache.trace.record("YouTube cached tracks");
         notify(&formats);
         match formats.open(media, height, audio, mode).await {
             Err(Error::Playback | Error::MediaDenied | Error::Unavailable) => (),
@@ -701,7 +877,7 @@ async fn fetch_source(
         }
         (None, _) => None,
     };
-    let formats = Arc::new(ytdlp::resolve(&source, height, cookies).await?);
+    let formats = Arc::new(ytdlp::resolve(&source, height, cookies, &cache.trace).await?);
     if source.stamp() != Some(stamp) {
         return Err(Error::Profile);
     }
@@ -719,24 +895,11 @@ async fn open_source<T, F: Future<Output = Result<T, Error>>>(
     mode: &Mode,
     attempt: impl Fn(Request) -> F,
 ) -> Result<T, Error> {
-    let open = async |source: &Request| {
-        if !matches!(mode, Mode::Prepare) {
-            for delay in [350, 700] {
-                match attempt(source.clone()).await {
-                    Err(Error::Network | Error::Timeout) => {
-                        tokio::time::sleep(Duration::from_millis(delay)).await
-                    }
-                    result => return result,
-                }
-            }
-        }
-        attempt(source.clone()).await
-    };
-    // A saved session belongs only to an explicitly selected item. Do not retry access refusals.
-    let signed = match open(request).await {
-        Err(err @ (Error::Player | Error::Profile | Error::Cookies))
-            if request.session.is_some()
-                && (err == Error::Player || !matches!(mode, Mode::AfterLogin(_))) =>
+    // yt-dlp handles its own network retries. A stale local profile may fall
+    // back to guest access on the same route, never retry an access refusal.
+    let signed = match attempt(request.clone()).await {
+        Err(err @ (Error::Profile | Error::Cookies))
+            if request.session.is_some() && !matches!(mode, Mode::AfterLogin(_)) =>
         {
             err
         }
@@ -746,39 +909,15 @@ async fn open_source<T, F: Future<Output = Result<T, Error>>>(
         session: None,
         ..request.clone()
     };
-    open(&public)
-        .await
-        .map_err(|error| retry_error(error, signed))
-}
-
-// Keep a known media error when the signed-in format was unreadable.
-fn retry_error(public: Error, signed: Error) -> Error {
-    match (public, signed) {
-        (Error::TryLater, _) => Error::TryLater,
-        (Error::Playback | Error::MediaDenied, Error::Player) => public,
+    attempt(public).await.map_err(|error| match error {
+        Error::TryLater | Error::Blocked | Error::MediaDenied | Error::Verification => error,
         _ => signed,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn account_compatibility_errors_do_not_mask_playback_or_repeat_login() {
-        for error in [Error::MediaDenied, Error::Playback, Error::TryLater] {
-            assert_eq!(retry_error(error, Error::Player), error);
-        }
-        assert_eq!(
-            retry_error(Error::LoginRequired, Error::Player),
-            Error::Player
-        );
-        assert_eq!(retry_error(Error::Player, Error::Cookies), Error::Cookies);
-        assert_eq!(
-            retry_error(Error::MediaDenied, Error::TryLater),
-            Error::TryLater
-        );
-    }
 
     fn seed(cache: &Cache, req: Request) {
         let stamp = req.stamp().unwrap();
@@ -807,6 +946,9 @@ mod tests {
         assert!(signed);
         assert_eq!(*calls.borrow(), [true]);
         for error in [
+            Error::Player,
+            Error::Timeout,
+            Error::Network,
             Error::TryLater,
             Error::Blocked,
             Error::Verification,
@@ -826,7 +968,7 @@ mod tests {
         let mut req = request(0);
         req.session = Some(browser::Session::Imported("fixture".into()));
         req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
-        for cause in [Error::Profile, Error::Cookies, Error::Player] {
+        for cause in [Error::Profile, Error::Cookies] {
             let calls = std::cell::RefCell::new(Vec::new());
             open_source(&req, &Mode::Switch, async |source| {
                 assert_eq!(source.proxy, req.proxy);
@@ -855,6 +997,7 @@ mod tests {
         ] {
             let (sender, title) = watch::channel(None);
             let mut prep = Preparation {
+                stamp: Some(Stamp::Profile),
                 request: request(1),
                 height: 720,
                 started: now,
@@ -897,6 +1040,7 @@ mod tests {
     async fn prepared_media_must_be_within_both_deadlines() {
         let (_sender, title) = watch::channel(None);
         let mut prep = Preparation {
+            stamp: Some(Stamp::Profile),
             request: request(1),
             height: 720,
             started: Instant::now(),
@@ -964,6 +1108,7 @@ mod tests {
         let req = request(1);
         let (sender, title) = watch::channel(None);
         let mut prep = Preparation {
+            stamp: Some(Stamp::Profile),
             request: req.clone(),
             height: 720,
             started: Instant::now(),
@@ -999,6 +1144,7 @@ mod tests {
         ] {
             let (sender, title) = watch::channel(None);
             let prep = Preparation {
+                stamp: Some(Stamp::Profile),
                 request: request(1),
                 height: 720,
                 started: Instant::now(),
@@ -1013,21 +1159,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparation_never_uses_saved_sessions_or_replaces_their_results() {
-        let mut req = request(0);
-        req.session = Some(browser::Session::Browser {
-            key: "firefox",
-            path: "missing".into(),
-        });
-        let cache = Cache::default();
-        seed(&cache, req.clone());
-        let result = resolve(req.clone(), 720, None, cache.clone(), Mode::Prepare, None).await;
-        assert!(matches!(result, Err(Error::Unavailable)));
-        assert!(cache.get(&req).is_some());
+    async fn prepared_login_is_bound_to_the_imported_file_and_never_used_for_a_guest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("export.txt");
+        std::fs::write(&path, "first").unwrap();
+        let mut signed = request(1);
+        signed.session = Some(browser::Session::Imported(path.clone()));
+        let (_, title) = watch::channel(None);
+        let prep = Preparation {
+            stamp: signed.stamp(),
+            request: signed.clone(),
+            height: 720,
+            started: Instant::now(),
+            title,
+            retries: 0,
+            retry_at: None,
+            task: tokio::spawn(std::future::pending()),
+        };
+        assert!(prep.matches(&signed, 720));
+        assert!(!prep.matches(&request(1), 720));
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(!prep.matches(&signed, 720));
     }
 
     #[tokio::test]
-    async fn a_manual_selection_cancels_stalled_background_preparation() {
+    async fn a_manual_selection_joins_the_lookup_until_cancelled() {
         let (_sender, title) = watch::channel(None);
         let (dropped, done) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -1035,6 +1191,7 @@ mod tests {
             std::future::pending().await
         });
         let prep = Preparation {
+            stamp: Some(Stamp::Profile),
             request: request(1),
             height: 720,
             started: Instant::now(),
@@ -1044,7 +1201,11 @@ mod tests {
             task,
         };
         timeout(Duration::from_secs(3), async {
-            assert!(prep.take_ready().await.unwrap().is_none());
+            assert!(
+                timeout(Duration::from_millis(810), prep.take_ready())
+                    .await
+                    .is_err()
+            );
             assert!(done.await.is_err());
         })
         .await
@@ -1059,6 +1220,7 @@ mod tests {
         let task = resolver.runtime().unwrap().spawn(std::future::pending());
         let (sender, title) = watch::channel(None);
         resolver.next = Some(Preparation {
+            stamp: Some(Stamp::Profile),
             request: req.clone(),
             height: 720,
             started: Instant::now(),
@@ -1068,7 +1230,7 @@ mod tests {
             task,
         });
         sender.send(Some(Ok("ready".to_owned()))).unwrap();
-        let title = resolver.prepare_next(&req.watch, 720, None).unwrap();
+        let title = resolver.prepare_next(&req.watch, 720, None, None).unwrap();
         assert_eq!(title.as_deref(), Some("ready"));
         assert!(!resolver.pending());
         resolver.invalidate();

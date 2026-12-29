@@ -14,54 +14,27 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use url::Url;
-mod signin;
+const HEADER: &str = "# Netscape HTTP Cookie File\n";
 
-// Import is the only explicit sign-in check. yt-dlp handles playback itself.
-pub(super) async fn verify(proxy: Option<&Url>, session: &Session) -> Result<String, Error> {
-    use reqwest::{
-        StatusCode,
-        header::{COOKIE, HeaderValue},
-    };
-    let header = cookies(session).await?;
-    let mut value = HeaderValue::from_str(&header).map_err(|_| Error::Cookies)?;
-    value.set_sensitive(true);
-    let client = super::client(proxy)?
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| Error::Unavailable)?;
-    let mut response = client
-        .get("https://www.youtube.com/")
-        .header(COOKIE, value)
-        .send()
-        .await
-        .map_err(|_| Error::Network)?;
-    match response.status() {
-        StatusCode::OK => (),
-        StatusCode::TOO_MANY_REQUESTS => return Err(Error::TryLater),
-        s if s.is_server_error() => return Err(Error::Network),
-        _ => return Err(Error::Cookies),
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
-        if chunk.len() > signin::MAX_PAGE - body.len() {
-            return Err(Error::Cookies);
+// Match the release import check locally, without contacting YouTube on import.
+pub(super) fn account(jar: &str) -> bool {
+    let (mut login, mut session) = (false, false);
+    for line in jar.lines().skip(1) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 7 || fields[6].is_empty() {
+            continue;
         }
-        body.extend_from_slice(&chunk);
+        login |= fields[5] == "LOGIN_INFO";
+        session |= matches!(
+            fields[5],
+            "SAPISID" | "__Secure-1PAPISID" | "__Secure-3PAPISID"
+        );
     }
-    let signed = tokio::task::spawn_blocking(move || {
-        std::str::from_utf8(&body).ok().and_then(signin::signed_in)
-    })
-    .await
-    .map_err(|_| Error::Unavailable)?;
-    if signed != Some(true) {
-        return Err(Error::Cookies);
-    }
-    Ok(header)
+    login && session
 }
 
 pub(super) async fn cookies(session: &Session) -> Result<String, Error> {
-    let header = match session {
+    let jar = match session {
         Session::Imported(path) => {
             let path = path.clone();
             tokio::task::spawn_blocking(move || export(&path))
@@ -82,13 +55,35 @@ pub(super) async fn cookies(session: &Session) -> Result<String, Error> {
             if result.cookies.is_empty() && !result.warnings.is_empty() {
                 return Err(Error::Profile);
             }
-            cookie_scoop::to_cookie_header(&result.cookies, &Default::default())
+            use std::fmt::Write as _;
+            let mut jar = String::from(HEADER);
+            for c in result.cookies {
+                let domain = c.domain.as_deref().ok_or(Error::Cookies)?;
+                let subdomains = if domain.starts_with('.') {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                };
+                let secure = if c.secure.unwrap_or(true) {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                };
+                let expires = c.expires.unwrap_or(0).max(0);
+                writeln!(
+                    jar,
+                    "{domain}\t{subdomains}\t/\t{secure}\t{expires}\t{}\t{}",
+                    c.name, c.value
+                )
+                .map_err(|_| Error::Cookies)?;
+            }
+            jar
         }
     };
-    if header.is_empty() || header.len() > 32768 {
+    if jar == HEADER || jar.len() as u64 > browser::MAX_FILE {
         return Err(Error::Cookies);
     }
-    Ok(header)
+    Ok(jar)
 }
 
 fn profile(key: &str, path: &Path) -> Result<GetCookiesOptions, Error> {
@@ -151,7 +146,7 @@ fn export(path: &Path) -> Result<String, Error> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Cookies)?
         .as_secs();
-    let mut header = String::new();
+    let mut jar = String::from(HEADER);
     for line in text.lines().skip(1) {
         let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
         let fields: Vec<_> = line.splitn(8, '\t').collect();
@@ -159,7 +154,7 @@ fn export(path: &Path) -> Result<String, Error> {
             domain,
             "TRUE" | "FALSE",
             path,
-            "TRUE" | "FALSE",
+            secure @ ("TRUE" | "FALSE"),
             expiry,
             name,
             value,
@@ -172,23 +167,26 @@ fn export(path: &Path) -> Result<String, Error> {
         {
             continue;
         }
-        if !header.is_empty() {
-            header.push_str("; ");
-        }
-        header.push_str(name);
-        header.push('=');
-        header.push_str(value);
+        let subdomains = if domain.starts_with('.') {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        let expiry = if expiry.is_empty() { "0" } else { expiry };
+        jar.push_str(&format!(
+            "{domain}\t{subdomains}\t/\t{secure}\t{expiry}\t{name}\t{value}\n"
+        ));
     }
-    if header.is_empty() {
+    if jar == HEADER {
         return Err(Error::Cookies);
     }
-    Ok(header)
+    Ok(jar)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink, time::Duration};
+    use std::{fs, os::unix::fs::symlink};
     use tempfile::tempdir;
 
     const SAMPLE: &str =
@@ -235,7 +233,10 @@ mod tests {
             .youtube.com\tTRUE\t/\tTRUE\t0\tdemo\tbad;second\n"
         );
         fs::write(&path, &text).unwrap();
-        assert_eq!(export(&path).unwrap(), "demo=fixture; other=one=two");
+        let cookies = export(&path).unwrap();
+        assert_eq!(cookies.lines().count(), 3);
+        assert!(cookies.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tdemo\tfixture\n"));
+        assert!(cookies.contains("www.youtube.com\tFALSE\t/\tTRUE\t4102444800\tother\tone=two\n"));
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         let link = dir.path().join("link");
         symlink(&path, &link).unwrap();
@@ -251,27 +252,15 @@ mod tests {
         assert_eq!(export(&path), Err(Error::Profile));
     }
 
-    #[tokio::test]
-    async fn validation_uses_the_configured_route_and_rejects_an_unverified_session() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("export.txt");
-        fs::write(&path, SAMPLE).unwrap();
-        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let route = Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap();
-        let reject = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let (mut socket, _) = proxy.accept().await.unwrap();
-            let mut buf = [0; 1024];
-            let n = socket.read(&mut buf).await.unwrap();
-            let connect = String::from_utf8_lossy(&buf[..n]);
-            assert!(connect.starts_with("CONNECT www.youtube.com:443 "));
-            assert!(!connect.contains("fixture"));
-        });
-        let result = verify(Some(&route), &Session::Imported(path)).await;
-        assert!(matches!(result, Err(Error::Network)));
-        tokio::time::timeout(Duration::from_secs(2), reject)
-            .await
-            .unwrap()
-            .unwrap();
+    #[test]
+    fn release_account_check_needs_both_nonempty_cookies() {
+        let login = format!("{HEADER}.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tfixture\n");
+        assert!(!account(&login));
+        for key in ["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"] {
+            let item = format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{key}\t");
+            assert!(!account(&format!("{login}{item}\n")));
+            assert!(!account(&format!("{HEADER}{item}fixture\n")));
+            assert!(account(&format!("{login}{item}fixture\n")));
+        }
     }
 }

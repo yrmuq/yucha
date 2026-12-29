@@ -15,6 +15,7 @@ mod runtime;
 pub mod watched;
 
 pub use media::{Media, Privacy, Youtube};
+pub use network::proxy_tunnel;
 pub use runtime::Client;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

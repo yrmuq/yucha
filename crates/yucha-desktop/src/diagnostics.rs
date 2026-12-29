@@ -5,9 +5,32 @@ use std::{
     collections::VecDeque,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use syncplay_client::Event;
+
+// Only constant labels can cross from the YouTube workers into the report.
+type Events = VecDeque<(Instant, &'static str)>;
+#[derive(Clone, Default)]
+pub(crate) struct Trace(Arc<Mutex<Option<Events>>>);
+
+impl Trace {
+    pub fn enabled(&self) -> bool {
+        self.0.lock().is_ok_and(|events| events.is_some())
+    }
+
+    pub fn record(&self, label: &'static str) {
+        if let Ok(mut state) = self.0.lock()
+            && let Some(events) = &mut *state
+        {
+            if events.len() == 128 {
+                events.pop_front();
+            }
+            events.push_back((Instant::now(), label));
+        }
+    }
+}
 
 // Accept only fixed event labels and numeric codes, never raw messages or media details.
 #[derive(Default)]
@@ -22,6 +45,23 @@ impl Diagnostics {
             self.entries.clear();
             self.start = enabled.then(Instant::now);
             self.record("start", None);
+        }
+    }
+
+    pub fn youtube(&mut self, trace: &Trace) {
+        let Ok(mut state) = trace.0.lock() else {
+            return;
+        };
+        let Some(start) = self.start else {
+            *state = None;
+            return;
+        };
+        for (at, label) in state.get_or_insert_default().drain(..) {
+            if self.entries.len() >= 512 {
+                self.entries.pop_front();
+            }
+            self.entries
+                .push_back((at.saturating_duration_since(start).as_millis(), label, None));
         }
     }
 
@@ -78,7 +118,13 @@ mod tests {
     fn report_omits_user_data_and_is_cleared_on_disable() {
         let mut log = Diagnostics::default();
         log.record("disabled", None);
+        let trace = Trace::default();
         log.enable(true);
+        log.youtube(&trace);
+        assert!(trace.enabled());
+        trace.record("yt-dlp warning");
+        log.youtube(&trace);
+        assert!(log.entries.iter().any(|e| e.1 == "yt-dlp warning"));
         log.room(&Event::Chat {
             user: "Private".into(),
             text: "Secret".into(),

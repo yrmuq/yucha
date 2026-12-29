@@ -25,7 +25,7 @@ pub(super) fn error_id(error: Error) -> u32 {
 
 #[derive(Default)]
 pub(super) struct YouTube {
-    saved: Option<Session>,
+    pub(super) saved: Option<Session>,
     scan: Option<mpsc::Receiver<Discovery>>,
     picker: Option<mpsc::Receiver<Option<Session>>>,
     file: Option<Session>,
@@ -40,7 +40,7 @@ pub(super) struct YouTube {
 
 impl YouTube {
     pub fn new(ctx: &Context) -> Self {
-        let saved = Session::current();
+        let saved = Session::selection();
         let selection = saved.clone();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();

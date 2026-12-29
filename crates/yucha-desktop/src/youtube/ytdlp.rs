@@ -4,6 +4,7 @@
 //! One bundled yt-dlp process per extraction. Only the JSON result leaves the child.
 
 use super::{Error, Request, formats::Formats};
+use crate::diagnostics::Trace;
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     io::Write,
@@ -22,7 +23,7 @@ pub(super) const AGENT: &str = concat!("yucha/", env!("CARGO_PKG_VERSION"));
 static WORKERS: Semaphore = Semaphore::const_new(2);
 const MAX_JSON: u64 = 32 * 1024 * 1024;
 
-fn bin() -> Result<PathBuf, Error> {
+pub(super) fn bin() -> Result<PathBuf, Error> {
     let path = std::env::current_exe().map_err(|_| Error::Unavailable)?;
     let dir = path.parent().ok_or(Error::Unavailable)?;
     if !dir.join("yt-dlp").is_file() || !dir.join("qjs").is_file() {
@@ -52,25 +53,25 @@ fn tool(path: &Path) -> Command {
     cmd
 }
 
-fn cli(dir: &Path) -> Command {
+fn cli(dir: &Path, diagnostic: bool) -> Command {
     let mut cmd = tool(&dir.join("yt-dlp"));
-    cmd.args([
-        "--ignore-config",
-        "--no-plugin-dirs",
-        "--quiet",
-        "--no-warnings",
-    ]);
+    cmd.args(["--ignore-config", "--no-plugin-dirs"]);
+    if !diagnostic {
+        cmd.args(["--quiet", "--no-warnings"]);
+    }
     cmd
 }
 
 pub(crate) fn show_tool_versions() -> bool {
     let Ok(dir) = bin() else { return false };
-    [cli(&dir), tool(&dir.join("qjs"))].into_iter().all(|cmd| {
-        cmd.into_std()
-            .arg("--version")
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+    [cli(&dir, false), tool(&dir.join("qjs"))]
+        .into_iter()
+        .all(|cmd| {
+            cmd.into_std()
+                .arg("--version")
+                .status()
+                .is_ok_and(|s| s.success())
+        })
 }
 
 fn locale() -> String {
@@ -94,23 +95,23 @@ fn subtitle_languages(locale: &str) -> String {
 }
 
 // yt-dlp writes its cookie jar on exit. Give it only a disposable copy.
-fn session_file(dir: &Path, header: &str) -> Result<NamedTempFile, Error> {
-    let mut file = NamedTempFile::new_in(dir).map_err(|_| Error::Profile)?;
-    writeln!(file, "# Netscape HTTP Cookie File").map_err(|_| Error::Profile)?;
-    for item in header.split(';') {
-        let (key, value) = item.trim_start().split_once('=').ok_or(Error::Cookies)?;
-        if key.is_empty()
-            || !key
-                .bytes()
-                .chain(value.bytes())
-                .all(|b| b.is_ascii_graphic())
-        {
-            return Err(Error::Cookies);
-        }
-        writeln!(file, ".youtube.com\tTRUE\t/\tTRUE\t0\t{key}\t{value}")
-            .map_err(|_| Error::Profile)?;
+pub(super) fn session_file(dir: &Path, jar: &str) -> Result<NamedTempFile, Error> {
+    if !jar.starts_with("# Netscape HTTP Cookie File\n")
+        || jar.len() as u64 > super::browser::MAX_FILE
+    {
+        return Err(Error::Cookies);
     }
+    let mut file = NamedTempFile::new_in(dir).map_err(|_| Error::Profile)?;
+    file.write_all(jar.as_bytes()).map_err(|_| Error::Profile)?;
     Ok(file)
+}
+
+pub(crate) fn format(height: u16) -> String {
+    format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]")
+}
+
+pub(super) fn languages() -> String {
+    subtitle_languages(&locale())
 }
 
 fn command(
@@ -119,8 +120,9 @@ fn command(
     height: u16,
     languages: &str,
     jar: Option<&Path>,
+    diagnostic: bool,
 ) -> Command {
-    let mut cmd = cli(dir);
+    let mut cmd = cli(dir, diagnostic);
     // Keep these options in sync with v0.18.1 yucha/youtube.py::_extract.
     cmd.args([
         "--no-playlist",
@@ -136,7 +138,7 @@ fn command(
         "--concurrent-fragments",
         "4",
         "--format",
-        &format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]"),
+        &format(height),
         "--write-subs",
         "--write-auto-subs",
         "--sub-langs",
@@ -237,6 +239,7 @@ async fn extract(
     request: &Request,
     height: u16,
     cookies: Option<&str>,
+    trace: &Trace,
 ) -> Result<Vec<u8>, Error> {
     let _slot = WORKERS.acquire().await.map_err(|_| Error::Unavailable)?;
     // yt-dlp passes scripts to QuickJS in temporary files. Isolate each lookup.
@@ -251,10 +254,21 @@ async fn extract(
         dir,
         request,
         height,
-        &subtitle_languages(&locale()),
+        &languages(),
         jar.as_ref().map(|f| f.path()),
+        trace.enabled(),
     );
     cmd.env("TMPDIR", scratch.path());
+    trace.record(if request.proxy.is_some() {
+        "yt-dlp via proxy"
+    } else {
+        "yt-dlp direct"
+    });
+    trace.record(if cookies.is_some() {
+        "yt-dlp session"
+    } else {
+        "yt-dlp guest"
+    });
     let mut child = cmd.spawn().map_err(|_| Error::Unavailable)?;
     let mut group = ProcessGroup(child.id().and_then(|id| Pid::from_raw(id as i32)));
     if let Some(proxy) = &request.proxy {
@@ -270,9 +284,14 @@ async fn extract(
     )?;
     let status = child.wait().await.map_err(|_| Error::Player)?;
     group.0 = None;
+    if errors.windows(8).any(|s| s == b"WARNING:") {
+        trace.record("yt-dlp warning");
+    }
     if !status.success() {
+        trace.record("yt-dlp failed");
         return Err(failure(&errors, cookies.is_some()));
     }
+    trace.record("yt-dlp metadata received");
     Ok(json)
 }
 
@@ -280,6 +299,7 @@ pub(super) async fn resolve(
     request: &Request,
     height: u16,
     cookies: Option<&str>,
+    trace: &Trace,
 ) -> Result<Formats, Error> {
     if request.session.is_some() != cookies.is_some() {
         return Err(Error::Cookies);
@@ -295,7 +315,7 @@ pub(super) async fn resolve(
         })
         .ok_or(Error::InvalidUrl)?
         .to_owned();
-    let data = extract(&bin()?, request, height, cookies).await?;
+    let data = extract(&bin()?, request, height, cookies, trace).await?;
     let mut formats = tokio::task::spawn_blocking(move || Formats::from_info(&data, &id))
         .await
         .map_err(|_| Error::Player)??;
@@ -322,7 +342,14 @@ mod tests {
         let langs = subtitle_languages("ru_RU.UTF-8");
         assert_eq!(langs, "en.*,ru.*,-live_chat");
         assert_eq!(subtitle_languages("C"), "en.*,-live_chat");
-        let cmd = command(dir, &request(), 1080, &langs, None);
+        let debug = command(dir, &request(), 1080, &langs, None, true);
+        assert!(
+            !debug
+                .as_std()
+                .get_args()
+                .any(|s| s == "--quiet" || s == "--no-warnings")
+        );
+        let cmd = command(dir, &request(), 1080, &langs, None, false);
         assert_eq!(cmd.as_std().get_program(), dir.join("yt-dlp"));
         let args: Vec<_> = cmd
             .as_std()
@@ -388,7 +415,7 @@ printf '%s' "$2"
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let mut req = request();
         req.proxy = Some("http://fixture:password@127.0.0.1:8123/".parse().unwrap());
-        let out = extract(tmp.path(), &req, 720, Some("SID=fixture_cookie; t=a=b"))
+        let out = extract(tmp.path(), &req, 720, Some("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture_cookie\n"),&Trace::default())
             .await
             .unwrap();
         let jar = PathBuf::from(String::from_utf8(out).unwrap());

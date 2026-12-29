@@ -448,9 +448,20 @@ impl App {
                 }
                 Dialog::Youtube(form) => {
                     if remove || imported.is_some() {
-                        if Session::apply(imported.as_ref().map(|login| &login.session)).is_ok() {
+                        let saved = match &mut imported {
+                            Some(login) => login.save(),
+                            None => Session::apply(None).map(|_| true),
+                        };
+                        if let Ok(account) = saved {
                             let retry = form.retry_target(self.queue.current()).map(str::to_owned);
                             self.video.invalidate();
+                            if !account {
+                                form.saved = Session::selection();
+                                self.services.error = Some(142);
+                                self.services.dialog = Some(dialog);
+                                ctx.request_repaint();
+                                return;
+                            }
                             self.services.closing = Some(dialog);
                             if let (Some(watch), Some(login)) = (retry, imported) {
                                 self.retry_after_login(&watch, login);
@@ -460,7 +471,9 @@ impl App {
                         }
                         self.services.error = Some(9344);
                     } else if let Some(choice) = form.candidate().cloned() {
-                        let proxy = if self.services.starting(false) {
+                        let proxy = if form.retry.is_none() {
+                            Ok(None)
+                        } else if self.services.starting(false) {
                             Err(youtube::Error::Proxy)
                         } else {
                             self.services

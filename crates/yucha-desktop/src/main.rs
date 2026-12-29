@@ -230,6 +230,7 @@ impl App {
         if app.store.data().connection.configured() {
             app.connect();
         }
+        app.diagnostics.youtube(app.video.resolver.trace());
         app.add_files(files);
         app
     }
@@ -246,9 +247,15 @@ impl App {
             self.session.warn(&self.lang, 9107);
             return;
         }
-        if let Some(action) = self.queue.add(files) {
+        let first = self.queue.entries().len();
+        let action = self.queue.add(files);
+        for item in &self.queue.entries()[first..] {
+            self.video.resolver.enqueue(&item.path);
+        }
+        if let Some(action) = action {
             self.apply(action);
         }
+        self.video.check_next = Instant::now();
     }
     fn choose(&mut self, ctx: &Context, image: bool) {
         self.pick(ctx, if image { Pick::Image } else { Pick::Media });
@@ -482,6 +489,7 @@ impl App {
                     continue;
                 }
                 playback::Event::Loaded => {
+                    self.backup_loaded();
                     self.restore_caption();
                     self.diagnostics.record("media loaded", None);
                     self.session.send(Command::Media(self.media()), &self.lang);
@@ -686,6 +694,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.diagnostics
             .enable(self.store.data().appearance.debug_mode);
+        self.diagnostics.youtube(self.video.resolver.trace());
         self.file_events(&ctx, frame);
         self.events(&ctx);
         self.poll_join(&ctx);

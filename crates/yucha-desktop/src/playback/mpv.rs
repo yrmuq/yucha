@@ -134,13 +134,15 @@ impl Client {
 
     fn init(&mut self, ctx: egui::Context, rx: mpsc::Receiver<()>) -> Result<(), Error> {
         let lib = self.api;
+        let hook = crate::youtube::mpv_options();
         for (key, value) in [
             ("config", "no"),
             ("load-scripts", "no"),
-            ("ytdl", "no"),
+            ("ytdl", if hook.is_some() { "yes" } else { "no" }),
+            ("script-opts", hook.as_deref().unwrap_or("")),
             ("access-references", "no"),
             ("demuxer-lavf-o", "protocol_whitelist=file"),
-            // The player talks only to our local relay, which applies the upstream proxy.
+            // Network overrides apply only to an explicit YouTube load.
             ("stream-lavf-o", "http_proxy="),
             ("vo", "libmpv"),
             ("cache-pause-initial", "no"),

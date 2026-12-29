@@ -212,27 +212,54 @@ async fn http(stream: &mut Stream, proxy: &Proxy, host: &str, port: u16) -> Resu
 }
 
 async fn tunnel(login: &Login, host: &str) -> Result<Stream, Failure> {
-    let (endpoint, port) = match &login.proxy {
+    transport(
+        host,
+        login.port,
+        login.proxy.as_ref(),
+        login.ca_file.as_deref(),
+    )
+    .await
+}
+
+async fn transport(
+    host: &str,
+    target_port: u16,
+    proxy: Option<&Proxy>,
+    ca: Option<&Path>,
+) -> Result<Stream, Failure> {
+    let (endpoint, port) = match proxy {
         Some(proxy) if proxy.kind == ProxyKind::Blocked => {
             return Err(Failure::fatal(177, "Proxy unavailable"));
         }
         Some(proxy) => (hostname(&proxy.host)?, proxy.port),
-        None => (host.to_owned(), login.port),
+        None => (host.to_owned(), target_port),
     };
     let tcp = TcpStream::connect((endpoint.as_str(), port)).await?;
     tcp.set_nodelay(true)?;
     let mut stream: Stream = Box::new(tcp);
-    if let Some(proxy) = &login.proxy {
+    if let Some(proxy) = proxy {
         if proxy.kind == ProxyKind::Https {
-            stream = tls(stream, &endpoint, trust(login.ca_file.as_deref())?).await?;
+            stream = tls(stream, &endpoint, trust(ca)?).await?;
         }
         if proxy.kind == ProxyKind::Socks5 {
-            socks(&mut stream, proxy, host, login.port).await?;
+            socks(&mut stream, proxy, host, target_port).await?;
         } else {
-            http(&mut stream, proxy, host, login.port).await?;
+            http(&mut stream, proxy, host, target_port).await?;
         }
     }
     Ok(stream)
+}
+
+/// Connect to a TLS destination through the configured proxy. The caller
+/// handles destination TLS. There is deliberately no direct connection mode.
+pub async fn proxy_tunnel(
+    proxy: Proxy,
+    host: &str,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
+    let host = hostname(host).map_err(|_| io::ErrorKind::InvalidInput)?;
+    timeout(TIMEOUT, transport(&host, 443, Some(&proxy), None))
+        .await?
+        .map_err(|_| io::ErrorKind::ConnectionRefused.into())
 }
 
 impl Connection {

@@ -97,7 +97,7 @@ pub struct Video {
     recovery: Recovery,
     login_position: Option<f64>,
     login_audio: Option<String>,
-    check_next: Instant,
+    pub(crate) check_next: Instant,
 }
 
 impl Video {
@@ -170,7 +170,7 @@ impl App {
     }
 
     pub fn track_choices(&self) -> Cow<'_, [Track]> {
-        let Some(stream) = self.player.youtube() else {
+        let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) else {
             return Cow::Borrowed(&self.player.tracks);
         };
         let audio = stream
@@ -205,7 +205,7 @@ impl App {
     }
 
     pub fn select_track(&mut self, subtitle: bool, id: Option<i64>) {
-        let Some(stream) = self.player.youtube() else {
+        let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) else {
             if let Err(e) = self.player.select(subtitle, id) {
                 self.player_error(e);
             }
@@ -287,8 +287,26 @@ impl App {
         self.video.caption_job = None;
     }
 
+    pub(crate) fn backup_loaded(&mut self) {
+        if let Some(stream) = self.player.youtube().filter(|s| s.backup().is_some()) {
+            self.video.height = stream.height;
+            self.video.qualities.clone_from(&stream.qualities);
+            self.queue.rename_video(
+                &format!("https://www.youtube.com/watch?v={}", stream.video_id),
+                &stream.title,
+            );
+        }
+    }
+
     pub fn set_quality(&mut self, height: u16) {
         if self.is_youtube() && self.video.qualities.contains(&height) {
+            if self.player.youtube().is_some_and(|s| s.backup().is_some()) {
+                match self.player.select_height(height) {
+                    Ok(()) => self.video.height = height,
+                    Err(error) => self.player_error(error),
+                }
+                return;
+            }
             let audio = self
                 .player
                 .youtube()
@@ -456,45 +474,66 @@ impl App {
 
     fn prepare_next_video(&mut self, ctx: &Context) {
         let now = Instant::now();
-        let Some(next) = self
+        let next = self
             .queue
             .upcoming()
-            .filter(|e| e.path.starts_with("https://"))
-        else {
+            .filter(|e| e.path.starts_with("https://"));
+        if next.is_none() {
             self.video.resolver.cancel_preparation();
-            return;
-        };
+            if !self.video.resolver.has_queue() {
+                return;
+            }
+        }
         if now < self.video.check_next {
             ctx.request_repaint_after(self.video.check_next - now);
             return;
         }
         self.video.check_next = now + Duration::from_secs(1);
         ctx.request_repaint_after(Duration::from_secs(1));
-        if !self.player.loaded || self.services.starting(false) {
-            self.video.resolver.cancel_preparation();
+        if self.services.starting(false) {
             return;
         }
         let Ok(route) = self.services.proxy(false) else {
             self.video.resolver.cancel_preparation();
             return;
         };
-        if self.player.youtube_source().is_some()
-            && !self.player.buffered_ranges().iter().any(|&(start, end)| {
-                start <= self.player.position + 0.1
-                    && (end >= self.player.position + 10. || end >= self.player.duration - 0.5)
-            })
-        {
-            self.video.resolver.defer_preparation();
-            return;
-        }
         let height = self.store.data().appearance.youtube_quality;
-        if let Ok(Some(title)) = self.video.resolver.prepare_next(&next.path, height, route) {
-            self.queue.rename_video(&next.path.clone(), &title);
+        if let Some(next) = next {
+            let session = if next.guest_only {
+                None
+            } else {
+                Session::current()
+            };
+            if let Ok(Some(title)) =
+                self.video
+                    .resolver
+                    .prepare_next(&next.path, height, route.clone(), session)
+            {
+                self.queue.rename_video(&next.path.clone(), &title);
+            }
+        }
+        if self.video.resolver.has_queue() {
+            let local = |watch: &str| {
+                self.queue.current().is_none_or(|e| e.path != watch)
+                    && self
+                        .queue
+                        .entries()
+                        .iter()
+                        .any(|e| e.path == watch && !e.guest_only)
+            };
+            if let Some((watch, title)) =
+                self.video
+                    .resolver
+                    .prepare_added(height, route, Session::current(), local)
+            {
+                self.queue.rename_video(&watch, &title);
+            }
         }
     }
 
     pub fn poll_video(&mut self, ctx: &Context) {
         self.poll_caption();
+        self.prepare_next_video(ctx);
         if !self.video_busy() {
             if let Some(stream) = self.player.youtube_source() {
                 ctx.request_repaint_after(Duration::from_millis(500));
@@ -521,7 +560,6 @@ impl App {
                     self.player.speed,
                 );
             }
-            self.prepare_next_video(ctx);
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
