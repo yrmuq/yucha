@@ -170,7 +170,12 @@ impl Track {
         Err(Error::Playback)
     }
 
-    async fn prepare(&self, client: &Client, check_next: bool) -> Result<Media, Error> {
+    async fn prepare(
+        &self,
+        client: &Client,
+        check_next: bool,
+        eager: bool,
+    ) -> Result<Media, Error> {
         let shared = Arc::new(Scheduler::default());
         let mut progress = shared.prime(0);
         let last_block = |total: u64| {
@@ -180,7 +185,10 @@ impl Track {
         // Exact track sizes allow parallel startup. Every response must confirm the same size.
         if let Some(total) = self.length {
             shared.size.set(total).unwrap();
-            shared.prime(last_block(total));
+            // While several encodings compete, reserve slots for their first bytes.
+            if eager {
+                shared.prime(last_block(total));
+            }
         }
         let media = Media {
             failure: shared.failure.clone(),
@@ -646,34 +654,102 @@ impl Startup {
     }
 }
 
+// Start the preferred encoding alone. If it stalls, try an alternative without
+// abandoning the first. Dropping the other futures cancels their outstanding I/O.
+pub(super) async fn first_ready<T, F: Future<Output = Result<T, Error>>>(
+    count: usize,
+    parallel: usize,
+    delay: Duration,
+    attempt: impl Fn(usize) -> F,
+    retry: impl Fn(Error) -> bool,
+    mut failure: Error,
+) -> Result<T, Error> {
+    let mut pending: Vec<Pin<Box<F>>> = Vec::new();
+    let mut next = 0;
+    let mut due = Instant::now();
+    loop {
+        if pending.is_empty() && next == count {
+            return Err(failure);
+        }
+        let may_start = next < count && pending.len() < parallel;
+        if may_start && (pending.is_empty() || due <= Instant::now()) {
+            pending.push(Box::pin(attempt(next)));
+            next += 1;
+            due = Instant::now() + delay;
+        }
+        let may_start = next < count && pending.len() < parallel;
+        let done = poll_fn(|cx| {
+            let mut ready = None;
+            let mut failed = false;
+            for i in (0..pending.len()).rev() {
+                if let Poll::Ready(result) = pending[i].as_mut().poll(cx) {
+                    drop(pending.remove(i));
+                    match result {
+                        // Prefer the earlier track on a tie. Never ignore a rate limit.
+                        Ok(value) => ready = Some(value),
+                        Err(error) if retry(error) => {
+                            failed = true;
+                            if failure != Error::MediaDenied {
+                                failure = error;
+                            }
+                        }
+                        Err(error) => return Poll::Ready(Err(error)),
+                    }
+                }
+            }
+            if ready.is_some() || failed {
+                Poll::Ready(Ok(ready))
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::select! {
+            biased;
+            result = done => {
+                if let Some(value) = result? {
+                    return Ok(value);
+                }
+                due = Instant::now();
+            }
+            _ = tokio::time::sleep_until(due), if may_start => {}
+        }
+    }
+}
+
 async fn first_available(
     client: &Client,
     tracks: &[&Track],
     startup: Startup,
     start: usize,
-    mut failure: Error,
+    failure: Error,
 ) -> Result<Selected, Error> {
     if failure == Error::TryLater {
         return Err(failure);
     }
-    for (index, track) in tracks.iter().enumerate().skip(start) {
-        let prepare = track.prepare(client, startup.check_next);
+    let count = tracks.len().saturating_sub(start);
+    let eager = startup.check_next || count <= 1;
+    let attempt = |offset: usize| async move {
+        let index = start + offset;
+        let prepare = tracks[index].prepare(client, startup.check_next, eager);
         let result = if let Some(left) = startup.remaining(index + 1 < tracks.len()) {
             if left.is_zero() {
-                break;
+                return Err(Error::Playback);
             }
-            timeout(left, prepare).await.unwrap_or(Err(Error::Timeout))
+            timeout(left, prepare).await.unwrap_or(Err(Error::Playback))
         } else {
             prepare.await
         };
-        match result {
-            Ok(media) => return Ok((index, media)),
-            Err(Error::MediaDenied) => failure = Error::MediaDenied,
-            Err(Error::Playback | Error::Timeout) => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(failure)
+        result.map(|media| (index, media))
+    };
+    first_ready(
+        count,
+        if eager { 1 } else { count },
+        Duration::from_millis(550),
+        attempt,
+        |error| matches!(error, Error::Playback | Error::MediaDenied | Error::Timeout),
+        failure,
+    )
+    .await
 }
 
 // Keep a ready track warm while its counterpart opens. A rejection during that time
@@ -916,6 +992,113 @@ mod tests {
         );
         socket.write_all(h.as_bytes()).await.unwrap();
         socket.write_all(bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_encodings_do_not_delay_a_healthy_soundtrack() {
+        let (video, screen, client) = origin().await;
+        let (first, _one, _) = origin().await;
+        let (second, _two, _) = origin().await;
+        let (good, ready, _) = origin().await;
+        let video = [&video];
+        let audio = [&first, &second, &good];
+        let reply_track = async |server: &TcpListener| {
+            reply(&mut request(server, "0-1048575").await, "0-7/8", 8, HEADER).await;
+        };
+        let (result, _, _) = timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                start_candidates(&client, &video, &audio, false, None),
+                reply_track(&screen),
+                reply_track(&ready)
+            )
+        })
+        .await
+        .unwrap();
+        let (relay, _) = result.unwrap();
+        assert!(relay.source.contains("audio"));
+        assert!(relay.failure().is_none());
+    }
+
+    #[tokio::test]
+    async fn alternatives_leave_a_responsive_primary_alone() {
+        let (track, server, client) = origin().await;
+        let (other, unused, _) = origin().await;
+        let videos = [&track, &other];
+        let serve = async {
+            reply(&mut request(&server, "0-1048575").await, "0-7/8", 8, HEADER).await;
+        };
+        let (result, _) = tokio::join!(start_candidates(&client, &videos, &[], false, None), serve);
+        let (_relay, selection) = result.unwrap();
+        assert_eq!(selection, 0);
+        assert!(
+            timeout(Duration::from_millis(30), unused.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_preferred_track_can_still_win_and_cancel_the_probe() {
+        let (mut track, server, client) = origin().await;
+        let (mut other, alternate, _) = origin().await;
+        track.length = Some(8);
+        other.length = Some(8);
+        let videos = [&track, &other];
+        let serve = async {
+            let mut first = request(&server, "0-7").await;
+            let spare = request(&alternate, "0-7").await;
+            reply(&mut first, "0-7/8", 8, HEADER).await;
+            spare
+        };
+        let (result, mut spare) =
+            tokio::join!(start_candidates(&client, &videos, &[], false, None), serve);
+        let (_relay, selection) = result.unwrap();
+        assert_eq!(selection, 0);
+        timeout(Duration::from_secs(2), spare.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn background_work_has_one_attempt_and_an_immediate_error_skips_the_delay() {
+        let result = timeout(
+            Duration::from_secs(2),
+            first_ready(
+                2,
+                1,
+                Duration::from_secs(10),
+                |i| async move {
+                    tokio::task::yield_now().await;
+                    if i == 0 { Err(Error::Network) } else { Ok(i) }
+                },
+                |e| e == Error::Network,
+                Error::Unavailable,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_during_an_overlapping_probe_stops_every_attempt() {
+        let result = first_ready(
+            3,
+            2,
+            Duration::ZERO,
+            |i| async move {
+                match i {
+                    0 => std::future::pending().await,
+                    1 => Err::<(), _>(Error::TryLater),
+                    _ => panic!("started another track after a rate limit"),
+                }
+            },
+            |e| e == Error::Playback,
+            Error::Playback,
+        )
+        .await;
+        assert_eq!(result, Err(Error::TryLater));
     }
 
     #[test]

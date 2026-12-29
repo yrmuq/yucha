@@ -326,62 +326,75 @@ impl Formats {
         }
         let backup = direct.is_some() && !fast && !direct_first;
         let count = candidates.len().min(4);
-        for (i, (v, selected)) in candidates.into_iter().take(count).enumerate() {
-            let start = async {
-                let (video, sound) = v.tracks(client, selected, &self.adaptive.headers).await?;
-                let duration =
-                    Duration::from_millis(video.segments.iter().map(|s| s.duration_ms).sum());
-                if self.duration.is_some_and(|d| duration < d / 2) {
-                    return Err(Error::Playback);
-                }
-                let relay = relay::segments::start(
-                    client,
-                    &self.adaptive.headers,
-                    video,
-                    sound,
-                    matches!(mode, Mode::Prepare | Mode::Recover(_)),
-                )
-                .await?;
-                Ok((relay, duration))
-            };
-            let result = if backup || i + 1 < count {
-                tokio::time::timeout(Duration::from_secs(5), start)
-                    .await
-                    .unwrap_or(Err(Error::Timeout))
-            } else {
-                start.await
-            };
-            let (relay, duration) = match result {
-                Ok(value) => value,
-                Err(
-                    error
-                    @ (Error::Unavailable | Error::Playback | Error::Timeout | Error::Network),
-                ) => {
-                    if failure != Error::MediaDenied {
-                        failure = error;
+        let pool = relay::segments::Pool::new(client, &self.adaptive.headers);
+        let open = |i: usize| {
+            let (v, selected) = candidates[i];
+            let pool = pool.clone();
+            async move {
+                let start = async {
+                    let (video, sound) = v.tracks(client, selected, &self.adaptive.headers).await?;
+                    let duration =
+                        Duration::from_millis(video.segments.iter().map(|s| s.duration_ms).sum());
+                    if self.duration.is_some_and(|d| duration < d / 2) {
+                        return Err(Error::Playback);
                     }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let key = (v.audio.len() > 1).then(|| v.audio[selected].0.key.as_str());
-            let qualities = self.qualities(v.height, key);
-            return Ok(Stream {
-                video_id: self.video_id.clone(),
-                title: self.title.clone(),
-                duration: self.duration.or(Some(duration)),
-                chapters: self.chapters.clone(),
-                height: v.height,
-                fps: v.fps,
-                qualities,
-                audio: v.audio.iter().map(|(lang, _)| lang.clone()).collect(),
-                selected,
-                captions: self.captions.clone(),
-                valid_until: self.valid_until,
-                source: crate::youtube::Source::Relay(relay),
-            });
-        }
-        if backup {
+                    let relay = relay::segments::start(
+                        pool,
+                        video,
+                        sound,
+                        matches!(mode, Mode::Prepare | Mode::Recover(_)),
+                    )
+                    .await?;
+                    Ok((relay, duration))
+                };
+                let result = if backup || i + 1 < count {
+                    tokio::time::timeout(Duration::from_secs(5), start)
+                        .await
+                        .unwrap_or(Err(Error::Timeout))
+                } else {
+                    start.await
+                };
+                let (relay, duration) = result?;
+                let key = (v.audio.len() > 1).then(|| v.audio[selected].0.key.as_str());
+                let qualities = self.qualities(v.height, key);
+                Ok(Stream {
+                    video_id: self.video_id.clone(),
+                    title: self.title.clone(),
+                    duration: self.duration.or(Some(duration)),
+                    chapters: self.chapters.clone(),
+                    height: v.height,
+                    fps: v.fps,
+                    qualities,
+                    audio: v.audio.iter().map(|(lang, _)| lang.clone()).collect(),
+                    selected,
+                    captions: self.captions.clone(),
+                    valid_until: self.valid_until,
+                    source: crate::youtube::Source::Relay(relay),
+                })
+            }
+        };
+        // Full initial segments often take longer than direct range headers. Only
+        // overlap a second choice for active playback, using the same download cap.
+        let retry = |error| {
+            matches!(
+                error,
+                Error::Unavailable | Error::Playback | Error::Timeout | Error::Network
+            )
+        };
+        let result = relay::first_ready(
+            count,
+            if matches!(mode, Mode::Play | Mode::AfterLogin(_)) {
+                2
+            } else {
+                1
+            },
+            Duration::from_millis(1500),
+            open,
+            retry,
+            failure,
+        )
+        .await;
+        if backup && result.as_ref().is_err_and(|e| retry(*e)) {
             return self
                 .open_direct(
                     client,
@@ -392,7 +405,7 @@ impl Formats {
                 )
                 .await;
         }
-        Err(failure)
+        result
     }
 }
 

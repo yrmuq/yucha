@@ -186,6 +186,7 @@ impl App {
         self.dialog.visible() || self.services.dialog.is_some() || self.services.closing.is_some()
     }
     pub fn add_link(&mut self) {
+        self.diagnostics.record("YouTube link dialog opened", None);
         self.video
             .resolver
             .warm_link(self.store.data().appearance.youtube_quality);
@@ -438,6 +439,7 @@ impl App {
             match &mut dialog {
                 Dialog::Link { url, .. } => {
                     if let Some(watch) = video_input(url.trim()) {
+                        self.diagnostics.record("YouTube link submitted", None);
                         let fresh = self.queue.entries().len();
                         self.add_files(vec![watch.into()]);
                         if self.queue.entries().len() == fresh {

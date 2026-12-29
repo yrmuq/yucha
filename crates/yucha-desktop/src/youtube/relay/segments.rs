@@ -205,13 +205,22 @@ fn playlist(timeline: &Timeline, kind: Kind) -> Result<Bytes, Error> {
     Ok(Arc::new(list.into_bytes()))
 }
 
-struct Pool {
+pub(in crate::youtube) struct Pool {
     http: Client,
     headers: HeaderMap,
     slots: Semaphore,
 }
 
 impl Pool {
+    // All candidate renditions of one video share the same four slots.
+    pub(in crate::youtube) fn new(client: &Client, headers: &HeaderMap) -> Arc<Self> {
+        Arc::new(Self {
+            http: client.clone(),
+            headers: headers.clone(),
+            slots: Semaphore::new(4),
+        })
+    }
+
     async fn fetch(&self, file: &Resource, kind: Kind) -> Result<Bytes, Error> {
         for delay in [0, 350, 700] {
             if delay > 0 {
@@ -525,17 +534,11 @@ impl Origin {
 }
 
 pub(in crate::youtube) async fn start(
-    client: &Client,
-    headers: &HeaderMap,
+    pool: Arc<Pool>,
     video: Timeline,
     audio: Option<Timeline>,
     check_next: bool,
 ) -> Result<Arc<Relay>, Error> {
-    let pool = Arc::new(Pool {
-        http: client.clone(),
-        headers: headers.clone(),
-        slots: Semaphore::new(4),
-    });
     let mut video = Media::new(pool.clone(), video)?;
     let mut audio = audio.map(|t| Media::new(pool, t)).transpose()?;
     // Reserve all four slots for the first parts and initialization before looking ahead.
