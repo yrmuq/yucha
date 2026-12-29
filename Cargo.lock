@@ -5383,8 +5383,11 @@ dependencies = [
  "tokio",
  "url",
  "wayland-client",
+ "wayland-protocols",
+ "winit",
  "x11rb",
  "yucha-core",
+ "yucha-youtube",
  "zbus",
 ]
 
@@ -5393,6 +5396,16 @@ name = "yucha-media"
 version = "0.18.1"
 dependencies = [
  "url",
+]
+
+[[package]]
+name = "yucha-youtube"
+version = "0.18.1"
+dependencies = [
+ "rquickjs",
+ "serde_json",
+ "url",
+ "yucha-media",
 ]
 
 [[package]]

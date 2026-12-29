@@ -20,24 +20,22 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Notify, watch},
+    sync::{Notify, Semaphore, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, timeout},
 };
 use url::Url;
 
 const BLOCK: u64 = 1024 * 1024;
+// Shared by the playing item and any speculative work on the next one.
+static DOWNLOADS: Semaphore = Semaphore::const_new(6);
 const CACHE_BLOCKS: usize = 64;
 const STALL: Duration = Duration::from_secs(5);
 const MIN_RATE: u64 = 8192;
 const RETRIES_MS: [u64; 4] = [0, 100, 300, 700];
 
-fn budget(total: u64, audio: bool) -> (usize, usize) {
-    if total <= 25 * BLOCK {
-        (if audio { 2 } else { 3 }, 4)
-    } else {
-        (3, 8)
-    }
+fn budget(total: u64) -> (usize, usize) {
+    if total <= 25 * BLOCK { (2, 4) } else { (3, 8) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +49,31 @@ pub(super) struct Track {
     length: Option<u64>,
 }
 
+fn media_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".googlevideo.com"))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/videoplayback"
+}
+
+pub(super) fn media_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|step| {
+        if step.previous().len() <= 4
+            && step.previous().first().is_some_and(media_url)
+            && media_url(step.url())
+        {
+            step.follow()
+        } else {
+            step.stop()
+        }
+    })
+}
+
 impl Track {
     pub fn encoding(&self) -> Encoding {
         Encoding(self.itag, self.length)
@@ -58,18 +81,12 @@ impl Track {
 
     pub fn new(url: &str, headers: HeaderMap, length: Option<u64>, itag: u32) -> Option<Self> {
         let url = Url::parse(url).ok()?;
-        (url.scheme() == "https"
-            && url.host_str()?.ends_with(".googlevideo.com")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none()
-            && url.path() == "/videoplayback")
-            .then_some(Self {
-                itag,
-                url,
-                headers,
-                length: length.filter(|&n| n > 0),
-            })
+        media_url(&url).then_some(Self {
+            itag,
+            url,
+            headers,
+            length: length.filter(|&n| n > 0),
+        })
     }
 
     async fn download(
@@ -94,6 +111,7 @@ impl Track {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
+            let _slot = DOWNLOADS.acquire().await.map_err(|_| Error::Playback)?;
             let request = client
                 .get(self.url.clone())
                 .headers(self.headers.clone())
@@ -153,20 +171,11 @@ impl Track {
         Err(Error::Playback)
     }
 
-    async fn prepare(
-        &self,
-        client: &Client,
-        audio: bool,
-        check_next: bool,
-    ) -> Result<Media, Error> {
+    async fn prepare(&self, client: &Client, check_next: bool) -> Result<Media, Error> {
         let shared = Arc::new(Scheduler::default());
         let mut progress = shared.prime(0);
         let last_block = |total: u64| {
-            let count = if check_next {
-                2
-            } else {
-                budget(total, audio).0
-            };
+            let count = if check_next { 2 } else { budget(total).0 };
             (count as u64 - 1).min((total - 1) / BLOCK) * BLOCK
         };
         // Exact track sizes allow parallel startup. Every response must confirm the same size.
@@ -177,7 +186,7 @@ impl Track {
         let media = Media {
             failure: Arc::default(),
             encoding: self.encoding(),
-            worker: tokio::spawn(shared.clone().run(self.clone(), client.clone(), audio)),
+            worker: tokio::spawn(shared.clone().run(self.clone(), client.clone())),
             shared,
         };
         {
@@ -287,8 +296,8 @@ impl Cache {
         block
     }
 
-    fn plan(&mut self, total: u64, audio: bool) -> Vec<(Block, u64)> {
-        let (parallel, ahead) = budget(total, audio);
+    fn plan(&mut self, total: u64) -> Vec<(Block, u64)> {
+        let (parallel, ahead) = budget(total);
         let mut candidates: Vec<_> = self.readers.iter().rev().copied().collect();
         candidates.extend(
             (0..self.warm)
@@ -336,11 +345,11 @@ struct Scheduler {
 type Download<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 impl Scheduler {
-    async fn run(self: Arc<Self>, track: Track, client: Client, audio: bool) {
+    async fn run(self: Arc<Self>, track: Track, client: Client) {
         let mut active: Vec<(watch::Sender<Progress>, Download<'_>)> = Vec::new();
         loop {
             let total = self.size.get().copied().unwrap_or(BLOCK);
-            let plan = self.cache.lock().unwrap().plan(total, audio);
+            let plan = self.cache.lock().unwrap().plan(total);
             // Dropping a speculative request frees its slot while the cache retains its bytes.
             active.retain(|(data, _)| plan.iter().any(|(b, _)| b.data.same_channel(data)));
             for (block, end) in plan {
@@ -573,7 +582,7 @@ async fn first_available(
     let mut failure = Error::Playback;
     for (index, track) in tracks.iter().enumerate() {
         let prepare = async {
-            let media = track.prepare(client, audio, check_next).await?;
+            let media = track.prepare(client, check_next).await?;
             // A playable header can be followed by a denial on the very next audio range.
             if !check_next
                 && (audio || tracks.len() > 1)
@@ -1141,17 +1150,13 @@ mod tests {
 
     #[test]
     fn prefetch_respects_track_size_and_preserves_active_cache_entries() {
-        for (total, audio, slots, ahead) in [
-            (25 * BLOCK, true, 2, 4),
-            (25 * BLOCK, false, 3, 4),
-            (25 * BLOCK + 1, true, 3, 8),
-        ] {
+        for (total, slots, ahead) in [(25 * BLOCK, 2, 4), (25 * BLOCK + 1, 3, 8)] {
             let mut cache = Cache::default();
             cache.readers.push((0, total - 1));
             let first = cache.block(0);
-            assert_eq!(cache.plan(total, audio).len(), slots);
+            assert_eq!(cache.plan(total).len(), slots);
             for _ in 0..=ahead {
-                for (block, _) in cache.plan(total, audio) {
+                for (block, _) in cache.plan(total) {
                     block
                         .data
                         .send_modify(|p| p.bytes.resize(BLOCK as usize, 0));
@@ -1299,7 +1304,7 @@ mod tests {
         track.length = Some(3 * BLOCK);
         let task = tokio::spawn(async move { start(&client, &track, &[]).await });
         let mut requests = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             requests.push(incoming(&server).await);
         }
         let (mut first, _) = requests

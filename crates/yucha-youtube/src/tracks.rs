@@ -1,0 +1,317 @@
+// Copyright (C) 2026 yrmuq
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Direct-format, audio and subtitle handling from YoutubeIE._extract_formats_and_subtitles.
+
+use super::{Error, check_video};
+use serde_json::Value;
+use std::{cmp::Reverse, collections::HashSet};
+use url::Url;
+
+pub struct Track {
+    pub url: Url,
+    pub itag: u32,
+    pub length: Option<u64>,
+    pub bitrate: u64,
+    pub damaged: bool,
+}
+
+pub struct Video {
+    pub track: Track,
+    pub height: u16,
+    pub fps: u16,
+    pub mime: String,
+    pub combined: bool,
+    pub hdr: bool,
+}
+
+pub struct Audio {
+    pub track: Track,
+    pub id: String,
+    pub language: String,
+    pub name: String,
+    pub default: bool,
+    pub original: bool,
+    pub descriptive: bool,
+    pub channels: u64,
+    pub sample_rate: u64,
+    pub drc: bool,
+}
+
+#[derive(Clone)]
+pub struct Caption {
+    pub language: String,
+    pub name: String,
+    pub url: Url,
+    pub automatic: bool,
+}
+
+pub struct Streams {
+    pub video: Vec<Video>,
+    pub audio: Vec<Audio>,
+    pub captions: Vec<Caption>,
+}
+
+fn number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
+fn https(raw: &str) -> Option<Url> {
+    if raw.len() > 32768 || raw.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+impl Track {
+    fn parse(item: &Value, duration: Option<u64>) -> Option<Self> {
+        if [
+            "signatureCipher",
+            "cipher",
+            "drmFamilies",
+            "drmTrackType",
+            "drmSystems",
+            "licenseInfos",
+            "targetDurationSec",
+        ]
+        .iter()
+        .any(|key| item.get(key).is_some())
+        {
+            return None;
+        }
+        let url = https(item["url"].as_str()?)?;
+        if !url.host_str()?.ends_with(".googlevideo.com") || url.path() != "/videoplayback" {
+            return None;
+        }
+        let itag = u32::try_from(number(&item["itag"])?).ok()?;
+        if itag == 0 {
+            return None;
+        }
+        Some(Self {
+            url,
+            itag,
+            length: number(&item["contentLength"]).filter(|n| *n > 0),
+            bitrate: number(&item["averageBitrate"])
+                .filter(|n| *n > 0)
+                .or_else(|| number(&item["bitrate"]))
+                .unwrap_or_default(),
+            damaged: number(&item["approxDurationMs"])
+                .zip(duration)
+                .is_some_and(|(ms, s)| ms < s.saturating_mul(500)),
+        })
+    }
+}
+
+fn caption(item: &Value, id: &str) -> Option<Caption> {
+    let url = https(item["baseUrl"].as_str()?)?;
+    let language = item["languageCode"].as_str()?;
+    if !matches!(url.host_str()?, "www.youtube.com" | "youtube.com")
+        || url.path() != "/api/timedtext"
+        || url
+            .query_pairs()
+            .any(|(k, v)| k == "tlang" || (k == "v" && v != id))
+        || language.is_empty()
+        || language.len() > 35
+        || !language
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let name = item
+        .pointer("/name/simpleText")
+        .or_else(|| item.pointer("/name/runs/0/text"))
+        .and_then(Value::as_str)
+        .unwrap_or(language)
+        .chars()
+        .take(100)
+        .collect();
+    Some(Caption {
+        language: language.to_owned(),
+        name,
+        url,
+        automatic: item["kind"] == "asr",
+    })
+}
+
+impl Streams {
+    pub fn parse(player: &Value, id: &str) -> Result<Self, Error> {
+        check_video(player, id)?;
+        let duration = player
+            .pointer("/videoDetails/lengthSeconds")
+            .and_then(number);
+        let mut video = Vec::new();
+        let mut audio = Vec::new();
+        let mut seen = HashSet::new();
+        for (field, combined) in [("adaptiveFormats", false), ("formats", true)] {
+            let Some(items) = player["streamingData"][field].as_array() else {
+                continue;
+            };
+            for item in items.iter().take(512) {
+                let Some(mime) = item["mimeType"].as_str() else {
+                    continue;
+                };
+                let Some(track) = Track::parse(item, duration) else {
+                    continue;
+                };
+                if mime.starts_with("video/") {
+                    let Some(height) = number(&item["height"]).filter(|v| (1..=16384).contains(v))
+                    else {
+                        continue;
+                    };
+                    let fps = number(&item["fps"])
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or_default();
+                    let hdr = matches!(
+                        item.pointer("/colorInfo/transferCharacteristics")
+                            .and_then(Value::as_str),
+                        Some(
+                            "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"
+                                | "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67"
+                        )
+                    );
+                    video.push(Video {
+                        track,
+                        height: height as u16,
+                        fps,
+                        mime: mime.to_owned(),
+                        combined,
+                        hdr,
+                    });
+                } else if !combined && mime.starts_with("audio/") {
+                    let info = &item["audioTrack"];
+                    let key = info["id"].as_str().unwrap_or_default();
+                    let name = info["displayName"].as_str().unwrap_or_default();
+                    let drc = item["isDrc"] == true;
+                    if !seen.insert((track.itag, key, drc)) {
+                        continue;
+                    }
+                    let lower = name.to_ascii_lowercase();
+                    let descriptive = lower.contains("descriptive");
+                    let mut language = key.split('.').next().unwrap_or_default().to_owned();
+                    if descriptive {
+                        language.push_str("-desc");
+                    }
+                    audio.push(Audio {
+                        track,
+                        id: key.to_owned(),
+                        language,
+                        name: name.to_owned(),
+                        default: info["audioIsDefault"].as_bool().unwrap_or(info.is_null()),
+                        original: lower.contains("original"),
+                        descriptive,
+                        channels: number(&item["audioChannels"]).unwrap_or_default(),
+                        sample_rate: number(&item["audioSampleRate"]).unwrap_or_default(),
+                        drc,
+                    });
+                }
+            }
+        }
+        if !video.iter().any(|v| v.combined || !audio.is_empty()) {
+            return Err(Error::NoDirectStreams);
+        }
+        audio.sort_by_key(|a| {
+            Reverse((
+                !a.descriptive,
+                a.original,
+                a.default,
+                !a.track.damaged,
+                a.track.bitrate,
+                a.channels,
+                a.sample_rate,
+                !a.drc,
+            ))
+        });
+        video.sort_by_key(|v| Reverse((!v.track.damaged, v.height, v.fps, v.track.bitrate)));
+        let mut captions = Vec::new();
+        if let Some(items) = player
+            .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+            .and_then(Value::as_array)
+        {
+            captions.extend(items.iter().take(256).filter_map(|item| caption(item, id)));
+        }
+        Ok(Self {
+            video,
+            audio,
+            captions,
+        })
+    }
+
+    /// The stable player's default is English plus the system language, manual before ASR.
+    pub fn preferred_captions(&self, locale: &str) -> Vec<&Caption> {
+        let base = |s: &str| {
+            s.split(['.', '-', '_'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let system = base(locale);
+        let mut result: Vec<_> = self
+            .captions
+            .iter()
+            .filter(|c| {
+                let lang = base(&c.language);
+                lang == "en" || lang == system
+            })
+            .collect();
+        result.sort_by_key(|c| (c.language.as_str(), c.automatic));
+        result.dedup_by_key(|c| c.language.as_str());
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const ID: &str = "abcdefghijk";
+    fn stream() -> Value {
+        let url = "https://cdn.googlevideo.com/videoplayback";
+        json!({"videoDetails":{"videoId":ID,"lengthSeconds":"100"},
+        "playabilityStatus":{"status":"OK"},
+        "streamingData":{"adaptiveFormats":[
+         {"url":url,"itag":137,"mimeType":"video/mp4","height":1080},
+         {"url":url,"itag":251,"mimeType":"audio/webm","bitrate":55000,"audioTrack":{"id":"en.1","audioIsDefault":true}},
+         {"url":url,"itag":140,"mimeType":"audio/mp4","bitrate":130000,"approxDurationMs":"20000","audioTrack":{"id":"ru.0","displayName":"Russian original"}},
+         {"url":url,"itag":139,"mimeType":"audio/mp4","bitrate":51000,"audioTrack":{"id":"ru.0","displayName":"Russian original"}},
+         {"url":url,"itag":139,"mimeType":"audio/mp4","bitrate":51000,"audioTrack":{"id":"ru.0","displayName":"Russian original"}}
+        ]}})
+    }
+    #[test]
+    fn prefer_complete_original_audio_and_drop_duplicates() {
+        let result = Streams::parse(&stream(), ID).unwrap();
+        assert_eq!(result.audio.len(), 3);
+        assert_eq!(result.audio[0].track.itag, 139);
+        assert!(result.audio[1].track.damaged);
+    }
+    #[test]
+    fn stable_subtitle_preferences_and_origin_checks() {
+        let mut value = stream();
+        let cap = |lang: &str, kind: &str| json!({"languageCode":lang,"kind":kind,"baseUrl":"https://www.youtube.com/api/timedtext?v=abcdefghijk"});
+        value["captions"] = json!({"playerCaptionsTracklistRenderer":{"captionTracks":[cap("ru","asr"),cap("ru",""),cap("es",""),cap("en-US","asr"),
+        {"languageCode":"ru","baseUrl":"https://www.youtube.com/api/timedtext?v=other"},
+        {"languageCode":"en","baseUrl":"https://unrelated.invalid/api/timedtext"},
+        cap("live_chat","")]}});
+        let streams = Streams::parse(&value, ID).unwrap();
+        assert_eq!(streams.captions.len(), 4);
+        let list = streams.preferred_captions("ru_RU.UTF-8");
+        assert_eq!(list.len(), 2);
+        assert!(!list.iter().find(|c| c.language == "ru").unwrap().automatic);
+    }
+    #[test]
+    fn access_checks_precede_streams() {
+        let mut value = stream();
+        assert!(matches!(
+            Streams::parse(&value, "zzzzzzzzzzz"),
+            Err(Error::WrongVideo)
+        ));
+        value["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
+        assert!(matches!(Streams::parse(&value, ID), Err(Error::SignIn)));
+    }
+}

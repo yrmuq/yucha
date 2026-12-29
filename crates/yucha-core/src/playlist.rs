@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use url::Url;
 
-pub use yucha_media::video_url;
+pub use yucha_media::{video_input, video_url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {

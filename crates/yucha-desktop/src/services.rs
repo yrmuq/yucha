@@ -17,7 +17,7 @@ use egui::{Context, Key, TextEdit};
 use serde_json::Value;
 use std::{io::Read, sync::mpsc, time::Duration};
 use syncplay_client::Proxy;
-use yucha_core::playlist::video_url;
+use yucha_core::playlist::video_input;
 
 enum Dialog {
     Link { url: String, focus: bool },
@@ -434,7 +434,7 @@ impl App {
             self.services.error = None;
             match &mut dialog {
                 Dialog::Link { url, .. } => {
-                    if let Some(watch) = video_url(url.trim()) {
+                    if let Some(watch) = video_input(url.trim()) {
                         let fresh = self.queue.entries().len();
                         self.add_files(vec![watch.into()]);
                         if self.queue.entries().len() == fresh {

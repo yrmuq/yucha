@@ -105,11 +105,14 @@ fn client(proxy: Option<&Url>) -> Result<ClientBuilder, Error> {
     let mut builder = Client::builder()
         .no_proxy()
         .https_only(true)
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(6))
         .read_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy) = proxy {
         builder = builder.proxy(reqwest::Proxy::all(proxy.clone()).map_err(|_| Error::Proxy)?);
+    } else {
+        // Keep metadata and both tracks on the same address family, as in v0.18.1.
+        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     }
     Ok(builder)
 }
@@ -120,6 +123,7 @@ struct Cached {
     created: Instant,
 }
 
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_CACHED: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -318,7 +322,7 @@ impl Resolver {
         let (sender, title) = mpsc::channel();
         let task = self.runtime()?.spawn(async move {
             let stream = timeout(
-                Duration::from_secs(65),
+                RESOLVE_TIMEOUT,
                 resolve(background, height, cache, Mode::Prepare),
             )
             .await
@@ -409,7 +413,7 @@ impl Resolver {
                 }
                 resolve(request, height, cache, mode).await
             };
-            let result = timeout(Duration::from_secs(65), load)
+            let result = timeout(RESOLVE_TIMEOUT, load)
                 .await
                 .unwrap_or(Err(Error::Timeout));
             let _ = sender.send(result);
@@ -461,6 +465,8 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         return Err(Error::Unavailable);
     }
     let media = client(request.proxy.as_ref())?
+        .referer(false)
+        .redirect(relay::media_redirects())
         .build()
         .map_err(|_| Error::Unavailable)?;
     let public = Request {
@@ -489,7 +495,7 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
             (None, _) => cache.guest(&source.proxy)?,
         };
         // RustyPipe 0.11.4 can panic on a failed visitor request.
-        let formats = std::panic::AssertUnwindSafe(formats::native(source, &pipe))
+        let formats = std::panic::AssertUnwindSafe(formats::native(source, &pipe, &media))
             .catch_unwind()
             .await
             .map_err(|_| Error::Network)??;
@@ -497,16 +503,18 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         cache.insert(source.clone(), formats);
         Ok::<_, Error>(stream)
     };
-    // Retry a dropped connection once, never a site restriction or a rate limit.
+    // Two retries for transient extraction failures. Never retry a site restriction.
     let guest = || {
-        timeout(Duration::from_secs(12), async {
-            match attempt(&public).await {
-                Err(Error::Network) if !prepare => {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    attempt(&public).await
+        timeout(RESOLVE_TIMEOUT, async {
+            for delay in [350, 700] {
+                match attempt(&public).await {
+                    Err(Error::Network) if !prepare => {
+                        tokio::time::sleep(Duration::from_millis(delay)).await
+                    }
+                    result => return result,
                 }
-                result => result,
             }
+            attempt(&public).await
         })
     };
     if matches!(mode, Mode::AfterLogin(_)) || (recover && request.session.is_some()) {

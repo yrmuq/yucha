@@ -145,7 +145,12 @@ impl Client {
             ("vo", "libmpv"),
             ("cache-pause-initial", "no"),
             ("cache-pause-wait", "0.5"),
+            ("cache", "auto"),
             ("cache-secs", "60"),
+            ("demuxer-readahead-secs", "60"),
+            ("stream-buffer-size", "256KiB"),
+            ("network-timeout", "15"),
+            ("prefetch-playlist", "yes"),
             ("demuxer-max-bytes", "256MiB"),
             ("demuxer-max-back-bytes", "64MiB"),
             #[cfg(test)]

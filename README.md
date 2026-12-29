@@ -33,7 +33,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
 - Yucha prioritizes the new position after a seek. Once playback has enough data, it prepares the next YouTube video without signing in. Yucha can reuse recently resolved links for up to 30 minutes.
 - The player uses hardware decoding when supported and switches to software if needed.
-- RustyPipe opens YouTube videos anonymously first. If the first stream fails, Yucha tries other video formats and audio tracks in the same language. When opening a new video, it can also try a lower resolution. You can enable signed-in retries for videos you choose. Neither package requires Python. If playback stalls, Yucha tries to recover once at the current quality, position and pause state.
+- Yucha first opens YouTube videos anonymously. It prefers separate video and audio tracks within your quality limit and can also play a combined track. If the first stream fails, Yucha tries other video formats and audio tracks in the same language. When opening a new video, it can also try a lower resolution. You can enable signed-in retries for videos you choose. Neither package requires Python. If playback stalls, Yucha tries to recover once at the current quality, position and pause state.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
@@ -150,7 +150,9 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | `libmpv` | [mpv-player/mpv](https://github.com/mpv-player/mpv) | `GPL-2.0-or-later` | Copied from the build machine. `third_party/mpv` is not built or shipped. |
 | `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` and upstream component notices | Protocol reference and preserved source snapshot. |
 | `egui` and `eframe` | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Native window and interface. |
-| `RustyPipe` | [ThetaDev/RustyPipe](https://codeberg.org/ThetaDev/rustypipe) | `GPL-3.0` | YouTube streams. |
+| `yt-dlp` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube) | `Unlicense` | Source for the partial Rust port of YouTube extraction. |
+| `QuickJS-NG` | [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs) | `MIT` | Runs the bundled page reader through rquickjs. |
+| `RustyPipe` | [ThetaDev/RustyPipe](https://codeberg.org/ThetaDev/rustypipe) | `GPL-3.0` | YouTube requests, compatibility and sign-in. |
 | `cookie-scoop` 0.3.0 | [jimmystridh/cookie-scoop](https://github.com/jimmystridh/cookie-scoop) | `MIT` | Reads YouTube cookies from the browser profile you select. |
 
 *Copyright (C) 2026 yrmuq.*

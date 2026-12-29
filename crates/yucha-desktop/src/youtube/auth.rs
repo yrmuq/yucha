@@ -22,8 +22,8 @@ pub(super) fn guest(proxy: Option<&Url>) -> Result<RustyPipe, Error> {
         .no_storage()
         .no_reporter()
         .no_botguard()
-        .n_http_retries(1)
-        .timeout(Duration::from_secs(8))
+        .n_http_retries(2)
+        .timeout(Duration::from_secs(10))
         .build_with_client(super::client(proxy)?)
         .map_err(|_| Error::Unavailable)
 }

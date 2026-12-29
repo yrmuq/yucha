@@ -24,6 +24,7 @@ mod services;
 mod settings;
 mod sidebar;
 mod videos;
+mod wayland_icon;
 mod youtube;
 
 use egui::{Context, Key, Ui, ViewportCommand};
@@ -97,7 +98,7 @@ fn main() -> std::process::ExitCode {
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(CHANNEL.display_name())
-        .with_app_id(APP_ID)
+        .with_app_id(wayland_icon::app_id())
         .with_inner_size([1440., 900.])
         .with_min_inner_size([640., 400.])
         .with_transparent(true)
@@ -112,7 +113,7 @@ fn main() -> std::process::ExitCode {
     let result = eframe::run_native(
         CHANNEL.display_name(),
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, store, primary, files)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, store, primary, files)))),
     );
     if result.is_err() {
         eprintln!("YUCHA-9134 · {}", lang.tr(9134));
@@ -166,17 +167,21 @@ struct App {
 
 impl App {
     fn new(
-        ctx: &Context,
+        cc: &eframe::CreationContext<'_>,
         store: ConfigStore,
         instance: instance::Instance,
         files: Vec<PathBuf>,
     ) -> Self {
+        let ctx = &cc.egui_ctx;
         sidebar::install_fonts(ctx);
         let a = &store.data().appearance;
         let icon = image::load_from_memory(ICON)
             .expect("bundled icon")
             .thumbnail(128, 128)
             .into_rgba8();
+        if let Some(window) = cc.winit_window() {
+            let _ = wayland_icon::set(window, &icon);
+        }
         let texture = egui::ColorImage::from_rgba_unmultiplied(
             [icon.width() as usize, icon.height() as usize],
             icon.as_raw(),

@@ -604,6 +604,7 @@ impl App {
             egui::ViewportId::from_hash_of("pip"),
             egui::ViewportBuilder::default()
                 .with_title(CHANNEL.display_name())
+                .with_app_id(crate::wayland_icon::app_id())
                 .with_inner_size([520., 325.])
                 .with_min_inner_size([280., 170.])
                 .with_always_on_top()

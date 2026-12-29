@@ -1,130 +1,95 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Read only directly playable tracks when optional player metadata cannot be decoded.
+//! Adapt the Rust YouTube extractor to the player's two-track relay.
 
 use super::{Error, Formats, Track, media_headers};
+use reqwest::{Client, StatusCode};
 use serde_json::Value;
+use std::time::Duration;
+use yucha_youtube::{Error as Extract, VideoInfo};
+
+const AGENT: &str = concat!("yucha/", env!("CARGO_PKG_VERSION"));
+
+fn classify(error: Extract, signed_in: bool) -> Error {
+    match error {
+        Extract::SignIn if signed_in => Error::Verification,
+        Extract::SignIn => Error::LoginRequired,
+        Extract::WrongVideo | Extract::Unavailable => Error::Unavailable,
+        Extract::InvalidData | Extract::NoDirectStreams => Error::Player,
+    }
+}
+
+pub(super) async fn watch(client: &Client, watch: &str, id: &str) -> Result<Formats, Error> {
+    // Only canonical public watch pages. Account credentials stay on the verified transport.
+    if yucha_core::playlist::video_url(watch).as_deref() != Some(watch) {
+        return Err(Error::InvalidUrl);
+    }
+    let mut response = client
+        .get(watch)
+        .header(reqwest::header::USER_AGENT, AGENT)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| Error::Network)?;
+    match response.status() {
+        StatusCode::OK => (),
+        StatusCode::TOO_MANY_REQUESTS => return Err(Error::TryLater),
+        StatusCode::UNAUTHORIZED => return Err(Error::LoginRequired),
+        StatusCode::FORBIDDEN => return Err(Error::Blocked),
+        StatusCode::NOT_FOUND | StatusCode::GONE => return Err(Error::Unavailable),
+        status if status.is_server_error() => return Err(Error::Network),
+        _ => return Err(Error::Player),
+    }
+    let mut body = Vec::new();
+    if response
+        .content_length()
+        .is_some_and(|n| n > yucha_youtube::MAX_PAGE as u64)
+    {
+        return Err(Error::Player);
+    }
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+        if chunk.len() > yucha_youtube::MAX_PAGE - body.len() {
+            return Err(Error::Player);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let text = std::str::from_utf8(&body).map_err(|_| Error::Player)?;
+        let info = VideoInfo::from_page(text, &id).map_err(|e| classify(e, false))?;
+        adapt(info, AGENT)
+    })
+    .await
+    .map_err(|_| Error::Player)?
+}
 
 pub(super) fn parse(text: &str, id: &str, agent: &str, signed_in: bool) -> Result<Formats, Error> {
     if text.len() > 4 * 1024 * 1024 {
         return Err(Error::Player);
     }
     let root: Value = serde_json::from_str(text).map_err(|_| Error::Player)?;
-    match root
-        .pointer("/playabilityStatus/status")
-        .and_then(Value::as_str)
-    {
-        Some("OK") => (),
-        Some("LOGIN_REQUIRED") if !signed_in => return Err(Error::LoginRequired),
-        Some("LOGIN_REQUIRED") => return Err(Error::Verification),
-        _ => return Err(Error::Player),
-    }
-    if root
-        .pointer("/videoDetails/videoId")
-        .and_then(Value::as_str)
-        != Some(id)
-        || root
-            .pointer("/playabilityStatus/liveStreamability")
-            .is_some()
-    {
-        return Err(Error::Player);
-    }
-    let data = &root["streamingData"];
-    if data.get("licenseInfos").is_some() || data.get("drmFamilies").is_some() {
-        return Err(Error::Unavailable);
-    }
+    let info = VideoInfo::from_player(&root, id, None).map_err(|e| classify(e, signed_in))?;
+    adapt(info, agent)
+}
+
+fn adapt(info: VideoInfo, agent: &str) -> Result<Formats, Error> {
     let headers = media_headers(agent)?;
-    let title = root
-        .pointer("/videoDetails/title")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let mut formats = Formats::new(title.to_owned());
-    let mut audio = Vec::new();
-    for (field, muxed) in [("adaptiveFormats", false), ("formats", true)] {
-        let Some(items) = data[field].as_array() else {
-            continue;
-        };
-        for item in items.iter().take(256) {
-            if [
-                "signatureCipher",
-                "cipher",
-                "drmFamilies",
-                "drmTrackType",
-                "drmSystems",
-                "licenseInfos",
-            ]
-            .iter()
-            .any(|key| item.get(key).is_some())
-            {
-                continue;
-            }
-            let (Some(url), Some(mime), Some(itag)) = (
-                item["url"].as_str(),
-                item["mimeType"].as_str(),
-                number(&item["itag"]).and_then(|v| u32::try_from(v).ok()),
-            ) else {
-                continue;
-            };
-            let Some(track) =
-                Track::new(url, headers.clone(), number(&item["contentLength"]), itag)
-            else {
-                continue;
-            };
-            if mime.starts_with("video/") {
-                let to_u16 = |v: &Value| {
-                    number(v)
-                        .and_then(|n| u16::try_from(n).ok())
-                        .unwrap_or_default()
-                };
-                let hdr = matches!(
-                    item.pointer("/colorInfo/transferCharacteristics")
-                        .and_then(Value::as_str),
-                    Some(
-                        "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"
-                            | "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67"
-                    )
-                );
-                formats.video(
-                    track,
-                    to_u16(&item["height"]),
-                    to_u16(&item["fps"]),
-                    mime,
-                    muxed,
-                    hdr,
-                );
-            } else if !muxed && mime.starts_with("audio/") {
-                let lang = &item["audioTrack"];
-                let default = lang["audioIsDefault"].as_bool().unwrap_or(lang.is_null());
-                let key = lang["id"].as_str().unwrap_or_default();
-                let name = lang["displayName"].as_str().unwrap_or_default();
-                audio.push((
-                    default,
-                    number(&item["bitrate"]).unwrap_or(0),
-                    key,
-                    name,
-                    track,
-                ));
-            }
+    let track = |item: &yucha_youtube::Track| {
+        Track::new(item.url.as_str(), headers.clone(), item.length, item.itag)
+    };
+    let mut formats = Formats::new(info.details.title);
+    for v in info.streams.video {
+        if let Some(t) = track(&v.track) {
+            formats.video(t, v.height, v.fps, &v.mime, v.combined, v.hdr);
         }
     }
-    audio.sort_by_key(|(default, bitrate, ..)| std::cmp::Reverse((*default, *bitrate)));
-    let selected = audio.first().map(|a| a.2);
-    for (_, _, key, name, track) in audio {
-        if Some(key) == selected {
-            formats.add_direct_audio(key, name, track);
-        }
-    }
+    formats.add_soundtracks(&info.streams.audio, &info.streams.captions, track);
     if formats.videos().next().is_none() {
         return Err(Error::Player);
     }
     Ok(formats)
 }
-
-fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +119,24 @@ mod tests {
         let v = formats.pick(720).unwrap();
         assert!(v.muxed);
         assert_eq!((v.height, v.fps), (360, 30));
+    }
+
+    #[test]
+    fn embedded_page_data_reaches_the_player_without_running_page_scripts() {
+        let mut data = response();
+        data["videoDetails"]["title"] = json!("Русский \"title\" (preview)");
+        let wrapped = serde_json::to_string(&data.to_string()).unwrap();
+        let html = format!(
+            "<script>throw 1; window['ytInitialPlayerResponse'] = JSON.parse( {wrapped} );</script>"
+        );
+        let info = VideoInfo::from_page(&html, ID).unwrap();
+        let formats = adapt(info, "test").unwrap();
+        assert_eq!(formats.title, "Русский \"title\" (preview)");
+        assert_eq!(formats.pick(720).unwrap().height, 360);
+        assert!(matches!(
+            VideoInfo::from_page(&html, "zzzzzzzzzzz"),
+            Err(Extract::WrongVideo)
+        ));
     }
 
     #[test]

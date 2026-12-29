@@ -42,8 +42,20 @@ impl Formats {
         }
     }
 
-    fn add_direct_audio(&mut self, _key: &str, _name: &str, track: Track) {
-        self.audio.push(track);
+    fn add_soundtracks(
+        &mut self,
+        audio: &[yucha_youtube::Audio],
+        _captions: &[yucha_youtube::Caption],
+        track: impl Fn(&yucha_youtube::Track) -> Option<Track>,
+    ) {
+        // Fallback encodings must belong to the same soundtrack.
+        let selected = audio.first().map(|a| &a.id);
+        self.audio.extend(
+            audio
+                .iter()
+                .filter(|a| Some(&a.id) == selected)
+                .filter_map(|a| track(&a.track)),
+        );
     }
 
     fn video(&mut self, track: Track, height: u16, fps: u16, codec: &str, muxed: bool, hdr: bool) {
@@ -73,14 +85,17 @@ impl Formats {
     }
 
     fn ranked(&self, height: u16, mode: &Mode) -> Vec<&Video> {
-        let mut videos: Vec<_> = self.videos().collect();
-        videos.reverse();
+        let fixed = matches!(mode, Mode::Switch | Mode::Recover(_));
+        let mut videos: Vec<_> = self
+            .videos()
+            .filter(|v| v.height <= height && (!fixed || v.height == height))
+            .collect();
+        // bestvideo[height<=H]+bestaudio/best[height<=H] from the stable player.
         videos.sort_by_key(|v| {
-            let below = v.height <= height;
             let avoid = matches!(mode, Mode::Recover(r) if r.avoid(&v.track, false));
             (
-                !below,
-                v.height.abs_diff(height),
+                v.muxed,
+                std::cmp::Reverse(v.height),
                 avoid,
                 std::cmp::Reverse((v.fps, v.codec)),
             )
@@ -97,17 +112,17 @@ impl Formats {
     }
 
     pub async fn open(&self, client: &Client, height: u16, mode: &Mode) -> Result<Stream, Error> {
-        let mut videos = self.ranked(height, mode);
-        let best = videos.first().ok_or(Error::Unavailable)?.height;
-        let mut qualities: Vec<_> = videos.iter().map(|v| v.height).collect();
-        qualities.sort_unstable_by(|a, b| b.cmp(a));
-        qualities.dedup();
-        let fixed = matches!(mode, Mode::Switch | Mode::Recover(_));
-        if fixed && best != height {
+        let videos = self.ranked(height, mode);
+        if videos.is_empty() {
             return Err(Error::Unavailable);
         }
-        // Only a new video may fall back to a lower resolution.
-        videos.retain(|v| v.height == best || (!fixed && v.height < best));
+        let mut qualities: Vec<_> = self
+            .videos()
+            .map(|v| v.height)
+            .filter(|&h| h >= 480)
+            .collect();
+        qualities.sort_unstable_by(|a, b| b.cmp(a));
+        qualities.dedup();
         let tracks = &self.audio;
         let mut sound: Vec<_> = tracks.iter().collect();
         if let Mode::Recover(recovery) = mode {
@@ -115,9 +130,11 @@ impl Formats {
         }
         // Include the lower bitrate alternatives of the same soundtrack.
         sound.truncate(5);
-        let preferred = videos.first().ok_or(Error::Unavailable)?.muxed;
         let mut failure = Error::Playback;
-        for muxed in [preferred, !preferred] {
+        for muxed in [false, true] {
+            let Some(best) = videos.iter().find(|v| v.muxed == muxed).map(|v| v.height) else {
+                continue;
+            };
             let mut candidates: Vec<_> = videos
                 .iter()
                 .copied()
@@ -126,9 +143,6 @@ impl Formats {
                 .collect();
             if let Some(lower) = videos.iter().find(|v| v.muxed == muxed && v.height < best) {
                 candidates.push(lower);
-            }
-            if candidates.is_empty() {
-                continue;
             }
             let tracks: Vec<_> = candidates.iter().map(|v| &v.track).collect();
             let audio = if muxed { &[][..] } else { sound.as_slice() };
@@ -196,6 +210,7 @@ fn player_error(error: rustypipe::error::Error, signed_in: bool) -> Error {
 pub(super) async fn native(
     request: &Request,
     pipe: &rustypipe::client::RustyPipe,
+    media: &Client,
 ) -> Result<Formats, Error> {
     let id = request.watch.rsplit('=').next().ok_or(Error::InvalidUrl)?;
     let signed_in = request.session.is_some();
@@ -209,6 +224,23 @@ pub(super) async fn native(
     } else {
         query.player_client_order()
     };
+    if !signed_in {
+        // Try the same player transport as before, but select tracks in the Rust port.
+        // Fall back only if the response format isn't supported.
+        let client = clients.first().copied().ok_or(Error::Player)?;
+        let result = query
+            .raw(client, "player", &serde_json::json!({"videoId": id}))
+            .await
+            .map_err(|e| player_error(e, false))
+            .and_then(|raw| direct::parse(&raw, id, &query.user_agent(client), false));
+        if !matches!(result, Err(Error::Player)) {
+            return result;
+        }
+        match direct::watch(media, &request.watch, id).await {
+            Err(Error::Player) => (),
+            result => return result,
+        }
+    }
     let result = query.player_from_clients(id, clients).await;
     match result {
         Ok(player) => {
@@ -217,14 +249,14 @@ pub(super) async fn native(
         }
         Err(error) => {
             let error = player_error(error, signed_in);
-            if error != Error::Player {
+            if !signed_in || error != Error::Player {
                 return Err(error);
             }
             // Only retry a player compatibility failure, using the same route and account.
             let client = clients
                 .iter()
                 .copied()
-                .find(|&c| !signed_in || query.auth_enabled(c))
+                .find(|&c| query.auth_enabled(c))
                 .ok_or(error)?;
             let raw = query
                 .raw(client, "player", &serde_json::json!({"videoId": id}))
@@ -394,6 +426,20 @@ mod tests {
     }
 
     #[test]
+    fn stable_selector_caps_height_and_prefers_separate_streams() {
+        let mut data = player();
+        data["video_streams"] = json!([video(1080, 60, "avc1"), video(360, 30, "avc1")]);
+        data["video_only_streams"] = json!([video(720, 30, "vp9")]);
+        data["audio_streams"] = json!([audio()]);
+        let formats = formats(data);
+        assert_eq!(formats.pick(1080).unwrap().height, 720);
+        assert!(formats.pick(480).unwrap().muxed);
+        assert!(formats.pick(240).is_err());
+        assert_eq!(formats.ranked(1080, &Mode::Switch)[0].height, 1080);
+        assert!(formats.ranked(480, &Mode::Switch).is_empty());
+    }
+
+    #[test]
     fn quality_prefers_frame_rate_at_requested_height_and_rejects_protected_media() {
         let mut data = player();
         let mut protected_video = video(2160, 60, "vp9");
@@ -416,6 +462,6 @@ mod tests {
         assert_eq!(formats.pick(1080).unwrap().fps, 60);
         assert_eq!(formats.pick(2160).unwrap().height, 1080);
         assert_eq!(formats.pick(900).unwrap().height, 720);
-        assert_eq!(formats.pick(360).unwrap().height, 720);
+        assert_eq!(formats.pick(360).err(), Some(Error::Unavailable));
     }
 }
