@@ -50,6 +50,8 @@ pub struct Streams {
     pub video: Vec<Video>,
     pub audio: Vec<Audio>,
     pub captions: Vec<Caption>,
+    pub hls: Option<Url>,
+    pub dash: Vec<crate::segments::Variant>,
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -142,8 +144,25 @@ fn caption(item: &Value, id: &str) -> Option<Caption> {
 }
 
 impl Streams {
+    pub fn has_direct(&self) -> bool {
+        self.video
+            .iter()
+            .any(|v| v.combined || !self.audio.is_empty())
+    }
+
     pub fn parse(player: &Value, id: &str) -> Result<Self, Error> {
+        Self::with_dash(player, id, Vec::new())
+    }
+
+    pub(super) fn with_dash(
+        player: &Value,
+        id: &str,
+        dash: Vec<crate::segments::Variant>,
+    ) -> Result<Self, Error> {
         check_video(player, id)?;
+        let hls = player["streamingData"]["hlsManifestUrl"]
+            .as_str()
+            .and_then(|raw| crate::segments::manifest_url(raw, false));
         let duration = player
             .pointer("/videoDetails/lengthSeconds")
             .and_then(number);
@@ -213,7 +232,10 @@ impl Streams {
                 }
             }
         }
-        if !video.iter().any(|v| v.combined || !audio.is_empty()) {
+        if hls.is_none()
+            && dash.is_empty()
+            && !video.iter().any(|v| v.combined || !audio.is_empty())
+        {
             return Err(Error::NoDirectStreams);
         }
         audio.sort_by_key(|a| {
@@ -263,6 +285,8 @@ impl Streams {
             video,
             audio,
             captions,
+            hls,
+            dash,
         })
     }
 

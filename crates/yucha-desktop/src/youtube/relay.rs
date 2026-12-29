@@ -4,6 +4,8 @@
 //! A short-lived loopback origin for mpv. Only the two selected upstream
 //! tracks are reachable. Probes and later byte ranges use the same client.
 
+pub(super) mod segments;
+
 use super::Error;
 use reqwest::{
     Client, StatusCode,
@@ -50,15 +52,7 @@ pub(super) struct Track {
 }
 
 fn media_url(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url
-            .host_str()
-            .is_some_and(|host| host.ends_with(".googlevideo.com"))
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port().is_none()
-        && url.fragment().is_none()
-        && url.path() == "/videoplayback"
+    yucha_youtube::segments::is_media_url(url)
 }
 
 pub(super) fn media_redirects() -> reqwest::redirect::Policy {
@@ -536,6 +530,13 @@ pub struct Recovery {
 }
 
 impl Recovery {
+    pub(super) fn segmented(&self) -> bool {
+        [self.video, self.audio]
+            .into_iter()
+            .flatten()
+            .any(|id| id.0 == 0)
+    }
+
     pub(super) fn limited(&self) -> bool {
         self.limited
     }

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod adaptive;
 mod direct;
 
 use super::{
@@ -30,6 +31,7 @@ pub(super) struct Formats {
     video: Vec<Video>,
     audio: Vec<(Language, Vec<Track>)>,
     captions: Vec<Caption>,
+    adaptive: adaptive::Sources,
 }
 
 impl Formats {
@@ -48,6 +50,7 @@ impl Formats {
             video: Vec::new(),
             audio: Vec::new(),
             captions: Vec::new(),
+            adaptive: adaptive::Sources::default(),
         }
     }
 
@@ -177,14 +180,53 @@ impl Formats {
         audio: Option<&str>,
         mode: &Mode,
     ) -> Result<Stream, Error> {
-        let requested = audio
+        if self.adaptive.is_empty() {
+            return self.open_direct(client, height, audio, mode).await;
+        }
+        self.open_adaptive(client, height, audio, mode, true).await
+    }
+
+    fn selected(&self, audio: Option<&str>) -> Result<Option<usize>, Error> {
+        audio
             .map(|key| {
                 self.audio
                     .iter()
                     .position(|(lang, _)| lang.key == key)
                     .ok_or(Error::Unavailable)
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    fn qualities(&self, height: u16, key: Option<&str>) -> Vec<u16> {
+        let direct = self.selected(key).is_ok();
+        let mut qualities: Vec<_> = self
+            .videos()
+            .filter(|v| key.is_none() || direct && !v.muxed)
+            .map(|v| v.height)
+            .chain(self.adaptive.heights(key))
+            .filter(|&h| h > 0 && (h >= 480 || h == height || !self.adaptive.is_empty()))
+            .collect();
+        qualities.sort_unstable_by(|a, b| b.cmp(a));
+        qualities.dedup();
+        qualities
+    }
+
+    pub(super) fn expanded_manifest(&self) -> bool {
+        self.adaptive.expanded()
+    }
+
+    pub(super) fn has_manifest(&self) -> bool {
+        !self.adaptive.is_empty()
+    }
+
+    async fn open_direct(
+        &self,
+        client: &Client,
+        height: u16,
+        audio: Option<&str>,
+        mode: &Mode,
+    ) -> Result<Stream, Error> {
+        let requested = self.selected(audio)?;
         let selected = requested.unwrap_or_default();
         let videos = self.ranked(height, mode, requested);
         if videos.is_empty() {
@@ -238,14 +280,8 @@ impl Formats {
             } else {
                 self.audio.as_slice()
             };
-            let mut qualities: Vec<_> = self
-                .videos()
-                .filter(|v| choices.len() < 2 || !v.muxed)
-                .map(|v| v.height)
-                .filter(|&h| h >= 480 || h == video.height)
-                .collect();
-            qualities.sort_unstable_by(|a, b| b.cmp(a));
-            qualities.dedup();
+            let key = (choices.len() > 1).then(|| choices[selected].0.key.as_str());
+            let qualities = self.qualities(video.height, key);
             return Ok(Stream {
                 title: self.title.clone(),
                 video_id: self.video_id.clone(),

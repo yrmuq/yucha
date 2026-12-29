@@ -39,7 +39,8 @@ pub(super) fn adapt_for_locale(
             formats.video(t, &v);
         }
     }
-    if formats.videos().next().is_none() {
+    formats.adaptive = super::adaptive::Sources::new(info.streams.hls, info.streams.dash);
+    if formats.videos().next().is_none() && formats.adaptive.is_empty() {
         return Err(Error::Player);
     }
     Ok(formats)

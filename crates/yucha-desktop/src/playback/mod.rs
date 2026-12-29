@@ -325,16 +325,19 @@ impl Player {
         let duration = duration_or(if same_video { self.duration } else { 0. }, metadata);
         let client = self.client()?;
         client.set("pause", switch(paused))?;
-        client.set("start", &position.to_string())?;
-        // Only our generated two-track EDL needs references. Local files
-        // continue to reject external playlists and network redirects.
-        client.command(&[
-            "loadfile",
-            stream.source(),
-            "replace",
-            "-1",
-            "access-references=yes",
-        ])?;
+        // An explicit seek to zero can skip the first transport-stream segment.
+        if position == 0. {
+            client.set("start", "none")?;
+        } else {
+            client.set("start", &position.to_string())?;
+        }
+        // Only a locally generated VOD playlist may open its own loopback segments.
+        let options = if stream.source().ends_with("/index.m3u8") {
+            "access-references=yes,demuxer-lavf-o=[protocol_whitelist=[http,tcp],http_proxy=]"
+        } else {
+            "access-references=yes"
+        };
+        client.command(&["loadfile", stream.source(), "replace", "-1", options])?;
         // A quality or audio change reopens this video at exactly the current position.
         let frame = if same_video && position == self.position {
             self.texture.take()

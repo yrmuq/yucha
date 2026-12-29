@@ -465,7 +465,11 @@ impl App {
                 self.video.switching = false;
                 self.video.height = stream.height;
                 self.video.qualities = stream.qualities;
-                let mut status = format!("YouTube  ·  {}p", stream.height);
+                let mut status = if stream.height == 0 {
+                    "YouTube".to_owned()
+                } else {
+                    format!("YouTube  ·  {}p", stream.height)
+                };
                 if stream.fps > 0 {
                     status.push_str(&format!("  ·  {} fps", stream.fps));
                 }

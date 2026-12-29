@@ -8,8 +8,11 @@
 
 mod client;
 mod dash;
+mod dash_segments;
+pub mod hls;
 mod login;
-pub use client::{ClientError, YoutubeClient};
+pub mod segments;
+pub use client::{AGENT as USER_AGENT, ClientError, YoutubeClient};
 pub mod collection;
 mod metadata;
 pub use metadata::{Chapter, Thumbnail, VideoDetails};

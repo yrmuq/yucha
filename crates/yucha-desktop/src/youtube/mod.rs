@@ -276,6 +276,17 @@ impl Cache {
     fn insert(&self, request: Request, stamp: Stamp, formats: Arc<Formats>) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|entry| entry.request != request && entry.created.elapsed() < LIFETIME);
+            // Expanded playlists can hold thousands of URLs. Keep only the most recent ones.
+            let max_expanded = 3 - usize::from(formats.expanded_manifest());
+            while entries
+                .iter()
+                .filter(|e| e.formats.expanded_manifest())
+                .count()
+                > max_expanded
+                && let Some(i) = entries.iter().position(|e| e.formats.expanded_manifest())
+            {
+                entries.remove(i);
+            }
             if entries.len() == MAX_CACHED {
                 entries.pop_front();
             }
@@ -621,8 +632,20 @@ async fn resolve(
     if matches!(&mode, Mode::Recover(r) if r.limited()) {
         return Err(Error::TryLater);
     }
-    let recover = matches!(mode, Mode::Recover(_));
-    if recover {
+    if let Mode::Recover(previous) = &mode {
+        // Use the alternative offered for this exact session before requesting a fresh player.
+        if !previous.segmented()
+            && let Some(formats) = cache.get(&request)
+            && formats.has_manifest()
+        {
+            match formats
+                .open_adaptive(&media, height, audio, &mode, false)
+                .await
+            {
+                Err(Error::Unavailable | Error::Network | Error::Timeout | Error::Playback) => (),
+                result => return result,
+            }
+        }
         cache.remove(&Request {
             session: None,
             ..request.clone()

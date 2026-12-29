@@ -183,12 +183,14 @@ fn online() {
         resolver
             .request(&url, quality, None, None, None, crate::youtube::Mode::Play)
             .unwrap();
-        let stream = loop {
+        let wait_for_stream = |resolver: &mut crate::youtube::Resolver| loop {
             if let Some(result) = resolver.poll() {
                 break result.unwrap();
             }
             std::thread::sleep(Duration::from_millis(30));
         };
+        let mut stream = wait_for_stream(&mut resolver);
+        let mut recovered = false;
         let resume = if position == 0. {
             player.position
         } else {
@@ -220,7 +222,24 @@ fn online() {
                 );
             });
             output.textures_delta.clear();
-            assert!(!stream.failed(), "delivery failed: {:?}", stream.failure());
+            if stream.failed() || player.waiting_for_video() {
+                assert!(!recovered, "delivery failed: {:?}", stream.failure());
+                recovered = true;
+                let language =
+                    (stream.audio.len() > 1).then(|| stream.audio[stream.selected].key.clone());
+                eprintln!(
+                    "delivery interrupted: {:?}, trying one replacement",
+                    stream.failure()
+                );
+                resolver
+                    .request(&url, stream.height, language, None, None, stream.recovery())
+                    .unwrap();
+                stream = wait_for_stream(&mut resolver);
+                player
+                    .stream(&stream, player.position.max(resume), false)
+                    .unwrap();
+                continue;
+            }
             if player.loaded && player.frame().is_some() && player.position > resume + 0.3 {
                 assert!(
                     player
