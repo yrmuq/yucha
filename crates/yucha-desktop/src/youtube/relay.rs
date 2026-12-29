@@ -574,9 +574,9 @@ async fn first_available(
     for (index, track) in tracks.iter().enumerate() {
         let prepare = async {
             let media = track.prepare(client, audio, check_next).await?;
-            // Catch early denials already in flight without waiting for a full block.
+            // A playable header can be followed by a denial on the very next audio range.
             if !check_next
-                && tracks.len() > 1
+                && (audio || tracks.len() > 1)
                 && media.shared.size.get().is_some_and(|&n| n > BLOCK)
             {
                 let mut second = media
@@ -587,11 +587,7 @@ async fn first_available(
                     .block(BLOCK)
                     .data
                     .subscribe();
-                if let Ok(result) =
-                    timeout(Duration::from_millis(250), available(&mut second, 0)).await
-                {
-                    drop(result?);
-                }
+                drop(available(&mut second, 0).await?);
             }
             Ok(media)
         };
@@ -847,6 +843,59 @@ mod tests {
         assert_eq!(selected, 1);
         assert!(relay.source.contains("audio"));
         assert!(relay.failure().is_none());
+    }
+
+    #[tokio::test]
+    async fn dont_publish_audio_before_the_second_range_arrives() {
+        let (track, server, client) = origin().await;
+        let tracks = [&track];
+        let pending = first_available(&client, &tracks, true, false);
+        tokio::pin!(pending);
+        let upstream = async {
+            let mut first = request(&server, "0-1048575").await;
+            reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
+            let second = request(&server, "1048576-2097151").await;
+            (first, second)
+        };
+        let (_first, mut second) = tokio::select! {
+            result = upstream => result,
+            _ = &mut pending => panic!("published the audio header alone"),
+        };
+        assert!(
+            timeout(Duration::from_millis(310), &mut pending)
+                .await
+                .is_err()
+        );
+        second
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(pending.await, Err(Error::MediaDenied)));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_audio_denial_uses_the_next_track_without_waiting_for_full_blocks() {
+        let (bad, rejected, client) = origin().await;
+        let (good, ready, _) = origin().await;
+        let tracks = [&bad, &good];
+        let upstream = async {
+            let mut first = request(&rejected, "0-1048575").await;
+            reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
+            let mut second = request(&rejected, "1048576-2097151").await;
+            tokio::time::sleep(Duration::from_millis(310)).await;
+            second
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut ok = request(&ready, "0-1048575").await;
+            reply(&mut ok, "0-1048575/2097152", 1048576, HEADER).await;
+            let mut next = request(&ready, "1048576-2097151").await;
+            reply(&mut next, "1048576-2097151/2097152", 1048576, b"x").await;
+            (ok, next)
+        };
+        let (result, _servers) =
+            tokio::join!(first_available(&client, &tracks, true, false), upstream);
+        assert_eq!(result.unwrap().0, 1);
     }
 
     #[tokio::test]

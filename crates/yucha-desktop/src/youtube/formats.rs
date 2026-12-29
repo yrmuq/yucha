@@ -113,7 +113,8 @@ impl Formats {
         if let Mode::Recover(recovery) = mode {
             sound.sort_by_key(|track| recovery.avoid(track, true));
         }
-        sound.truncate(3);
+        // Include the lower bitrate alternatives of the same soundtrack.
+        sound.truncate(5);
         let preferred = videos.first().ok_or(Error::Unavailable)?.muxed;
         let mut failure = Error::Playback;
         for muxed in [preferred, !preferred] {

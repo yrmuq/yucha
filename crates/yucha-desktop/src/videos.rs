@@ -16,6 +16,7 @@ pub struct Video {
     paused: bool,
     switching: bool,
     recovering: bool,
+    login_position: Option<f64>,
     check_next: Instant,
 }
 
@@ -28,6 +29,7 @@ impl Video {
             paused: true,
             switching: false,
             recovering: false,
+            login_position: None,
             check_next: Instant::now(),
         }
     }
@@ -41,6 +43,7 @@ impl Video {
         self.qualities.clear();
         self.switching = false;
         self.recovering = false;
+        self.login_position = None;
     }
 }
 
@@ -102,6 +105,7 @@ impl App {
             self.video_error(Error::Proxy);
             return;
         };
+        self.video.login_position = None;
         self.video.switching = switching;
         self.video.paused = paused;
         let session = if item.guest_only {
@@ -139,6 +143,42 @@ impl App {
         {
             self.video_error(e);
         }
+    }
+
+    fn resolve_error(&mut self, ctx: &Context, error: Error) {
+        let broken =
+            self.video.recovering && self.player.youtube_source().is_some_and(|s| s.failed());
+        let position = if broken {
+            self.player.position.max(0.)
+        } else {
+            0.
+        };
+        if matches!(error, Error::LoginRequired | Error::MediaDenied)
+            && (broken || (!self.player.loaded && !self.video.switching))
+            && self.video.login_position.is_none()
+            && !self.dialog.visible()
+            && let Some(item) = self.queue.current()
+            && !item.guest_only
+            && self.services.prompt_login(ctx, &item.path, error, position)
+        {
+            if broken {
+                let (height, paused) = (self.video.height, self.player.paused);
+                self.apply(yucha_core::player::Action::Stop);
+                self.video.height = height;
+                self.video.paused = paused;
+            }
+            // Retry only once, and only if the dialog confirms this same local selection.
+            self.video.login_position = Some(position);
+            self.queue.load_failed();
+            let id = if error == Error::MediaDenied {
+                9357
+            } else {
+                9348
+            };
+            self.diagnostics.record("video error", Some(id));
+            return;
+        }
+        self.video_error(error);
     }
 
     fn video_error(&mut self, error: Error) {
@@ -222,7 +262,7 @@ impl App {
                     self.video.recovering = true;
                     self.request_video(stream.height, self.player.paused, true);
                 } else if let Some(error) = stream.failure() {
-                    self.video_error(error);
+                    self.resolve_error(ctx, error);
                 }
             }
             return;
@@ -237,7 +277,10 @@ impl App {
                     if self.video.switching && (self.player.loaded || self.video.recovering) {
                         (self.player.position, self.player.paused)
                     } else {
-                        (0., self.video.paused)
+                        (
+                            self.video.login_position.take().unwrap_or(0.),
+                            self.video.paused,
+                        )
                     };
                 if let Err(e) = self.player.stream(&stream, at, paused) {
                     self.player_error(e);
@@ -252,25 +295,7 @@ impl App {
                 }
                 self.session.say("", status, "play");
             }
-            Some(Err(error @ (Error::LoginRequired | Error::MediaDenied)))
-                if !self.player.loaded
-                    && !self.dialog.visible()
-                    && !self.video.switching
-                    && !self.video.recovering
-                    && let Some(item) = self.queue.current()
-                    && !item.guest_only
-                    && (error != Error::MediaDenied || Session::current().is_none())
-                    && self.services.prompt_login(ctx, &item.path, error) =>
-            {
-                self.queue.load_failed();
-                let id = if error == Error::MediaDenied {
-                    9357
-                } else {
-                    9348
-                };
-                self.diagnostics.record("video error", Some(id));
-            }
-            Some(Err(e)) => self.video_error(e),
+            Some(Err(error)) => self.resolve_error(ctx, error),
             None => (),
         }
     }

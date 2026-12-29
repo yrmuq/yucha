@@ -131,7 +131,10 @@ fn online() {
     let url = std::env::var("YUCHA_TEST_URL")
         .unwrap_or_else(|_| "https://youtu.be/aqz-KE-bpKQ".to_owned());
     assert!(player.available());
-    for (quality, position) in [(720, 5.), (1080, 0.)] {
+    for (quality, position) in [(720, 5.), (1080, 0.), (720, 80.)] {
+        if position == 80. && player.duration < 85. {
+            break;
+        }
         let start = Instant::now();
         resolver
             .request(&url, quality, None, None, crate::youtube::Mode::Play)
@@ -164,6 +167,7 @@ fn online() {
                 );
             });
             output.textures_delta.clear();
+            assert!(!stream.failed(), "delivery failed: {:?}", stream.failure());
             if player.loaded && player.frame().is_some() && player.position > resume + 0.3 {
                 assert!(
                     player

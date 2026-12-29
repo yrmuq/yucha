@@ -31,6 +31,7 @@ pub(super) struct YouTube {
     file: Option<Session>,
     pub checking: Option<Check>,
     pub retry: Option<String>,
+    pub position: f64,
     pub media_denied: bool,
     found: Discovery,
     browser: usize,
@@ -70,6 +71,14 @@ impl YouTube {
         self.retry
             .as_deref()
             .filter(|watch| !item.guest_only && *watch == item.path)
+    }
+
+    fn browser_link(&self, watch: &str) -> String {
+        if self.position.is_finite() && self.position >= 1. {
+            format!("{watch}&t={}s", self.position as u64)
+        } else {
+            watch.to_owned()
+        }
     }
 
     pub fn candidate(&self) -> Option<&Session> {
@@ -170,7 +179,7 @@ impl YouTube {
         if let Some(watch) = &self.retry {
             let message = if self.media_denied { 9358 } else { 9355 };
             ui.label(RichText::new(tr(message)).color(view.p.text));
-            ui.hyperlink_to(tr(9356).as_ref(), watch);
+            ui.hyperlink_to(tr(9356).as_ref(), self.browser_link(watch));
         }
         self.poll_picker(error);
         if self.checking.is_some() {
@@ -309,7 +318,11 @@ mod tests {
         form.retry = Some(queue.current().unwrap().path.clone());
         assert!(form.retry_target(queue.current()).is_none());
         queue.select(0);
-        assert!(form.retry_target(queue.current()).is_some());
+        let watch = form.retry_target(queue.current()).unwrap().to_owned();
+        assert_eq!(form.browser_link(&watch), watch);
+        form.position = 86.9;
+        assert_eq!(form.browser_link(&watch), format!("{watch}&t=86s"));
+        assert_eq!(form.retry_target(queue.current()), Some(watch.as_str()));
         queue.add(["https://youtu.be/abcdefghijl"]);
         queue.select(1);
         assert!(form.retry_target(queue.current()).is_none());
