@@ -144,59 +144,6 @@ fn display_aspect(client: &Client, rotation: i32) -> Option<f32> {
     } as f32)
 }
 
-fn video_tracks(client: &Client) -> impl Iterator<Item = (u16, String, bool)> + '_ {
-    track_indices(client).filter_map(move |index| {
-        let field = |key| client.get(&format!("track-list/{index}/{key}"));
-        if field("type")? != "video" {
-            return None;
-        }
-        let height = field("demux-h")?.parse().ok()?;
-        Some((
-            height,
-            field("id")?,
-            field("selected").as_deref() == Some("yes"),
-        ))
-    })
-}
-
-fn backup_metadata(client: &Client, stream: &mut Stream) {
-    if let Some(title) = client.get("media-title").filter(|s| !s.contains("://")) {
-        stream.title = title;
-    }
-    let mut heights = Vec::new();
-    for (height, _, selected) in video_tracks(client) {
-        if height == 0 {
-            continue;
-        }
-        heights.push(height);
-        if selected {
-            stream.height = height;
-        }
-    }
-    if !heights.is_empty() {
-        heights.sort_unstable_by(|a, b| b.cmp(a));
-        heights.dedup();
-        stream.qualities = heights;
-    }
-    let count = client
-        .get("chapter-list/count")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_default();
-    stream.chapters = (0..count.min(1024))
-        .filter_map(|i| {
-            let start = client
-                .get(&format!("chapter-list/{i}/time"))?
-                .parse::<f64>()
-                .ok()?;
-            let title = client.get(&format!("chapter-list/{i}/title"))?;
-            Some(crate::youtube::Chapter {
-                start_ms: (start * 1000.) as u64,
-                title,
-            })
-        })
-        .collect();
-}
-
 fn track_list(client: &Client) -> Vec<Track> {
     track_indices(client)
         .filter_map(|index| {
@@ -340,9 +287,6 @@ impl Player {
                         self.rotation = rotation;
                     }
                     self.duration = duration_or(number(client, "duration", 0.), self.duration);
-                    if let Some(stream) = self.stream.as_mut().filter(|s| s.backup().is_some()) {
-                        backup_metadata(client, stream);
-                    }
                     events.push(Event::Loaded);
                 }
                 Change::Failed => {
@@ -452,14 +396,7 @@ impl Player {
             client.set("start", &position.to_string())?;
         }
         // Only a locally generated VOD playlist may open its own loopback segments.
-        let options = if let Some(backup) = stream.backup() {
-            client.set(
-                "ytdl-format",
-                &crate::youtube::youtube_format(stream.height),
-            )?;
-            client.set("ytdl-raw-options", &backup.raw)?;
-            backup.options.as_str()
-        } else if stream.source().ends_with("/index.m3u8") {
+        let options = if stream.source().ends_with("/index.m3u8") {
             "access-references=yes,demuxer-lavf-o=[protocol_whitelist=[http,tcp],http_proxy=]"
         } else {
             "access-references=yes"
@@ -569,18 +506,6 @@ impl Player {
     pub fn caption(&self, caption: Option<&CaptionFile>) -> Result<(), Error> {
         self.youtube().ok_or(Error::Command)?;
         set_caption(self.client()?, caption)
-    }
-
-    pub fn select_height(&mut self, height: u16) -> Result<(), Error> {
-        let client = self.client()?;
-        let (_, id, _) = video_tracks(client)
-            .find(|(h, _, _)| *h == height)
-            .ok_or(Error::Command)?;
-        client.set("vid", &id)?;
-        if let Some(stream) = self.stream.as_mut() {
-            stream.height = height;
-        }
-        Ok(())
     }
 
     pub fn select(&mut self, subtitle: bool, id: Option<i64>) -> Result<(), Error> {

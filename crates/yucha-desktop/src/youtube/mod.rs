@@ -4,19 +4,15 @@
 //! Resolve only canonical YouTube videos. Keep upstream URLs private.
 
 mod auth;
-mod backup;
-pub(crate) use backup::mpv_options;
 pub(crate) mod browser;
 mod captions;
-mod expiry;
 mod formats;
-mod hls;
 mod relay;
-mod segments;
-mod ytdlp;
-pub(crate) use ytdlp::{format as youtube_format, show_tool_versions};
 
 pub use captions::{Caption, CaptionFile, CaptionJob};
+pub use yucha_youtube::Chapter;
+pub(crate) use yucha_youtube::{hls, segments};
+
 use formats::Formats;
 use reqwest::{Client, ClientBuilder};
 use std::{
@@ -29,11 +25,7 @@ use syncplay_client::{Proxy, ProxyKind};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle, time::timeout};
 use url::Url;
 use yucha_core::playlist::video_url;
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chapter {
-    pub start_ms: u64,
-    pub title: String,
-}
+use yucha_youtube::{ClientOptions, YoutubeClient, challenge::ChallengeSolver};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -73,13 +65,7 @@ pub struct Stream {
     pub selected: usize,
     pub captions: Vec<Caption>,
     valid_until: Option<Instant>,
-    source: Source,
-}
-
-#[derive(Clone)]
-enum Source {
-    Relay(Arc<relay::Relay>),
-    Mpv(Arc<backup::Backup>),
+    relay: Arc<relay::Relay>,
 }
 
 impl Stream {
@@ -89,32 +75,20 @@ impl Stream {
     }
 
     pub fn failure(&self) -> Option<Error> {
-        match &self.source {
-            Source::Relay(relay) => relay.failure(),
-            Source::Mpv(_) => None,
-        }
+        self.relay.failure()
     }
 
     pub fn recovery(&self) -> Mode {
-        Mode::Recover(match &self.source {
-            Source::Relay(relay) => relay.recovery(),
-            Source::Mpv(_) => Default::default(),
-        })
+        Mode::Recover(self.relay.recovery())
     }
 
     pub(crate) fn source(&self) -> &str {
-        match &self.source {
-            Source::Relay(relay) => &relay.source,
-            Source::Mpv(backup) => &backup.url,
-        }
+        &self.relay.source
     }
+}
 
-    pub(crate) fn backup(&self) -> Option<&backup::Backup> {
-        match &self.source {
-            Source::Mpv(backup) => Some(backup),
-            Source::Relay(_) => None,
-        }
-    }
+pub(crate) fn self_test() -> bool {
+    yucha_youtube::self_test()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -155,6 +129,8 @@ fn client(proxy: Option<&Url>) -> Result<ClientBuilder, Error> {
     let mut builder = Client::builder()
         .no_proxy()
         .https_only(true)
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(6))
         .read_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none());
@@ -211,7 +187,6 @@ impl Cached {
 }
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
-const HANDOFF_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_CACHED: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -243,15 +218,72 @@ struct MediaConnection {
     client: Client,
 }
 
-#[derive(Default, Clone)]
+struct ExtractorConnection {
+    proxy: Option<Url>,
+    client: YoutubeClient,
+}
+
+#[derive(Clone)]
 struct Cache {
-    standby: ytdlp::Standby,
+    solver: ChallengeSolver,
     trace: crate::diagnostics::Trace,
+    extractor: Arc<Mutex<Option<ExtractorConnection>>>,
     media: Arc<Mutex<Option<MediaConnection>>>,
     entries: Arc<Mutex<VecDeque<Cached>>>,
 }
 
+impl Default for Cache {
+    fn default() -> Self {
+        let solver = match player_cache_dir() {
+            Some(dir) => ChallengeSolver::with_disk_cache(dir),
+            None => ChallengeSolver::new(),
+        };
+        Self {
+            solver,
+            trace: crate::diagnostics::Trace::default(),
+            extractor: Arc::new(Mutex::new(None)),
+            media: Arc::new(Mutex::new(None)),
+            entries: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+fn player_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        crate::CHANNEL
+            .cache_dir()
+            .ok()
+            .map(|dir| dir.join("youtube").join("players"))
+    }
+}
+
 impl Cache {
+    // Reuse HTTP/2 connections and player JS cache per route. Cookies are passed per call.
+    fn extractor(&self, proxy: &Option<Url>) -> Result<YoutubeClient, Error> {
+        let mut current = self.extractor.lock().map_err(|_| Error::Network)?;
+        if let Some(conn) = current.as_ref()
+            && conn.proxy == *proxy
+        {
+            return Ok(conn.client.clone());
+        }
+        let options = ClientOptions {
+            proxy: proxy.clone(),
+            ..Default::default()
+        };
+        let client = YoutubeClient::with_shared_solver(options, self.solver.clone())
+            .map_err(|e| formats::client_error(e, false))?;
+        *current = Some(ExtractorConnection {
+            proxy: proxy.clone(),
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
     // Reuse idle media connections on this route. Never store account headers here.
     fn media(&self, proxy: &Option<Url>) -> Result<Client, Error> {
         let mut current = self.media.lock().map_err(|_| Error::Network)?;
@@ -483,11 +515,12 @@ impl Resolver {
         &self.cache.trace
     }
 
-    pub fn warm_link(&mut self, height: u16) {
-        let standby = self.cache.standby.clone();
-        let diagnostic = self.cache.trace.enabled();
+    /// Pre-warm the embedded QuickJS-NG worker and cached player script without
+    /// making any network request or touching cookies or proxy settings.
+    pub fn warm_link(&mut self, _height: u16) {
+        let solver = self.cache.solver.clone();
         if let Ok(runtime) = self.runtime() {
-            standby.warm(runtime, height, diagnostic);
+            runtime.spawn_blocking(move || solver.warm());
         }
     }
 
@@ -657,10 +690,10 @@ impl Resolver {
         self.cancel();
         let request = Request {
             watch: video_url(watch).ok_or(Error::InvalidUrl)?,
-            proxy: proxy.clone().map(route).transpose()?,
+            proxy: proxy.map(route).transpose()?,
             session,
         };
-        self.start(request, height, audio, mode, proxy)
+        self.start(request, height, audio, mode)
     }
 
     pub fn after_login(
@@ -671,7 +704,6 @@ impl Resolver {
         verified: Verified,
         audio: Option<String>,
     ) -> Result<(), Error> {
-        let settings = proxy.clone();
         let proxy = proxy.map(route).transpose()?;
         if proxy != verified.proxy {
             return Err(Error::Proxy);
@@ -682,13 +714,7 @@ impl Resolver {
             session: Some(verified.session),
         };
         self.cancel();
-        self.start(
-            request,
-            height,
-            audio,
-            Mode::AfterLogin(verified.cookies),
-            settings,
-        )
+        self.start(request, height, audio, Mode::AfterLogin(verified.cookies))
     }
 
     fn start(
@@ -697,7 +723,6 @@ impl Resolver {
         height: u16,
         audio: Option<String>,
         mode: Mode,
-        settings: Option<Proxy>,
     ) -> Result<(), Error> {
         self.queued.retain(|url| url != &request.watch);
         let prepared = [&mut self.next, &mut self.extra]
@@ -723,8 +748,6 @@ impl Resolver {
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
         let handle = self.runtime()?.spawn(async move {
-            let deadline = tokio::time::Instant::now() + HANDOFF_TIMEOUT;
-            let allow_backup = matches!(mode, Mode::Play | Mode::AfterLogin(_));
             let load = async {
                 if let Some(next) = prepared
                     && let Some(stream) = next.take_ready().await?
@@ -748,26 +771,6 @@ impl Resolver {
             let result = timeout(RESOLVE_TIMEOUT, load)
                 .await
                 .unwrap_or(Err(Error::Timeout));
-            let result = match result {
-                Err(error)
-                    if allow_backup
-                        && backup::eligible(error)
-                        && stamp.is_some()
-                        && stamp == request.stamp() =>
-                {
-                    cache.trace.record("YouTube mpv fallback");
-                    match tokio::time::timeout_at(
-                        deadline,
-                        backup::prepare(&request, height, settings),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) if stamp == request.stamp() => Ok(stream),
-                        _ => Err(error),
-                    }
-                }
-                result => result,
-            };
             let _ = sender.send(result);
             ctx.request_repaint();
         });
@@ -795,8 +798,11 @@ impl Resolver {
         self.extra = None;
         self.queued.clear();
         self.cache = Cache {
+            solver: self.cache.solver.clone(),
             trace: self.cache.trace.clone(),
-            ..Default::default()
+            extractor: Arc::new(Mutex::new(None)),
+            media: Arc::new(Mutex::new(None)),
+            entries: Arc::new(Mutex::new(VecDeque::new())),
         };
     }
 
@@ -873,8 +879,6 @@ async fn fetch_source(
     };
     if !matches!(mode, Mode::AfterLogin(_))
         && let Some(formats) = cache.get(&source)
-        // Re-select defaults at the new cap. An explicit switch already names the exact track.
-        && (matches!(mode, Mode::Switch) || formats.requested_height == height)
     {
         cache.trace.record("YouTube cached tracks");
         notify(&formats);
@@ -885,17 +889,33 @@ async fn fetch_source(
         cache.remove_if_current(&source, &formats);
     }
     let stamp = source.stamp().ok_or(Error::Profile)?;
-    let saved;
     let cookies = match (&source.session, mode) {
-        (Some(_), Mode::AfterLogin(header)) => Some(header.as_str()),
+        (Some(_), Mode::AfterLogin(jar)) => Some(auth::header(jar)?),
         (Some(session), _) => {
-            saved = auth::cookies(session).await?;
-            Some(saved.as_str())
+            let jar = auth::cookies(session).await?;
+            Some(auth::header(&jar)?)
         }
         (None, _) => None,
     };
-    let standby = matches!(mode, Mode::Play | Mode::AfterLogin(_)).then_some(&cache.standby);
-    let formats = Arc::new(ytdlp::resolve(&source, height, cookies, &cache.trace, standby).await?);
+    cache.trace.record(if source.proxy.is_some() {
+        "YouTube via proxy"
+    } else {
+        "YouTube direct"
+    });
+    cache.trace.record(if cookies.is_some() {
+        "YouTube session"
+    } else {
+        "YouTube guest"
+    });
+    let extractor = cache.extractor(&source.proxy)?;
+    let opening = matches!(mode, Mode::Play | Mode::AfterLogin(_));
+    let signed = cookies.is_some();
+    let (info, metrics) = extractor
+        .video_for_playback(&source.watch, cookies.as_deref())
+        .await
+        .map_err(|err| formats::client_error(err, signed))?;
+    cache.trace.lookup(opening, metrics);
+    let formats = Arc::new(formats::adapt(info)?);
     cache.trace.record("YouTube tracks parsed");
     if source.stamp() != Some(stamp) {
         return Err(Error::Profile);
@@ -914,11 +934,24 @@ async fn open_source<T, F: Future<Output = Result<T, Error>>>(
     mode: &Mode,
     attempt: impl Fn(Request) -> F,
 ) -> Result<T, Error> {
-    // yt-dlp handles its own network retries. A stale local profile may fall
-    // back to guest access on the same route, never retry an access refusal.
-    let signed = match attempt(request.clone()).await {
-        Err(err @ (Error::Profile | Error::Cookies))
-            if request.session.is_some() && !matches!(mode, Mode::AfterLogin(_)) =>
+    let open = async |source: &Request| {
+        if !matches!(mode, Mode::Prepare) {
+            for delay in [350, 700] {
+                match attempt(source.clone()).await {
+                    Err(Error::Network | Error::Timeout) => {
+                        tokio::time::sleep(Duration::from_millis(delay)).await
+                    }
+                    result => return result,
+                }
+            }
+        }
+        attempt(source.clone()).await
+    };
+    // A saved session belongs only to an explicitly selected item. Do not retry access refusals.
+    let signed = match open(request).await {
+        Err(err @ (Error::Player | Error::Profile | Error::Cookies))
+            if request.session.is_some()
+                && (err == Error::Player || !matches!(mode, Mode::AfterLogin(_))) =>
         {
             err
         }
@@ -928,15 +961,39 @@ async fn open_source<T, F: Future<Output = Result<T, Error>>>(
         session: None,
         ..request.clone()
     };
-    attempt(public).await.map_err(|error| match error {
-        Error::TryLater | Error::Blocked | Error::MediaDenied | Error::Verification => error,
+    open(&public)
+        .await
+        .map_err(|error| retry_error(error, signed))
+}
+
+// Keep a known media error when the signed-in format was unreadable.
+fn retry_error(public: Error, signed: Error) -> Error {
+    match (public, signed) {
+        (Error::TryLater, _) => Error::TryLater,
+        (Error::Playback | Error::MediaDenied, Error::Player) => public,
         _ => signed,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_compatibility_errors_do_not_mask_playback_or_repeat_login() {
+        for error in [Error::MediaDenied, Error::Playback, Error::TryLater] {
+            assert_eq!(retry_error(error, Error::Player), error);
+        }
+        assert_eq!(
+            retry_error(Error::LoginRequired, Error::Player),
+            Error::Player
+        );
+        assert_eq!(retry_error(Error::Player, Error::Cookies), Error::Cookies);
+        assert_eq!(
+            retry_error(Error::MediaDenied, Error::TryLater),
+            Error::TryLater
+        );
+    }
 
     fn seed(cache: &Cache, req: Request) {
         let stamp = req.stamp().unwrap();
@@ -965,9 +1022,6 @@ mod tests {
         assert!(signed);
         assert_eq!(*calls.borrow(), [true]);
         for error in [
-            Error::Player,
-            Error::Timeout,
-            Error::Network,
             Error::TryLater,
             Error::Blocked,
             Error::Verification,
@@ -1283,7 +1337,6 @@ mod tests {
     #[tokio::test]
     async fn recovery_discards_stale_sources_before_requesting_new_formats() {
         let mut req = request(42);
-        // Reject locally, even if a real yt-dlp is installed next to the test.
         req.watch = "invalid".into();
         req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
         let cache = Cache::default();
@@ -1297,7 +1350,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(result, Err(Error::InvalidUrl)));
+        assert!(matches!(result, Err(Error::InvalidUrl | Error::Player)));
         assert!(cache.get(&req).is_none());
     }
 

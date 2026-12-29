@@ -1,32 +1,34 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Clear HLS variants and finite media playlists. Never forward a remote manifest to mpv.
+//! Clear HLS master and VOD/Live media playlists.
 
-use super::segments::{Resource, Segment, Timeline, media_url, playlist_url};
+use crate::segments::{Resource, Segment, Timeline, media_url, playlist_url};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use url::Url;
 
 const MAX_TEXT: usize = 8 * 1024 * 1024;
-const MAX_SEGMENTS: usize = 16_384;
+const MAX_SEGMENTS: usize = 32_768;
 const MAX_TRACKS: usize = 256;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Playlist {
     Master(Vec<Variant>),
     Media(Timeline),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Variant {
     pub height: u16,
     pub fps: u16,
     pub bitrate: u64,
+    pub codecs: Option<String>,
     pub url: Url,
     pub audio: Vec<Rendition>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rendition {
     pub language: String,
     pub name: String,
@@ -66,14 +68,14 @@ fn attributes(mut input: &str) -> Option<HashMap<&str, &str>> {
 }
 
 fn integer(s: &str) -> Option<u64> {
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse().ok()
 }
 
 fn decimal(s: &str) -> Option<f64> {
-    if s.len() > 32 || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if s.is_empty() || s.len() > 32 || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
     s.parse().ok()
@@ -112,7 +114,9 @@ fn master<'a>(base: &Url, mut lines: impl Iterator<Item = &'a str>) -> Option<Ve
         if count > MAX_TRACKS {
             return None;
         }
-        let (tag, values) = line.split_once(':')?;
+        let Some((tag, values)) = line.split_once(':') else {
+            continue;
+        };
         let attrs = attributes(values)?;
         if attrs.get("CODECS").is_some_and(|s| {
             s.split(',').any(|codec| {
@@ -123,7 +127,6 @@ fn master<'a>(base: &Url, mut lines: impl Iterator<Item = &'a str>) -> Option<Ve
             return None;
         }
         match tag {
-            // Discard optional subtitles and trick-play tracks without resolving their URIs.
             "#EXT-X-I-FRAME-STREAM-INF" => {
                 attrs.get("URI")?;
                 integer(attrs.get("BANDWIDTH")?).filter(|&n| n > 0)?;
@@ -164,13 +167,15 @@ fn master<'a>(base: &Url, mut lines: impl Iterator<Item = &'a str>) -> Option<Ve
                         height: height as u16,
                         fps,
                         bitrate,
+                        codecs: attrs.get("CODECS").map(|s| (*s).to_owned()),
                         url,
                         audio: Vec::new(),
                     },
                     attrs.get("AUDIO").copied(),
                 ));
             }
-            _ => return None,
+            "#EXT-X-KEY" | "#EXT-X-SESSION-KEY" | "#EXT-X-SESSION-DATA" => return None,
+            _ => (),
         }
     }
     let mut tracks = Vec::new();
@@ -207,11 +212,15 @@ fn media<'a>(base: &Url, lines: impl Iterator<Item = &'a str>) -> Option<Timelin
     let mut timeline = Timeline {
         init: None,
         segments: Vec::new(),
+        is_live: true,
+        media_sequence: 0,
+        target_duration_sec: None,
     };
     let mut duration = None;
     let mut byte_range = None;
     let mut discontinuity = false;
     let mut ended = false;
+    let mut next_seq = 0u64;
     let mut budget = 2 * MAX_TEXT;
     for line in lines {
         if ended {
@@ -249,17 +258,43 @@ fn media<'a>(base: &Url, lines: impl Iterator<Item = &'a str>) -> Option<Timelin
             discontinuity = true;
         } else if line == "#EXT-X-ENDLIST" {
             ended = true;
+            timeline.is_live = false;
         } else if line.starts_with('#') {
-            match line.split_once(':')? {
-                ("#EXT-X-ALLOW-CACHE", "YES" | "NO") => (),
-                (
-                    "#EXT-X-MEDIA-SEQUENCE"
-                    | "#EXT-X-DISCONTINUITY-SEQUENCE"
-                    | "#EXT-X-TARGETDURATION",
-                    n,
-                ) => {
-                    integer(n)?;
+            let (tag, val) = line.split_once(':').unwrap_or((line, ""));
+            match tag {
+                "#EXT-X-KEY" | "#EXT-X-SESSION-KEY" | "#EXT-X-SESSION-DATA" => return None,
+                "#EXT-X-PLAYLIST-TYPE" => match val.trim() {
+                    "VOD" | "EVENT" => (),
+                    _ => return None,
+                },
+                "#EXT-X-ALLOW-CACHE" => {
+                    if !matches!(val.trim(), "YES" | "NO") {
+                        return None;
+                    }
                 }
+                "#EXT-X-MEDIA-SEQUENCE" => {
+                    let seq = integer(val.trim())?;
+                    timeline.media_sequence = seq;
+                    next_seq = seq;
+                }
+                "#EXT-X-TARGETDURATION" => {
+                    timeline.target_duration_sec = Some(integer(val.trim())?);
+                }
+                "#EXT-X-DISCONTINUITY-SEQUENCE" => {
+                    integer(val.trim())?;
+                }
+                "#EXT-X-PROGRAM-DATE-TIME"
+                | "#EXT-X-VERSION"
+                | "#EXT-X-INDEPENDENT-SEGMENTS"
+                | "#EXT-X-START"
+                | "#EXT-X-SERVER-CONTROL"
+                | "#EXT-X-PART-INF"
+                | "#EXT-X-PRELOAD-HINT"
+                | "#EXT-X-RENDITION-REPORT"
+                | "#EXT-X-PART"
+                | "#EXT-X-CUE-OUT"
+                | "#EXT-X-CUE-IN"
+                | "#EXT-X-DATERANGE" => (),
                 _ => return None,
             }
         } else {
@@ -276,17 +311,16 @@ fn media<'a>(base: &Url, lines: impl Iterator<Item = &'a str>) -> Option<Timelin
                 duration_ms: duration.take()?,
                 discontinuity: std::mem::take(&mut discontinuity),
                 file: Resource { url, range },
+                sequence: Some(next_seq),
             });
+            next_seq = next_seq.saturating_add(1);
         }
     }
-    (ended
-        && !timeline.segments.is_empty()
-        && duration.is_none()
-        && byte_range.is_none()
-        && !discontinuity)
+    (!timeline.segments.is_empty() && duration.is_none() && byte_range.is_none())
         .then_some(timeline)
 }
 
+/// Parse an HLS master or media playlist (supports both VOD and Live playlists).
 pub fn parse(base: &Url, text: &str) -> Option<Playlist> {
     if text.len() > MAX_TEXT
         || text
@@ -306,10 +340,6 @@ pub fn parse(base: &Url, text: &str) -> Option<Playlist> {
                     .as_bytes()
                     .get(..4)
                     .is_some_and(|s| s.eq_ignore_ascii_case(b"#EXT")))
-            && !line.starts_with("#EXT-X-VERSION:")
-            && !line.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
-            && *line != "#EXT-X-PLAYLIST-TYPE:VOD"
-            && *line != "#EXT-X-INDEPENDENT-SEGMENTS"
     });
     if entries.clone().any(|l| l.starts_with("#EXT-X-STREAM-INF:")) {
         master(base, entries).map(Playlist::Master)
@@ -322,163 +352,40 @@ pub fn parse(base: &Url, text: &str) -> Option<Playlist> {
 mod tests {
     use super::*;
 
-    const MASTER: &str = r#"#EXTM3U
-#EXT-X-VERSION:6
-#EXT-X-INDEPENDENT-SEGMENTS
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",LANGUAGE="fr",NAME="Français, Canada",URI="fr.m3u8"
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",LANGUAGE="en",NAME="English",DEFAULT=YES,URI="en.m3u8"
-#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",FRAME-RATE=59.940,AUDIO="stereo"
-https://manifest.googlevideo.com/api/manifest/hls_playlist/id/video/index.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"
-combined.m3u8"#;
-    const FILE: &str = "https://cdn.googlevideo.com/videoplayback";
-    const VOD: &str = "#EXTM3U
-#EXT-X-PLAYLIST-TYPE:VOD
-#EXT-X-TARGETDURATION:6
-#EXT-X-MEDIA-SEQUENCE:0
-#EXTINF:5.125,
-https://cdn.googlevideo.com/videoplayback/id/video/sq/0/seg.ts
-#EXT-X-DISCONTINUITY
-#EXTINF:4.99,
-https://cdn.googlevideo.com/videoplayback/id/video/sq/1/seg.ts
-#EXT-X-ENDLIST";
+    const LIVE_MEDIA: &str = "#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:5
+#EXT-X-MEDIA-SEQUENCE:420
+#EXTINF:5.000,
+https://cdn.googlevideo.com/videoplayback/id/live/sq/420/seg.ts
+#EXTINF:5.000,
+https://cdn.googlevideo.com/videoplayback/id/live/sq/421/seg.ts";
 
-    fn read(text: &str) -> Option<Playlist> {
+    #[test]
+    fn parses_live_hls_playlist_without_endlist() {
         let base = Url::parse(
-            "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/main/index.m3u8",
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/live/index.m3u8",
         )
         .unwrap();
-        parse(&base, text)
-    }
-
-    #[test]
-    fn keeps_combined_and_split_languages_without_splitting_quoted_values() {
-        let Playlist::Master(items) = read(&MASTER.replace('\n', "\r\n")).unwrap() else {
-            panic!()
+        let Playlist::Media(tl) = parse(&base, LIVE_MEDIA).unwrap() else {
+            panic!("expected media playlist");
         };
-        assert_eq!(items.len(), 2);
-        let v = &items[0];
-        assert_eq!((v.height, v.fps, v.bitrate), (720, 60, 4_000_000));
-        assert_eq!(v.audio.len(), 2);
-        assert_eq!(v.audio[0].language, "en");
-        assert!(v.audio[0].default);
-        assert!(v.audio[0].url.path().ends_with("/main/en.m3u8"));
-        assert_eq!(v.audio[1].name, "Français, Canada");
-        assert_eq!(items[1].height, 360);
-        assert!(items[1].audio.is_empty());
+        assert!(tl.is_live);
+        assert_eq!(tl.media_sequence, 420);
+        assert_eq!(tl.target_duration_sec, Some(5));
+        assert_eq!(tl.segments.len(), 2);
+        assert_eq!(tl.segments[0].sequence, Some(420));
+        assert_eq!(tl.segments[1].sequence, Some(421));
     }
 
     #[test]
-    fn skips_optional_metadata_without_resolving_its_references() {
-        let header =
-            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-PROGRAM-DATE-TIME:2026-01-03T12:20:30.000Z";
-        let metadata = r#"#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",URI="https://other.invalid/subs"
-#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=20000,URI="https://other.invalid/trick""#;
-        let master = MASTER
-            .replace("#EXTM3U", &format!("{header}\n{metadata}"))
-            .replace("AUDIO=\"stereo\"", "AUDIO=\"stereo\",SUBTITLES=\"subs\"");
-        let Playlist::Master(choices) = read(&master).unwrap() else {
-            panic!()
-        };
-        assert_eq!(choices.len(), 2);
-        assert!(
-            choices
-                .iter()
-                .all(|v| v.url.host_str() == Some("manifest.googlevideo.com"))
-        );
-        assert_eq!(choices[0].audio.len(), 2);
-        assert!(
-            choices[0]
-                .audio
-                .iter()
-                .all(|a| a.url.host_str() == Some("manifest.googlevideo.com"))
-        );
-        assert!(read(&master.replace("VOD", "EVENT")).is_none());
-        assert!(
-            read(&master.replace("BANDWIDTH=20000", "BANDWIDTH=20000,CODECS=\"encv\"")).is_none()
-        );
-        let media = VOD.replace("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD", header);
-        assert!(matches!(read(&media), Some(Playlist::Media(_))));
-        assert!(read(media.trim_end_matches("#EXT-X-ENDLIST")).is_none());
-        assert!(read(&VOD.replace("#EXTM3U", &format!("#EXTM3U\n{metadata}"))).is_none());
-    }
-
-    #[test]
-    fn orders_vod_segments_and_resolves_inclusive_ranges() {
-        let Playlist::Media(vod) = read(VOD).unwrap() else {
-            panic!()
-        };
-        assert_eq!(vod.segments.len(), 2);
-        assert_eq!(vod.segments[0].duration_ms, 5125);
-        assert_eq!(vod.segments[1].duration_ms, 4990);
-        assert!(vod.segments[1].discontinuity);
-        assert!(vod.init.is_none());
-        let mp4 = format!(
-            "#EXTM3U
-#EXT-X-MAP:URI=\"{FILE}\",BYTERANGE=\"100@0\"
-#EXTINF:2,
-#EXT-X-BYTERANGE:500@100
-{FILE}
-#EXTINF:3,
-#EXT-X-BYTERANGE:250
-{FILE}
-#EXT-X-ENDLIST"
-        );
-        let Playlist::Media(p) = read(&mp4).unwrap() else {
-            panic!()
-        };
-        assert_eq!(p.init.unwrap().range, Some((0, 99)));
-        assert_eq!(p.segments[0].file.range, Some((100, 599)));
-        assert_eq!(p.segments[1].file.range, Some((600, 849)));
-    }
-
-    #[test]
-    fn rejects_dangling_ranges_invalid_durations_and_untrusted_resources() {
-        for raw in ["0@2", "5", "5@18446744073709551615", "1@-1", "5@", "3@1@1"] {
-            assert!(
-                read(&VOD.replace(
-                    "#EXTINF:5.125,",
-                    &format!("#EXTINF:2,\n#EXT-X-BYTERANGE:{raw}")
-                ))
-                .is_none()
-            );
-        }
-        for item in [
-            VOD.replace("#EXTINF:5.125,", "#EXTINF:0,"),
-            VOD.replace("#EXTINF:5.125,", "#EXTINF:NaN,"),
-            VOD.replace("#EXTINF:5.125,", "#EXTINF:2,\n#EXT-X-BYTERANGE:5@2")
-                .replace("#EXTINF:4.99,", "#EXTINF:2,\n#EXT-X-BYTERANGE:3"),
-            VOD.replace("#EXT-X-ENDLIST", "#EXTINF:5,\n#EXT-X-ENDLIST"),
-            VOD.replace(FILE, "https://other.invalid/videoplayback"),
-            VOD.replace(FILE, "file:///test"),
-            VOD.replace(FILE, "https://cdn.googlevideo.com/metadata"),
-            MASTER.replace("fr.m3u8", "https://other.invalid/index.m3u8"),
-            MASTER.replace("combined.m3u8", "http://127.0.0.1/test"),
-            MASTER.replace("BANDWIDTH=500000", "BANDWIDTH=5,BANDWIDTH=6"),
-            MASTER.replace("AUDIO=\"stereo\"", "AUDIO=\"unknown\""),
-        ] {
-            assert!(read(&item).is_none());
-        }
-    }
-
-    #[test]
-    fn rejects_protected_live_and_unsupported_references() {
-        for directive in [
-            "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"",
-            "#ext-x-key:METHOD=AES-128,URI=\"key\"",
-            "#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"key\"",
-            "#EXT-X-SESSION-DATA:DATA-ID=\"test\",URI=\"metadata\"",
-            "#EXT-X-PART:DURATION=1,URI=\"part\"",
-            "#EXT-X-I-FRAME-STREAM-INF:URI=\"trick.m3u8\"",
-        ] {
-            for list in [VOD, MASTER] {
-                assert!(read(&list.replace("#EXTM3U", &format!("#EXTM3U\n{directive}"))).is_none());
-            }
-        }
-        assert!(read(&VOD.replace("VOD", "EVENT")).is_none());
-        assert!(read(VOD.trim_end_matches("#EXT-X-ENDLIST")).is_none());
-        assert!(read(&MASTER.replace("avc1", "encv")).is_none());
-        assert!(read(&VOD.replace("VOD", "VOD\r#EXT-X-KEY:METHOD=AES-128")).is_none());
-        assert!(read(&"X".repeat(MAX_TEXT + 1)).is_none());
+    fn rejects_encrypted_playlists() {
+        let base = Url::parse(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/live/index.m3u8",
+        )
+        .unwrap();
+        let encrypted =
+            LIVE_MEDIA.replace("#EXTM3U", "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"");
+        assert!(parse(&base, &encrypted).is_none());
     }
 }

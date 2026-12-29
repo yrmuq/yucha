@@ -135,12 +135,10 @@ impl Client {
 
     fn init(&mut self, ctx: egui::Context, rx: mpsc::Receiver<()>) -> Result<(), Error> {
         let lib = self.api;
-        let hook = crate::youtube::mpv_options();
         for (key, value) in [
             ("config", "no"),
             ("load-scripts", "no"),
-            ("ytdl", if hook.is_some() { "yes" } else { "no" }),
-            ("script-opts", hook.as_deref().unwrap_or("")),
+            ("ytdl", "no"),
             ("access-references", "no"),
             ("demuxer-lavf-o", "protocol_whitelist=file"),
             // Network overrides apply only to an explicit YouTube load.

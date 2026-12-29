@@ -57,6 +57,21 @@ impl Channel {
         };
         private_dir(base.join(self.profile()))
     }
+
+    pub fn cache_dir(self) -> io::Result<PathBuf> {
+        let base = match env_path("XDG_CACHE_HOME") {
+            Some(dir) => dir,
+            None => env_path("HOME")
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
+                .join(".cache"),
+        };
+        let target = if base.file_name().is_some_and(|name| name == self.profile()) {
+            base
+        } else {
+            base.join(self.profile())
+        };
+        private_dir(target)
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {

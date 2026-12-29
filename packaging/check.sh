@@ -4,7 +4,7 @@
 set -eu
 
 for script in packaging/install-deps.sh packaging/check.sh packaging/appimage/build.sh \
-    packaging/appimage/AppRun packaging/appimage/yt-dlp.sh packaging/flatpak/build.sh packaging/flatpak/check.sh \
+    packaging/appimage/AppRun packaging/flatpak/build.sh packaging/flatpak/check.sh \
     packaging/tests/profile.sh packaging/tests/native-flatpak.sh; do
     sh -n "$script"
 done

@@ -70,16 +70,11 @@ fn main() -> std::process::ExitCode {
             println!("{} {VERSION}", CHANNEL.display_name());
             return std::process::ExitCode::SUCCESS;
         }
-        if first == "--yt-dlp-version" {
-            return if youtube::show_tool_versions() {
-                std::process::ExitCode::SUCCESS
-            } else {
-                std::process::ExitCode::FAILURE
-            };
-        }
         if first == "--self-test" {
             return if CHANNEL.config_dir().is_ok()
                 && CHANNEL.runtime_dir().is_ok()
+                && CHANNEL.cache_dir().is_ok()
+                && youtube::self_test()
                 && Player::new(&Context::default()).available()
             {
                 std::process::ExitCode::SUCCESS
@@ -494,7 +489,6 @@ impl App {
                     continue;
                 }
                 playback::Event::Loaded => {
-                    self.backup_loaded();
                     self.restore_caption();
                     self.diagnostics.record("media loaded", None);
                     self.session.send(Command::Media(self.media()), &self.lang);

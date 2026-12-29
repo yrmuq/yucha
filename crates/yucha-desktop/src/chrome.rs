@@ -824,7 +824,7 @@ impl App {
             audio_count: 0,
             subtitle_count: 0,
         };
-        if let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) {
+        if let Some(stream) = self.player.youtube() {
             media.audio_count = stream.audio.len();
             media.subtitle_count = stream.captions.len();
         } else {

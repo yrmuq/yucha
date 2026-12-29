@@ -33,7 +33,6 @@ rm -rf "$appdir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" \
     "$appdir/usr/share/icons/hicolor/256x256/apps" "$appdir/usr/share/doc/yucha"
 python3 "$pack/bundle.py" "$work/artifacts.jsonl" "$appdir"
-sh "$pack/yt-dlp.sh" "$appdir/usr" "$work/cache/yt-dlp"
 install -m 755 "$pack/AppRun" "$appdir/AppRun"
 ln -s ../../AppRun "$appdir/usr/bin/$launcher"
 install -m 644 VERSION LICENSE NOTICE "$pack/BUNDLED.txt" "$appdir/usr/share/doc/yucha/"

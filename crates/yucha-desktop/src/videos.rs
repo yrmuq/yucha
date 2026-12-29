@@ -171,7 +171,7 @@ impl App {
 
     pub fn track_choices(&self) -> Vec<Track> {
         use crate::tracks::{self, Kind};
-        let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) else {
+        let Some(stream) = self.player.youtube() else {
             return self
                 .player
                 .tracks
@@ -232,7 +232,7 @@ impl App {
     }
 
     pub fn select_track(&mut self, subtitle: bool, id: Option<i64>) {
-        let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) else {
+        let Some(stream) = self.player.youtube() else {
             if let Err(e) = self.player.select(subtitle, id) {
                 self.player_error(e);
             }
@@ -314,26 +314,8 @@ impl App {
         self.video.caption_job = None;
     }
 
-    pub(crate) fn backup_loaded(&mut self) {
-        if let Some(stream) = self.player.youtube().filter(|s| s.backup().is_some()) {
-            self.video.height = stream.height;
-            self.video.qualities.clone_from(&stream.qualities);
-            self.queue.rename_video(
-                &format!("https://www.youtube.com/watch?v={}", stream.video_id),
-                &stream.title,
-            );
-        }
-    }
-
     pub fn set_quality(&mut self, height: u16) {
         if self.is_youtube() && self.video.qualities.contains(&height) {
-            if self.player.youtube().is_some_and(|s| s.backup().is_some()) {
-                match self.player.select_height(height) {
-                    Ok(()) => self.video.height = height,
-                    Err(error) => self.player_error(error),
-                }
-                return;
-            }
             let audio = self
                 .player
                 .youtube()

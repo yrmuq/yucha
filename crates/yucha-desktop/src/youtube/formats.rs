@@ -4,11 +4,16 @@
 mod adaptive;
 mod direct;
 
+pub(super) use direct::{adapt, client_error};
+
 use super::{
     Caption, Error, Language, Mode, Stream,
     relay::{self, Track},
 };
-use reqwest::Client;
+use reqwest::{
+    Client,
+    header::{HeaderMap, HeaderValue},
+};
 
 #[derive(PartialEq, Eq)]
 enum Direct {
@@ -20,22 +25,32 @@ struct Video {
     track: Track,
     height: u16,
     fps: u16,
-    preferred: bool,
+    codec: u8,
+    quality: i8,
+    source_preference: i8,
     muxed: bool,
     damaged: bool,
 }
 
 pub(super) struct Formats {
     pub(super) title: String,
-    pub(super) requested_height: u16,
     pub(super) valid_until: Option<std::time::Instant>,
     video_id: String,
-    chapters: Vec<super::Chapter>,
+    chapters: Vec<yucha_youtube::Chapter>,
     duration: Option<std::time::Duration>,
     video: Vec<Video>,
     audio: Vec<(Language, Vec<Track>)>,
     captions: Vec<Caption>,
     adaptive: adaptive::Sources,
+}
+
+fn media_headers(agent: &str) -> Result<HeaderMap, Error> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_str(agent).map_err(|_| Error::Unavailable)?,
+    );
+    Ok(headers)
 }
 
 impl Formats {
@@ -48,7 +63,6 @@ impl Formats {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" "),
-            requested_height: 720,
             valid_until: None,
             video_id: String::new(),
             chapters: Vec::new(),
@@ -63,6 +77,60 @@ impl Formats {
     pub(super) fn reusable(&self) -> bool {
         self.valid_until
             .is_none_or(|until| std::time::Instant::now() < until)
+    }
+
+    fn add_soundtracks(
+        &mut self,
+        audio: &[yucha_youtube::Audio],
+        captions: &[&yucha_youtube::Caption],
+        track: impl Fn(&yucha_youtube::Track) -> Option<Track>,
+    ) {
+        for a in audio {
+            if let Some(t) = track(&a.track) {
+                self.audio(&a.language, &a.name, a.track.damaged, t);
+            }
+        }
+        for sub in captions {
+            if let Some(caption) =
+                Caption::new(&sub.language, &sub.name, sub.automatic, sub.url.as_str())
+            {
+                self.caption(caption);
+            }
+        }
+    }
+
+    fn video(&mut self, track: Track, video: &yucha_youtube::Video) {
+        let (height, fps, codec, muxed, hdr) = (
+            video.height,
+            video.fps,
+            video.mime.as_str(),
+            video.combined,
+            video.hdr,
+        );
+        if height == 0 {
+            return;
+        }
+        let codec = if codec.contains("avc") {
+            2
+        } else if codec.contains("vp9") || codec.contains("vp09") {
+            1
+        } else {
+            0
+        };
+        self.video.push(Video {
+            track,
+            height,
+            fps,
+            codec: codec + 4 * u8::from(!hdr),
+            quality: if video.track.itag == 17 {
+                i8::MIN
+            } else {
+                video.quality
+            },
+            source_preference: video.source_preference,
+            muxed,
+            damaged: video.track.damaged,
+        });
     }
 
     // The source lists multiple encodings of each language, best first.
@@ -118,7 +186,12 @@ impl Formats {
         // bestvideo[height<=H]+bestaudio/best[height<=H] from the stable player.
         videos.sort_by_key(|v| {
             let avoid = matches!(mode, Mode::Recover(r) if r.avoid(&v.track, false));
-            (v.muxed, std::cmp::Reverse(v.height), avoid, !v.preferred)
+            (
+                v.muxed,
+                std::cmp::Reverse(v.height),
+                avoid,
+                std::cmp::Reverse((v.quality, v.fps, v.source_preference, v.codec)),
+            )
         });
         videos
     }
@@ -130,7 +203,9 @@ impl Formats {
             track: video,
             height: 720,
             fps: 30,
-            preferred: true,
+            codec: 5,
+            quality: 0,
+            source_preference: -1,
             muxed: false,
             damaged: false,
         });
@@ -311,7 +386,7 @@ impl Formats {
                 selected,
                 captions: self.captions.clone(),
                 valid_until: self.valid_until,
-                source: crate::youtube::Source::Relay(relay),
+                relay,
             });
         }
         Err(failure)

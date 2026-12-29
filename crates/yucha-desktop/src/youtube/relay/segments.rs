@@ -605,16 +605,21 @@ mod tests {
         };
         Timeline {
             init: None,
+            is_live: false,
+            media_sequence: 0,
+            target_duration_sec: None,
             segments: vec![
                 Segment {
                     duration_ms: 3_001,
                     file: file.clone(),
                     discontinuity: false,
+                    sequence: None,
                 },
                 Segment {
                     duration_ms: 1_020,
                     file,
                     discontinuity: true,
+                    sequence: None,
                 },
             ],
         }

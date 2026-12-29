@@ -172,6 +172,10 @@ async fn load(client: &Client, url: &Url, headers: &HeaderMap) -> Result<Playlis
     tokio::task::spawn_blocking(move || hls::parse(&base, std::str::from_utf8(&body).ok()?))
         .await
         .map_err(|_| Error::Playback)?
+        .filter(|playlist| match playlist {
+            Playlist::Master(_) => true,
+            Playlist::Media(timeline) => !timeline.is_live,
+        })
         .ok_or(Error::Unavailable)
 }
 
@@ -369,7 +373,7 @@ impl Formats {
                     selected,
                     captions: self.captions.clone(),
                     valid_until: self.valid_until,
-                    source: crate::youtube::Source::Relay(relay),
+                    relay,
                 })
             }
         };

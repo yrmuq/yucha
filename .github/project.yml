@@ -13,6 +13,7 @@ inputs:
   - crates/yucha-core/Cargo.toml
   - crates/yucha-desktop/Cargo.toml
   - crates/yucha-media/Cargo.toml
+  - crates/yucha-youtube/Cargo.toml
   - packaging/appimage/bundle.py
   - packaging/appimage/AppRun
   - packaging/appimage/yucha.desktop
@@ -21,7 +22,6 @@ inputs:
   - packaging/tests/profile.sh
   - tests/test_appimage.py
   - packaging/appimage/build.sh
-  - packaging/appimage/yt-dlp.sh
   - packaging/flatpak/build.sh
   - packaging/flatpak/org.yqhome.yucha.json
   - packaging/check.sh

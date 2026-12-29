@@ -27,14 +27,6 @@ fn list(usr: &Path) -> Vec<Component> {
     let docs = usr.join("share/doc/yucha");
     let packages = std::fs::read_to_string(docs.join("ubuntu-packages.txt")).unwrap_or_default();
     let rust = std::fs::read_to_string(docs.join("rust/packages.txt")).unwrap_or_default();
-    let tools = std::fs::read_to_string(docs.join("yt-dlp/versions.txt")).unwrap_or_default();
-    let tool = |name| {
-        tools
-            .lines()
-            .filter_map(|s| s.split_once(' '))
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v.to_owned())
-    };
     let egui = rust
         .lines()
         .filter_map(|line| line.split_once('\t')?.0.strip_prefix("egui-"))
@@ -72,14 +64,14 @@ fn list(usr: &Path) -> Vec<Component> {
         (
             9614,
             "yt-dlp",
-            tool("yt-dlp"),
+            Some(yucha_youtube::YTDLP_VERSION.to_owned()),
             "Unlicense",
             "https://github.com/yt-dlp/yt-dlp",
         ),
         (
             9615,
             "QuickJS-NG",
-            tool("QuickJS-NG"),
+            Some(yucha_youtube::QUICKJS_NG_VERSION.to_owned()),
             "MIT",
             "https://github.com/quickjs-ng/quickjs",
         ),
@@ -121,18 +113,12 @@ mod tests {
     fn component_versions_follow_the_shipped_packages() {
         let dir = tempfile::tempdir().unwrap();
         let docs = dir.path().join("share/doc/yucha");
-        std::fs::create_dir_all(docs.join("yt-dlp")).unwrap();
+        std::fs::create_dir_all(docs.join("rust")).unwrap();
         std::fs::write(
             docs.join("ubuntu-packages.txt"),
             "libmpv2 0.41.0-1\tmpv 0.41.0-1\nlibavcodec62 7:8.0.1-2\tffmpeg 7:8.0.1-2\n",
         )
         .unwrap();
-        std::fs::write(
-            docs.join("yt-dlp/versions.txt"),
-            "yt-dlp 2026.12.12\nQuickJS-NG 0.19.0\nPython 3.14\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(docs.join("rust")).unwrap();
         std::fs::write(
             docs.join("rust/packages.txt"),
             "egui-winit-9.9.9\tMIT\negui-0.38.1\tMIT\n",
@@ -152,6 +138,8 @@ mod tests {
         );
         assert_eq!(list[0].version, "0.38.1");
         assert_eq!(list[3].version, "8.0.1");
+        assert_eq!(list[4].version, yucha_youtube::YTDLP_VERSION);
+        assert_eq!(list[5].version, yucha_youtube::QUICKJS_NG_VERSION);
         assert!(list.iter().all(|c| !c.version.is_empty()
             && c.url.starts_with("https://")
             && !c.license.is_empty()));

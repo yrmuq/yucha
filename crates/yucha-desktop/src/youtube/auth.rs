@@ -15,6 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 const HEADER: &str = "# Netscape HTTP Cookie File\n";
+const MAX_COOKIE_HEADER: usize = 32_768;
 
 // Match the release import check locally, without contacting YouTube on import.
 pub(super) fn account(jar: &str) -> bool {
@@ -31,6 +32,52 @@ pub(super) fn account(jar: &str) -> bool {
         );
     }
     login && session
+}
+
+/// Convert a validated Netscape cookie jar into a `Cookie` header scoped strictly to YouTube.
+pub(super) fn header(jar: &str) -> Result<String, Error> {
+    if !jar.starts_with(HEADER) || jar.len() as u64 > browser::MAX_FILE {
+        return Err(Error::Cookies);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Cookies)?
+        .as_secs();
+    let mut header = String::new();
+    for line in jar.lines().skip(1) {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        let fields: Vec<_> = line.splitn(8, '\t').collect();
+        let [
+            domain,
+            "TRUE" | "FALSE",
+            path,
+            "TRUE" | "FALSE",
+            expiry,
+            name,
+            value,
+        ] = fields.as_slice()
+        else {
+            continue;
+        };
+        if !allowed(domain, path, name, value)
+            || !(expiry.is_empty() || expiry.parse::<u64>().is_ok_and(|t| t == 0 || t > now))
+        {
+            continue;
+        }
+        if !header.is_empty() {
+            header.push_str("; ");
+        }
+        header.push_str(name);
+        header.push('=');
+        header.push_str(value);
+        if header.len() > MAX_COOKIE_HEADER {
+            return Err(Error::Cookies);
+        }
+    }
+    if header.is_empty() {
+        return Err(Error::Cookies);
+    }
+    Ok(header)
 }
 
 pub(super) async fn cookies(session: &Session) -> Result<String, Error> {
