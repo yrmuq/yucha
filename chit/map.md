@@ -7,7 +7,7 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` — the shipped Rust desktop, room client and shared libraries. Workspace versions are injected together for numbered builds.
 - `crates/syncplay-client` — Tokio room connection, proxy and STARTTLS, protocol, playback clock, shared lists, media privacy, controller roles and watched history. The caller owns playback. `tests/interoperability.rs` accepts a separately installed server over loopback.
 - `crates/yucha-media` — canonical YouTube watch URLs shared by room and desktop code. Only the manual input also accepts bare video IDs.
-- `packaging/appimage/yt-dlp.sh` verifies and installs yt-dlp and Node.js for both Linux packages. `crates/yucha-desktop/src/youtube/ytdlp.rs` runs the bundled tools, maps failures to player errors and isolates each login.
+- `packaging/appimage/yt-dlp.sh` verifies and installs yt-dlp and QuickJS-NG for both Linux packages. `crates/yucha-desktop/src/youtube/ytdlp.rs` runs the bundled tools, maps failures to player errors and isolates each login.
 - `crates/yucha-desktop/src/wayland_icon.rs` — Wayland launcher identity for the main and picture-in-picture windows and direct icon delivery to supported desktops.
 - `crates/yucha-core` — settings and separate dev profile, translations, playlist, shortcuts, timeline, participant changes and conversion between room events and player actions.
 - `crates/yucha-desktop` — native egui player. `main.rs` connects the room client, video backend, settings and file picker. `chrome.rs`, `bar.rs`, `sidebar.rs` and `overlay.rs` draw the player, controls, room and notices. `sidebar.rs` installs the UI fonts and configures their pixel alignment.

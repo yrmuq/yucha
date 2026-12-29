@@ -7,7 +7,7 @@ usr=${1:?AppDir usr directory required}
 cache=${2:?download cache required}
 test "$(uname -m)" = x86_64
 version=2026.12.12
-node=node-v24.24.0-linux-x64
+quickjs=0.19.0
 docs="$usr/share/doc/yucha/yt-dlp"
 mkdir -p "$usr/bin" "$docs" "$cache"
 
@@ -30,14 +30,15 @@ fetch "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$version/LICENSE" \
     "$cache/LICENSE" 7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c
 fetch "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$version/THIRD_PARTY_LICENSES.txt" \
     "$cache/THIRD_PARTY_LICENSES.txt" 510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584
-fetch "https://nodejs.org/download/release/v24.24.0/$node.tar.xz" \
-    "$cache/node.tar.xz" e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+fetch "https://github.com/quickjs-ng/quickjs/releases/download/v$quickjs/qjs-linux-x86_64" \
+    "$cache/qjs" a3ccc5e977de30b9441a9100fa07479f2e307330d9df6cd62dec0ea7e14393cb
+fetch "https://raw.githubusercontent.com/quickjs-ng/quickjs/v$quickjs/LICENSE" \
+    "$cache/LICENSE.quickjs-ng" 96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171
 
 python3 -I "$(dirname "$0")/bundle.py" --yt-dlp "$cache/yt-dlp_linux.zip" "$usr"
 mv "$usr/bin/yt-dlp_linux" "$usr/bin/yt-dlp"
 chmod 755 "$usr/bin/yt-dlp"
-install -m 644 "$cache/LICENSE" "$cache/THIRD_PARTY_LICENSES.txt" "$docs/"
-tar -xJf "$cache/node.tar.xz" -C "$usr/bin" --strip-components=2 "$node/bin/node"
-tar -xJOf "$cache/node.tar.xz" "$node/LICENSE" > "$docs/LICENSE.node"
-test "$("$usr/bin/node" --version)" = v24.24.0
+install -m 755 "$cache/qjs" "$usr/bin/qjs"
+install -m 644 "$cache/LICENSE" "$cache/THIRD_PARTY_LICENSES.txt" "$cache/LICENSE.quickjs-ng" "$docs/"
+test "$("$usr/bin/qjs" --version)" = "$quickjs"
 test "$("$usr/bin/yt-dlp" --ignore-config --no-plugin-dirs --version)" = "$version"

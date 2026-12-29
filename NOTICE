@@ -25,7 +25,7 @@ Unmodified source snapshots are in this repository:
 The AppImage and Flatpak launch the Rust desktop in crates/yucha-desktop.
 Its own Rust client connects to Syncplay servers. egui and eframe
 provide the interface. The official yt-dlp executable handles YouTube
-extraction with the bundled Node.js runtime. With the viewer's permission,
+extraction with the bundled QuickJS-NG runtime. With the viewer's permission,
 cookie-scoop reads YouTube cookies from the selected browser profile.
 
 The packages include libmpv and the shared libraries it needs.
@@ -123,8 +123,8 @@ license, before a release.
 
 yt-dlp 2026.12.12, Linux x86_64 standalone distribution
 https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12
-Node.js 24.24.0, Linux x86_64
-https://nodejs.org/download/release/v24.24.0/
+QuickJS-NG 0.19.0, Linux x86_64
+https://github.com/quickjs-ng/quickjs/releases/tag/v0.19.0
 The distribution includes the upstream licenses and third-party notices
 in usr/share/doc/yucha/yt-dlp.
 

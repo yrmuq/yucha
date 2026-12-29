@@ -7,6 +7,7 @@ use super::{Error, Request, formats::Formats};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -24,7 +25,7 @@ const MAX_JSON: u64 = 32 * 1024 * 1024;
 fn bin() -> Result<PathBuf, Error> {
     let path = std::env::current_exe().map_err(|_| Error::Unavailable)?;
     let dir = path.parent().ok_or(Error::Unavailable)?;
-    if !dir.join("yt-dlp").is_file() || !dir.join("node").is_file() {
+    if !dir.join("yt-dlp").is_file() || !dir.join("qjs").is_file() {
         return Err(Error::Unavailable);
     }
     Ok(dir.to_owned())
@@ -34,8 +35,6 @@ fn tool(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     for key in [
         "LD_LIBRARY_PATH",
-        "NODE_OPTIONS",
-        "NODE_PATH",
         "PYTHONHOME",
         "PYTHONPATH",
         "NO_PROXY",
@@ -66,7 +65,7 @@ fn cli(dir: &Path) -> Command {
 
 pub(crate) fn show_tool_versions() -> bool {
     let Ok(dir) = bin() else { return false };
-    [cli(&dir), tool(&dir.join("node"))].into_iter().all(|cmd| {
+    [cli(&dir), tool(&dir.join("qjs"))].into_iter().all(|cmd| {
         cmd.into_std()
             .arg("--version")
             .status()
@@ -95,8 +94,8 @@ fn subtitle_languages(locale: &str) -> String {
 }
 
 // yt-dlp writes its cookie jar on exit. Give it only a disposable copy.
-fn session_file(header: &str) -> Result<NamedTempFile, Error> {
-    let mut file = NamedTempFile::new().map_err(|_| Error::Profile)?;
+fn session_file(dir: &Path, header: &str) -> Result<NamedTempFile, Error> {
+    let mut file = NamedTempFile::new_in(dir).map_err(|_| Error::Profile)?;
     writeln!(file, "# Netscape HTTP Cookie File").map_err(|_| Error::Profile)?;
     for item in header.split(';') {
         let (key, value) = item.trim_start().split_once('=').ok_or(Error::Cookies)?;
@@ -147,9 +146,9 @@ fn command(
         "--no-js-runtimes",
         "--js-runtimes",
     ]);
-    let mut node = std::ffi::OsString::from("node:");
-    node.push(dir.join("node"));
-    cmd.arg(node);
+    let mut runtime = std::ffi::OsString::from("quickjs:");
+    runtime.push(dir.join("qjs"));
+    cmd.arg(runtime);
     if request.proxy.is_some() {
         // Keep proxy credentials out of the process list.
         cmd.args(["--config-locations", "-"]).stdin(Stdio::piped());
@@ -168,7 +167,7 @@ fn command(
     cmd
 }
 
-// Cancel any Node child with yt-dlp when switching videos.
+// Cancel any QuickJS child with yt-dlp when switching videos.
 struct ProcessGroup(Option<Pid>);
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
@@ -240,7 +239,14 @@ async fn extract(
     cookies: Option<&str>,
 ) -> Result<Vec<u8>, Error> {
     let _slot = WORKERS.acquire().await.map_err(|_| Error::Unavailable)?;
-    let jar = cookies.map(session_file).transpose()?;
+    // yt-dlp passes scripts to QuickJS in temporary files. Isolate each lookup.
+    let scratch = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| Error::Unavailable)?;
+    let jar = cookies
+        .map(|header| session_file(scratch.path(), header))
+        .transpose()?;
     let mut cmd = command(
         dir,
         request,
@@ -248,6 +254,7 @@ async fn extract(
         &subtitle_languages(&locale()),
         jar.as_ref().map(|f| f.path()),
     );
+    cmd.env("TMPDIR", scratch.path());
     let mut child = cmd.spawn().map_err(|_| Error::Unavailable)?;
     let mut group = ProcessGroup(child.id().and_then(|id| Pid::from_raw(id as i32)));
     if let Some(proxy) = &request.proxy {
@@ -299,7 +306,7 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     fn request() -> Request {
         Request {
@@ -349,7 +356,7 @@ mod tests {
             ],
             ["--sub-langs", "en.*,ru.*,-live_chat"],
             ["--sub-format", "ass/srt/best"],
-            ["--js-runtimes", "node:/test dir/bin/node"],
+            ["--js-runtimes", "quickjs:/test dir/bin/qjs"],
             ["--proxy", ""],
             ["--", "https://www.youtube.com/watch?v=abcdefghijk"],
         ] {
@@ -370,6 +377,9 @@ case "$*" in *fixture*|*--force-ipv4*) exit 1 ;; esac
 IFS= read -r line
 test "$line" = '--proxy "http://fixture:password@127.0.0.1:8123/"'
 while test "$1" != "--cookies"; do shift; done
+test "$(dirname "$2")" = "$TMPDIR"
+test "$(stat -c %a "$TMPDIR")" = 700
+printf 'test' > "$TMPDIR/test.js"
 grep -q 'fixture_cookie' "$2"
 printf '%s' "$2"
 "#,
@@ -383,7 +393,8 @@ printf '%s' "$2"
             .unwrap();
         let jar = PathBuf::from(String::from_utf8(out).unwrap());
         assert!(!jar.as_os_str().is_empty() && !jar.exists());
-        assert!(session_file("SID=x\nbad").is_err());
+        assert!(!jar.parent().unwrap().exists());
+        assert!(session_file(tmp.path(), "SID=x\nbad").is_err());
     }
 
     #[test]
