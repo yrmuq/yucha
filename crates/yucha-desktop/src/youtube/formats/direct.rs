@@ -7,18 +7,38 @@ use super::{Error, Formats, Track, media_headers};
 use yucha_youtube::VideoInfo;
 
 pub(super) fn adapt(info: VideoInfo, agent: &str) -> Result<Formats, Error> {
+    let locale = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    adapt_for_locale(info, agent, locale.split(':').next().unwrap_or_default())
+}
+
+pub(super) fn adapt_for_locale(
+    info: VideoInfo,
+    agent: &str,
+    locale: &str,
+) -> Result<Formats, Error> {
     let headers = media_headers(agent)?;
     let track = |item: &yucha_youtube::Track| {
         Track::new(item.url.as_str(), headers.clone(), item.length, item.itag)
     };
     let mut formats = Formats::new(info.details.title);
-    let incomplete_audio = info.streams.audio.first().is_some_and(|a| a.track.damaged);
+    formats.video_id = info.details.id;
+    formats.chapters = info.details.chapters;
+    formats.duration = info
+        .details
+        .duration
+        .filter(|&s| s <= u64::MAX / 1000)
+        .map(std::time::Duration::from_secs);
+    let captions = info.streams.caption_candidates(locale);
+    formats.add_soundtracks(&info.streams.audio, &captions, track);
     for v in info.streams.video {
         if let Some(t) = track(&v.track) {
-            formats.video(t, &v, incomplete_audio);
+            formats.video(t, &v);
         }
     }
-    formats.add_soundtracks(&info.streams.audio, &info.streams.captions, track);
     if formats.videos().next().is_none() {
         return Err(Error::Player);
     }

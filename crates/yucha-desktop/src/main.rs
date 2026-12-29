@@ -368,7 +368,7 @@ impl App {
                 && video_url(path).is_some()
             {
                 let _ = self.player.apply(&Action::Stop);
-                self.resolve_video(self.store.data().appearance.youtube_quality, paused, false);
+                self.resolve_video(self.store.data().appearance.youtube_quality, paused);
                 return;
             }
         }
@@ -415,7 +415,7 @@ impl App {
             Action::TogglePause if self.video_busy() && !self.player.loaded => {}
             Action::TogglePause if !self.player.loaded && !self.eof && self.is_youtube() => {
                 self.queue.allow_current_session();
-                self.resolve_video(self.store.data().appearance.youtube_quality, false, false)
+                self.resolve_video(self.store.data().appearance.youtube_quality, false)
             }
             Action::TogglePause if !self.player.loaded && !self.eof => self.choose(ctx, false),
             Action::TogglePause if self.eof => {
@@ -475,6 +475,7 @@ impl App {
                     continue;
                 }
                 playback::Event::Loaded => {
+                    self.restore_caption();
                     self.diagnostics.record("media loaded", None);
                     self.session.send(Command::Media(self.media()), &self.lang);
                     if let Err(e) = self.player.subtitles(&self.store.data().appearance) {

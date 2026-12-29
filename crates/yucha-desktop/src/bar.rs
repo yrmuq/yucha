@@ -6,6 +6,7 @@ use egui::{
     vec2,
 };
 use yucha_core::player::clock;
+use yucha_youtube::Chapter;
 
 pub const HEIGHT: f32 = 57.0;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
@@ -39,6 +40,7 @@ pub struct State<'a> {
     pub colors: Palette,
     pub alpha: f32,
     pub media: Media,
+    pub chapters: &'a [Chapter],
     pub position: u32,
     pub duration: u32,
     pub paused: bool,
@@ -51,7 +53,7 @@ pub struct State<'a> {
 pub struct Response {
     pub hovered: Control,
     pub action: Control,
-    pub seek_to: Option<u32>,
+    pub seek_to: Option<f64>,
     pub complete: bool,
     pub popup_position: Option<Pos2>,
 }
@@ -220,6 +222,84 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State<'_>, out: &mut Respons
     }
     icon(p, rect.center(), id, state, active);
 }
+pub(crate) struct Timeline<'a> {
+    pub left: f32,
+    pub right: f32,
+    pub duration: f64,
+    pub chapters: &'a [Chapter],
+}
+
+impl Timeline<'_> {
+    fn marks(&self) -> impl Iterator<Item = (f32, f64)> {
+        const GAP: f32 = 8.;
+        let mut previous = self.left;
+        self.chapters.iter().filter_map(move |chapter| {
+            let time = chapter.start_ms as f64 / 1000.;
+            let x = self.left + (self.right - self.left) * (time / self.duration) as f32;
+            if x >= previous + GAP && x <= self.right - GAP {
+                previous = x;
+                Some((x, time))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn paint(&self, painter: &Painter, y: f32, surface: C) {
+        for (x, _) in self.marks() {
+            painter.vline(x, y - 2.5..=y + 2.5, Stroke::new(2., surface));
+        }
+    }
+
+    pub fn seconds(&self, x: f32) -> f64 {
+        let span = (self.right - self.left).max(1.);
+        f64::from(((x - self.left) / span).clamp(0., 1.)) * self.duration
+    }
+
+    // Only the visible dividers are click targets. Never move a drag to a nearby chapter.
+    pub fn target(&self, x: f32, click: bool, fallback: f64) -> f64 {
+        if click && let Some((_, time)) = self.marks().find(|&(mark, _)| (mark - x).abs() <= 2.) {
+            return time;
+        }
+        fallback
+    }
+
+    fn label(&self, seconds: f64) -> String {
+        let mut label = clock(seconds);
+        let end = self
+            .chapters
+            .partition_point(|c| c.start_ms as f64 / 1000. <= seconds);
+        if let Some(chapter) = self.chapters[..end].last() {
+            let title = chapter
+                .title
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !title.is_empty() {
+                label.push_str("  ·  ");
+                label.push_str(&title);
+            }
+        }
+        label
+    }
+
+    pub fn hint(&self, response: egui::Response) {
+        if self.duration > 0.
+            && let Some(at) = response.hover_pos()
+        {
+            let seconds = self.target(at.x, !response.dragged(), self.seconds(at.x));
+            response.on_hover_ui_at_pointer(|ui| {
+                ui.set_max_width((ui.ctx().content_rect().width() - 36.).clamp(60., 320.));
+                ui.add(
+                    egui::Label::new(chrome::hint_text(&self.label(seconds)))
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                );
+            });
+        }
+    }
+}
+
 /// Call once per frame in a 57-point-high strip, at least 500 points wide.
 pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response {
     let mut out = Response::default();
@@ -273,6 +353,12 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
     }
     let x0 = elapsed_x + time_width * 0.5 + 10.;
     let x1 = (total_x - time_width * 0.5 - 10.).max(x0 + 1.);
+    let timeline = Timeline {
+        left: x0,
+        right: x1,
+        duration: f64::from(state.duration),
+        chapters: state.chapters,
+    };
     let seek = hit((x0 + x1) / 2., x1 - x0 + 12.);
     let response = ui.interact(seek, ui.scope_id().with("seek"), Sense::click_and_drag());
 
@@ -286,19 +372,13 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
         out.action = Control::Seek;
         out.complete = response.clicked() || response.drag_stopped();
         out.seek_to =
-            Some((((pt.x - x0) / (x1 - x0)).clamp(0., 1.) * state.duration as f32).round() as u32);
+            Some(timeline.target(pt.x, response.clicked(), timeline.seconds(pt.x).round()));
     }
     let active = motion::hot(&response);
-    if state.duration > 0
-        && let Some(at) = response.hover_pos()
-    {
-        let fraction = ((at.x - x0) / (x1 - x0)).clamp(0., 1.);
-        response.on_hover_text_at_pointer(chrome::hint_text(&clock(
-            fraction as f64 * state.duration as f64,
-        )));
-    }
-    let thumb =
-        x0 + (x1 - x0) * out.seek_to.unwrap_or(elapsed) as f32 / state.duration.max(1) as f32;
+    timeline.hint(response);
+    let thumb = x0
+        + (x1 - x0) * out.seek_to.unwrap_or(f64::from(elapsed)) as f32
+            / state.duration.max(1) as f32;
     let track = |l, r, col| {
         p.rect_filled(hit((l + r) * 0.5, r - l).shrink2(vec2(0., 16.5)), 3, col);
     };
@@ -316,12 +396,63 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
     if thumb > x0 {
         track(x0, thumb, state.colors.accent)
     }
+    timeline.paint(p, rect.center().y, state.colors.surface);
     p.circle_filled(at(thumb), 6. + 1.5 * active, state.colors.accent);
     out
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chapter_dividers_keep_their_spacing_and_leave_dragging_continuous() {
+        let chapters = [0, 1000, 10250, 10500, 30000, 59900, 60000].map(|start_ms| Chapter {
+            start_ms,
+            title: start_ms.to_string(),
+        });
+        let mut timeline = Timeline {
+            left: 10.,
+            right: 250.,
+            duration: 60.,
+            chapters: &chapters,
+        };
+        assert_eq!(
+            timeline.marks().collect::<Vec<_>>(),
+            vec![(51., 10.25), (130., 30.)]
+        );
+        assert_eq!(timeline.target(50., true, 10.), 10.25);
+        assert_eq!(timeline.target(50., false, 10.), 10.);
+        assert_eq!(timeline.target(54., true, 11.), 11.);
+        assert_eq!(timeline.label(10.5), "0:10  ·  10500");
+        timeline.right = 20.;
+        assert!(timeline.marks().next().is_none());
+        assert_eq!(timeline.seconds(33.), 60.);
+        timeline.duration = 0.;
+        assert!(timeline.marks().next().is_none());
+    }
+
+    #[test]
+    fn title_appears_at_the_boundary_without_affecting_other_timestamps() {
+        let chapters = [Chapter {
+            start_ms: 1575,
+            title: " Глава   первая\n<Intro> ".into(),
+        }];
+        let base = Timeline {
+            left: 0.,
+            right: 150.,
+            duration: 3660.,
+            chapters: &chapters,
+        };
+        assert_eq!(base.label(1.574), "0:01");
+        assert_eq!(base.label(1.575), "0:01  ·  Глава первая <Intro>");
+        assert_eq!(
+            Timeline {
+                chapters: &[],
+                ..base
+            }
+            .label(3601.),
+            "1:00:01"
+        );
+    }
     #[test]
     fn modern_counts() {
         for (youtube, audio_count, subtitle_count, expected) in [

@@ -4817,6 +4817,7 @@ name = "yucha-youtube"
 version = "0.18.1"
 dependencies = [
  "reqwest",
+ "roxmltree",
  "rquickjs",
  "serde_json",
  "tokio",

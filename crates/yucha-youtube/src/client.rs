@@ -16,6 +16,7 @@ use std::time::Duration;
 const HOME: &str = "https://www.youtube.com/";
 const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const AGENT: &str = concat!("yucha/", env!("CARGO_PKG_VERSION"));
+const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const MAX_PLAYER: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +94,38 @@ pub struct YoutubeClient {
     responses: Option<std::sync::Arc<std::sync::Mutex<tests::Script>>>,
 }
 
+enum Source {
+    Ready(VideoInfo),
+    Manifest {
+        url: url::Url,
+        player: Value,
+        data: Option<Value>,
+    },
+}
+
+impl Source {
+    fn parse(player: Value, id: &str, data: Option<Value>) -> Result<Self, ClientError> {
+        match VideoInfo::from_player(&player, id, data.as_ref()) {
+            Ok(info) => Ok(Self::Ready(info)),
+            // NoDirectStreams is only returned after validating access, video ID and VOD.
+            Err(Error::NoDirectStreams) => {
+                let url = player["streamingData"]["dashManifestUrl"]
+                    .as_str()
+                    .and_then(crate::tracks::https)
+                    .filter(|url| {
+                        url.host_str()
+                            .is_some_and(|h| h.ends_with(".googlevideo.com"))
+                            && (url.path() == "/api/manifest/dash"
+                                || url.path().starts_with("/api/manifest/dash/"))
+                    })
+                    .ok_or(ClientError::Parse(Error::NoDirectStreams))?;
+                Ok(Self::Manifest { url, player, data })
+            }
+            Err(err) => Err(ClientError::Parse(err)),
+        }
+    }
+}
+
 impl YoutubeClient {
     pub fn guest(builder: ClientBuilder) -> Result<Self, ClientError> {
         let http = builder
@@ -159,12 +192,16 @@ impl YoutubeClient {
         if let Some(session) = &self.session {
             req.headers_mut().insert(COOKIE, session.clone());
         }
+        self.send(req, max, self.signed_in()).await
+    }
+
+    async fn send(&self, req: Request, max: usize, signed: bool) -> Result<String, ClientError> {
         #[cfg(test)]
         if let Some(script) = &self.responses {
-            return script.lock().unwrap().reply(req, self.signed_in(), max);
+            return script.lock().unwrap().reply(req, signed, max);
         }
         let mut response = self.http.execute(req).await?;
-        status(response.status(), self.signed_in())?;
+        status(response.status(), signed)?;
         if response
             .content_length()
             .is_some_and(|size| size > max as u64)
@@ -179,6 +216,30 @@ impl YoutubeClient {
             bytes.extend_from_slice(&chunk);
         }
         String::from_utf8(bytes).map_err(|_| ClientError::Parse(Error::InvalidData))
+    }
+
+    async fn resolve(&self, id: &str, source: Source) -> Result<VideoInfo, ClientError> {
+        match source {
+            Source::Ready(info) => Ok(info),
+            Source::Manifest {
+                url,
+                mut player,
+                data,
+            } => {
+                // A media origin must never receive the account cookie.
+                let request = self.http.get(url).header(USER_AGENT, AGENT).build()?;
+                let xml = self.send(request, MAX_MANIFEST, false).await?;
+                let id = id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    if !crate::dash::expand(&mut player, &xml) {
+                        return Err(ClientError::Parse(Error::NoDirectStreams));
+                    }
+                    VideoInfo::from_player(&player, &id, data.as_ref()).map_err(ClientError::Parse)
+                })
+                .await
+                .map_err(|_| ClientError::Unavailable)?
+            }
+        }
     }
 
     /// Use the same anonymous player format as dev.24. A verified web session
@@ -198,25 +259,26 @@ impl YoutubeClient {
             }))
             .build()?;
         let text = self.fetch(request, MAX_PLAYER).await?;
-        let id = id.to_owned();
+        let video_id = id.to_owned();
         let signed = self.signed_in();
-        tokio::task::spawn_blocking(move || {
+        let source = tokio::task::spawn_blocking(move || {
             let player: Value =
                 serde_json::from_str(&text).map_err(|_| ClientError::Parse(Error::InvalidData))?;
             if signed && login::response_state(&player) != Some(true) {
                 return Err(ClientError::InvalidSession);
             }
-            VideoInfo::from_player(&player, &id, None).map_err(ClientError::Parse)
+            Source::parse(player, &video_id, None)
         })
         .await
-        .map_err(|_| ClientError::Unavailable)?
+        .map_err(|_| ClientError::Unavailable)??;
+        self.resolve(id, source).await
     }
 
     pub async fn video(&self, id: &str) -> Result<VideoInfo, ClientError> {
         self.load_video(id, true).await
     }
 
-    /// Skip optional watch-page metadata such as chapter panels when opening tracks.
+    /// Parse optional watch metadata only when the page contains chapters.
     pub async fn playback(&self, id: &str) -> Result<VideoInfo, ClientError> {
         self.load_video(id, false).await
     }
@@ -250,26 +312,31 @@ impl YoutubeClient {
             {
                 return (Err(ClientError::InvalidSession), None);
             }
-            let info = response.and_then(|player| {
-                let data = if with_metadata {
+            let info = response.map_err(ClientError::Parse).and_then(|player| {
+                let data = if with_metadata
+                    || page.contains("chapteredPlayerBarRenderer")
+                    || page.contains("macroMarkersListRenderer")
+                {
                     crate::initial_data(&page).ok()
                 } else {
                     None
                 };
-                VideoInfo::from_player(&player, &video_id, data.as_ref())
+                Source::parse(player, &video_id, data)
             });
-            match info {
-                Err(Error::InvalidData | Error::NoDirectStreams) => {
-                    (info.map_err(ClientError::Parse), version)
-                }
-                _ => (info.map_err(ClientError::Parse), None),
-            }
+            (info, version)
         })
         .await
         .map_err(|_| ClientError::Unavailable)?;
-        match version {
-            Some(version) => self.player(id, Some(&version)).await,
-            None => info,
+        let result = match info {
+            Ok(source) => self.resolve(id, source).await,
+            Err(error) => Err(error),
+        };
+        match (result, version) {
+            (
+                Err(ClientError::Parse(Error::InvalidData | Error::NoDirectStreams)),
+                Some(version),
+            ) => self.player(id, Some(&version)).await,
+            (result, _) => result,
         }
     }
 }
@@ -373,6 +440,66 @@ mod tests {
         assert!(r.headers().get(COOKIE).is_none());
         let body: Value = serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(body["videoId"], ID);
+    }
+
+    #[tokio::test]
+    async fn direct_manifest_keeps_chapters_and_receives_no_login() {
+        let mut player = sample();
+        let url = "https://manifest.googlevideo.com/api/manifest/dash/id/sample";
+        player["streamingData"] = json!({"dashManifestUrl":url});
+        player["videoDetails"]["lengthSeconds"] = json!("60");
+        let chapter = json!({"macroMarkersListItemRenderer":{"title":{"simpleText":"Intro"},
+            "timeDescription":{"simpleText":"0:00"}}});
+        let data = json!({"engagementPanels":[{"engagementPanelSectionListRenderer":{"content":{
+            "macroMarkersListRenderer":{"contents":[chapter]}
+        }}}]});
+        let page = format!(
+            "{}<script>var ytInitialData = {data};</script>",
+            watch(LOGIN, player)
+        );
+        let xml = r#"<MPD><Period>
+            <AdaptationSet mimeType="video/mp4"><Representation id="137" height="1080" bandwidth="2000000">
+            <BaseURL>https://cdn.googlevideo.com/videoplayback?itag=137</BaseURL></Representation></AdaptationSet>
+            <AdaptationSet mimeType="audio/mp4"><Representation id="140" bandwidth="130000">
+            <BaseURL>https://cdn.googlevideo.com/videoplayback?itag=140</BaseURL></Representation></AdaptationSet>
+            </Period></MPD>"#;
+        let (client, script) = saved([page, xml.into()]);
+        let info = client.playback(ID).await.unwrap();
+        assert_eq!(info.details.chapters[0].title, "Intro");
+        assert_eq!(info.streams.video[0].height, 1080);
+        let requests = &script.lock().unwrap().requests;
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].headers().contains_key(COOKIE));
+        assert_eq!(requests[1].url().as_str(), url);
+        assert!(!requests[1].headers().contains_key(COOKIE));
+    }
+
+    #[tokio::test]
+    async fn never_fetch_foreign_or_restricted_manifests_or_probe_playable_sources() {
+        let mut player = sample();
+        player["streamingData"]["dashManifestUrl"] =
+            json!("https://manifest.googlevideo.com/api/manifest/dash");
+        let (client, _) = mock([player.to_string()]);
+        assert!(client.playback(ID).await.is_ok());
+        player["streamingData"]["formats"] = json!([]);
+        player["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
+        let (client, _) = mock([player.to_string()]);
+        assert_eq!(
+            client.playback(ID).await.err(),
+            Some(ClientError::Parse(Error::SignIn))
+        );
+        player["playabilityStatus"]["status"] = json!("OK");
+        for bad in [
+            "https://other.example/api/manifest/dash",
+            "https://cdn.googlevideo.com/login",
+            "http://cdn.googlevideo.com/api/manifest/dash",
+        ] {
+            player["streamingData"]["dashManifestUrl"] = json!(bad);
+            assert!(matches!(
+                Source::parse(player.clone(), ID, None),
+                Err(ClientError::Parse(Error::NoDirectStreams))
+            ));
+        }
     }
 
     #[tokio::test]

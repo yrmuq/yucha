@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod dash;
 mod login;
 pub use client::{ClientError, YoutubeClient};
 pub mod collection;

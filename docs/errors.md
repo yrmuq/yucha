@@ -58,6 +58,8 @@
 | YUCHA-9308 | Yucha cannot read the proxy settings. Save a valid profile before connecting. |
 | YUCHA-9309 | Invalid proxy address or configuration. |
 | YUCHA-9310 | The selected proxy is unavailable. Yucha blocks the requested connection. |
+| YUCHA-9317 | The selected YouTube subtitles could not be downloaded or opened by the player. Video playback continues. |
+| YUCHA-9318 | YouTube could not provide the selected audio or quality. The previous stream remains open. |
 | YUCHA-9332 | The combined proxy settings exceed 2 MB. Shorten the saved link or JSON configuration. |
 | YUCHA-9344 | Yucha could not save or clear the profile or file reference, or remove an old session copy. Check write access to Yucha’s configuration folder. |
 | YUCHA-9346 | Yucha could not open the cookies file chooser. |

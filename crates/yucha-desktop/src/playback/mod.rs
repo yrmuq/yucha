@@ -5,7 +5,7 @@
 
 mod mpv;
 
-use crate::youtube::Stream;
+use crate::youtube::{CaptionFile, Stream};
 use egui::{Context, TextureHandle, TextureOptions, Vec2};
 use mpv::{Change, Client};
 use std::{
@@ -29,7 +29,7 @@ pub enum Event {
     Failed(Error),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Track {
     pub id: i64,
     pub subtitle: bool,
@@ -78,6 +78,13 @@ fn switch(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+fn duration_or(reported: f64, fallback: f64) -> f64 {
+    [reported, fallback]
+        .into_iter()
+        .find(|value| value.is_finite() && *value > 0.)
+        .unwrap_or_default()
+}
+
 fn local_file(path: &str) -> Result<String, Error> {
     if path.contains("://") {
         return Err(Error::InvalidFile);
@@ -93,12 +100,16 @@ fn local_file(path: &str) -> Result<String, Error> {
         .map_err(|_| Error::InvalidFile)
 }
 
-fn track_list(client: &Client) -> Vec<Track> {
+fn track_indices(client: &Client) -> std::ops::Range<usize> {
     let count = client
         .get("track-list/count")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or_default();
-    (0..count.min(256))
+    0..count.min(256)
+}
+
+fn track_list(client: &Client) -> Vec<Track> {
+    track_indices(client)
         .filter_map(|index| {
             let field = |key| client.get(&format!("track-list/{index}/{key}"));
             let subtitle = match field("type")?.as_str() {
@@ -125,6 +136,41 @@ fn track_list(client: &Client) -> Vec<Track> {
             })
         })
         .collect()
+}
+
+fn set_caption(client: &Client, caption: Option<&CaptionFile>) -> Result<(), Error> {
+    // sid can be "no" or "auto" even when an external subtitle is still attached.
+    let attached: Vec<_> = track_indices(client)
+        .filter_map(|index| {
+            let field = |key| client.get(&format!("track-list/{index}/{key}"));
+            if field("type")? != "sub" || field("external")? != "yes" {
+                return None;
+            }
+            let id = field("id")?.parse::<i64>().ok()?;
+            Some((id, field("external-filename")))
+        })
+        .collect();
+    let mut keep = None;
+    if let Some(caption) = caption {
+        let path = caption.file.path().to_str().ok_or(Error::InvalidFile)?;
+        if let Some((id, _)) = attached
+            .iter()
+            .find(|(_, file)| file.as_deref() == Some(path))
+        {
+            client.set("sid", &id.to_string())?;
+            keep = Some(*id);
+        } else {
+            client.command(&["sub-add", path, "select"])?;
+        }
+    } else {
+        client.set("sid", "no")?;
+    }
+    for (id, _) in attached {
+        if Some(id) != keep {
+            client.command(&["sub-remove", &id.to_string()])?;
+        }
+    }
+    Ok(())
 }
 
 // Bound the software buffer on large or unusually shaped displays.
@@ -189,13 +235,14 @@ impl Player {
                     self.loaded = true;
                     self.ended = false;
                     read_tracks = true;
-                    self.duration = number(client, "duration", 0.);
+                    self.duration = duration_or(number(client, "duration", 0.), self.duration);
                     events.push(Event::Loaded);
                 }
                 Change::Failed => {
                     self.loaded = false;
                     self.stream = None;
                     self.texture = None;
+                    self.duration = 0.;
                     self.tracks.clear();
                     self.buffered.clear();
                     events.push(Event::Failed(Error::Playback));
@@ -209,7 +256,9 @@ impl Player {
                     self.ended = end;
                 }
                 Change::Property(key) => match key {
-                    "duration" => self.duration = number(client, key, self.duration),
+                    "duration" if self.loaded => {
+                        self.duration = duration_or(number(client, key, 0.), self.duration)
+                    }
                     "time-pos" => self.position = number(client, key, self.position),
                     "speed" => self.speed = number(client, key, self.speed),
                     "volume" => self.volume = number(client, key, self.volume),
@@ -268,9 +317,15 @@ impl Player {
         if !position.is_finite() {
             return Err(Error::Command);
         }
+        let position = position.max(0.);
+        let same_video = self
+            .youtube()
+            .is_some_and(|old| !stream.video_id.is_empty() && old.video_id == stream.video_id);
+        let metadata = stream.duration.unwrap_or_default().as_secs_f64();
+        let duration = duration_or(if same_video { self.duration } else { 0. }, metadata);
         let client = self.client()?;
         client.set("pause", switch(paused))?;
-        client.set("start", &position.max(0.).to_string())?;
+        client.set("start", &position.to_string())?;
         // Only our generated two-track EDL needs references. Local files
         // continue to reject external playlists and network redirects.
         client.command(&[
@@ -280,9 +335,17 @@ impl Player {
             "-1",
             "access-references=yes",
         ])?;
+        // A quality or audio change reopens this video at exactly the current position.
+        let frame = if same_video && position == self.position {
+            self.texture.take()
+        } else {
+            None
+        };
         self.clear();
+        self.texture = frame;
         self.stream = Some(stream.clone());
-        self.position = position.max(0.);
+        self.position = position;
+        self.duration = duration;
         self.paused = paused;
         Ok(())
     }
@@ -365,6 +428,15 @@ impl Player {
         self.client()?.set("volume", &volume.to_string())?;
         self.volume = volume;
         Ok(())
+    }
+
+    pub fn youtube(&self) -> Option<&Stream> {
+        self.stream.as_ref().filter(|_| self.loaded)
+    }
+
+    pub fn caption(&self, caption: Option<&CaptionFile>) -> Result<(), Error> {
+        self.youtube().ok_or(Error::Command)?;
+        set_caption(self.client()?, caption)
     }
 
     pub fn select(&mut self, subtitle: bool, id: Option<i64>) -> Result<(), Error> {

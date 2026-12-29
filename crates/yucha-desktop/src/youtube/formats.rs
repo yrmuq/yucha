@@ -4,7 +4,7 @@
 mod direct;
 
 use super::{
-    Error, Mode, Request, Stream,
+    Caption, Error, Language, Mode, Request, Stream,
     relay::{self, Track},
 };
 use reqwest::{
@@ -23,9 +23,13 @@ struct Video {
 }
 
 pub(super) struct Formats {
-    title: String,
+    pub(super) title: String,
+    video_id: String,
+    chapters: Vec<yucha_youtube::Chapter>,
+    duration: Option<std::time::Duration>,
     video: Vec<Video>,
-    audio: Vec<Track>,
+    audio: Vec<(Language, Vec<Track>)>,
+    captions: Vec<Caption>,
 }
 
 impl Formats {
@@ -38,28 +42,36 @@ impl Formats {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" "),
+            video_id: String::new(),
+            chapters: Vec::new(),
+            duration: None,
             video: Vec::new(),
             audio: Vec::new(),
+            captions: Vec::new(),
         }
     }
 
     fn add_soundtracks(
         &mut self,
         audio: &[yucha_youtube::Audio],
-        _captions: &[yucha_youtube::Caption],
+        captions: &[&yucha_youtube::Caption],
         track: impl Fn(&yucha_youtube::Track) -> Option<Track>,
     ) {
-        // Fallback encodings must belong to the same soundtrack.
-        let selected = audio.first().map(|a| &a.id);
-        self.audio.extend(
-            audio
-                .iter()
-                .filter(|a| Some(&a.id) == selected)
-                .filter_map(|a| track(&a.track)),
-        );
+        for a in audio {
+            if let Some(t) = track(&a.track) {
+                self.audio(&a.language, &a.name, a.track.damaged, t);
+            }
+        }
+        for sub in captions {
+            if let Some(caption) =
+                Caption::new(&sub.language, &sub.name, sub.automatic, sub.url.as_str())
+            {
+                self.caption(caption);
+            }
+        }
     }
 
-    fn video(&mut self, track: Track, video: &yucha_youtube::Video, incomplete_audio: bool) {
+    fn video(&mut self, track: Track, video: &yucha_youtube::Video) {
         let (height, fps, codec, muxed, hdr) = (
             video.height,
             video.fps,
@@ -83,8 +95,36 @@ impl Formats {
             fps,
             codec: codec + 4 * u8::from(!hdr),
             muxed,
-            damaged: video.track.damaged || (!muxed && incomplete_audio),
+            damaged: video.track.damaged,
         });
+    }
+
+    // The source lists multiple encodings of each language, best first.
+    fn audio(&mut self, key: &str, name: &str, damaged: bool, track: Track) {
+        if let Some((lang, encodings)) = self.audio.iter_mut().find(|(lang, _)| lang.key == key) {
+            lang.damaged &= damaged;
+            encodings.push(track);
+            return;
+        }
+        let label = if name.is_empty() { key } else { name };
+        self.audio.push((
+            Language {
+                damaged,
+                key: key.to_owned(),
+                label: label.to_owned(),
+            },
+            vec![track],
+        ));
+    }
+
+    fn caption(&mut self, caption: Caption) {
+        if let Some(old) = self.captions.iter_mut().find(|c| c.key == caption.key) {
+            if caption.preferred_to(old) {
+                *old = caption;
+            }
+        } else {
+            self.captions.push(caption);
+        }
     }
 
     fn videos(&self) -> impl Iterator<Item = &Video> {
@@ -93,15 +133,21 @@ impl Formats {
             .filter(|v| v.muxed || !self.audio.is_empty())
     }
 
-    fn ranked(&self, height: u16, mode: &Mode) -> Vec<&Video> {
+    fn ranked(&self, height: u16, mode: &Mode, selected: Option<usize>) -> Vec<&Video> {
         let fixed = matches!(mode, Mode::Switch | Mode::Recover(_));
+        let short_audio = self
+            .audio
+            .get(selected.unwrap_or_default())
+            .is_some_and(|(lang, _)| lang.damaged);
         let mut videos: Vec<_> = self
             .videos()
+            .filter(|v| selected.is_none() || !v.muxed)
             .filter(|v| v.height <= height && (!fixed || v.height == height))
             .collect();
-        // Avoid truncated sources, but preserve explicit quality requests with only one option.
-        if videos.iter().any(|v| !v.damaged) {
-            videos.retain(|v| !v.damaged);
+        // Compare only candidates that respect the requested language and quality.
+        let intact = |v: &&Video| !v.damaged && (v.muxed || !short_audio);
+        if videos.iter().any(intact) {
+            videos.retain(intact);
         }
         // bestvideo[height<=H]+bestaudio/best[height<=H] from the stable player.
         videos.sort_by_key(|v| {
@@ -118,25 +164,36 @@ impl Formats {
 
     #[cfg(test)]
     fn pick(&self, height: u16) -> Result<&Video, Error> {
-        self.ranked(height, &Mode::Play)
+        self.ranked(height, &Mode::Play, None)
             .first()
             .copied()
             .ok_or(Error::Unavailable)
     }
 
-    pub async fn open(&self, client: &Client, height: u16, mode: &Mode) -> Result<Stream, Error> {
-        let videos = self.ranked(height, mode);
+    pub async fn open(
+        &self,
+        client: &Client,
+        height: u16,
+        audio: Option<&str>,
+        mode: &Mode,
+    ) -> Result<Stream, Error> {
+        let requested = audio
+            .map(|key| {
+                self.audio
+                    .iter()
+                    .position(|(lang, _)| lang.key == key)
+                    .ok_or(Error::Unavailable)
+            })
+            .transpose()?;
+        let selected = requested.unwrap_or_default();
+        let videos = self.ranked(height, mode, requested);
         if videos.is_empty() {
             return Err(Error::Unavailable);
         }
-        let mut qualities: Vec<_> = self
-            .videos()
-            .map(|v| v.height)
-            .filter(|&h| h >= 480)
-            .collect();
-        qualities.sort_unstable_by(|a, b| b.cmp(a));
-        qualities.dedup();
-        let tracks = &self.audio;
+        let tracks = self
+            .audio
+            .get(selected)
+            .map_or(&[][..], |(_, tracks)| tracks.as_slice());
         let mut sound: Vec<_> = tracks.iter().collect();
         if let Mode::Recover(recovery) = mode {
             sound.sort_by_key(|track| recovery.avoid(track, true));
@@ -163,7 +220,8 @@ impl Formats {
                 client,
                 &tracks,
                 audio,
-                matches!(mode, Mode::Prepare),
+                // Retry a stalled stream only after both initial ranges are readable.
+                matches!(mode, Mode::Prepare | Mode::Recover(_)),
             )
             .await
             {
@@ -175,11 +233,30 @@ impl Formats {
                 result => result?,
             };
             let video = candidates[index];
+            let choices = if muxed {
+                &[][..]
+            } else {
+                self.audio.as_slice()
+            };
+            let mut qualities: Vec<_> = self
+                .videos()
+                .filter(|v| choices.len() < 2 || !v.muxed)
+                .map(|v| v.height)
+                .filter(|&h| h >= 480 || h == video.height)
+                .collect();
+            qualities.sort_unstable_by(|a, b| b.cmp(a));
+            qualities.dedup();
             return Ok(Stream {
                 title: self.title.clone(),
+                video_id: self.video_id.clone(),
+                chapters: self.chapters.clone(),
+                duration: self.duration,
                 height: video.height,
                 fps: video.fps,
                 qualities,
+                audio: choices.iter().map(|(lang, _)| lang.clone()).collect(),
+                selected,
+                captions: self.captions.clone(),
                 relay,
             });
         }
@@ -300,7 +377,7 @@ mod tests {
     fn formats(data: &Value) -> Result<Formats, Error> {
         let info = yucha_youtube::VideoInfo::from_player(data, "abcdefghijk", None)
             .map_err(|e| player_error(ClientError::Parse(e), false))?;
-        direct::adapt(info, "Test")
+        direct::adapt_for_locale(info, "Test", "fr_FR.UTF-8")
     }
 
     #[test]
@@ -322,7 +399,7 @@ mod tests {
             ],
         );
         let formats = formats(&data).unwrap();
-        assert_eq!(formats.audio.len(), 2);
+        assert_eq!(formats.audio[0].1.len(), 2);
     }
 
     #[test]
@@ -353,8 +430,8 @@ mod tests {
         assert_eq!(formats.pick(1080).unwrap().height, 720);
         assert!(formats.pick(480).unwrap().muxed);
         assert!(formats.pick(240).is_err());
-        assert_eq!(formats.ranked(1080, &Mode::Switch)[0].height, 1080);
-        assert!(formats.ranked(480, &Mode::Switch).is_empty());
+        assert_eq!(formats.ranked(1080, &Mode::Switch, None)[0].height, 1080);
+        assert!(formats.ranked(480, &Mode::Switch, None).is_empty());
     }
 
     #[test]
@@ -380,5 +457,69 @@ mod tests {
         assert_eq!(formats.pick(2160).unwrap().height, 1080);
         assert_eq!(formats.pick(900).unwrap().height, 720);
         assert_eq!(formats.pick(360).err(), Some(Error::Unavailable));
+    }
+
+    #[test]
+    fn multiple_soundtracks_do_not_hide_the_only_compatible_quality() {
+        let mut french = audio();
+        french["audioTrack"] = json!({"id":"fr.0"});
+        french["approxDurationMs"] = json!("3000");
+        let choices = formats(&player(
+            vec![video(360, 30, "avc1")],
+            vec![video(720, 30, "vp9"), audio(), french],
+        ))
+        .unwrap();
+        assert!(choices.pick(480).unwrap().muxed);
+        assert!(!choices.pick(720).unwrap().muxed);
+        assert!(choices.ranked(480, &Mode::Play, Some(1)).is_empty());
+        assert_eq!(choices.ranked(720, &Mode::Play, Some(1))[0].height, 720);
+        assert_eq!(choices.duration.unwrap().as_secs(), 30);
+        assert_eq!(choices.video_id, "abcdefghijk");
+    }
+
+    #[test]
+    fn track_choices_group_encodings_and_prefer_authored_captions() {
+        let track = |lang, name, itag, bitrate, default| {
+            let mut stream = audio();
+            stream["itag"] = json!(itag);
+            stream["bitrate"] = json!(bitrate);
+            stream["audioTrack"] = json!({
+                "id": lang, "displayName": name, "audioIsDefault": default
+            });
+            stream
+        };
+        let caption = |lang, name, automatic: bool| {
+            json!({
+                "baseUrl": "https://www.youtube.com/api/timedtext", "languageCode": lang,
+                "name": {"simpleText": name}, "kind": if automatic {"asr"} else {""}
+            })
+        };
+        let mut data = player(
+            vec![video(360, 30, "avc1")],
+            vec![
+                video(360, 30, "vp9"),
+                track("ru.0", "Russian", 251, 128000, false),
+                track("en.0", "English", 250, 50000, true),
+                track("ru.0", "Russian", 250, 45000, false),
+                track("en.1", "English descriptive", 251, 120000, false),
+            ],
+        );
+        data["captions"] = json!({"playerCaptionsTracklistRenderer":{"captionTracks":[
+            caption("en", "Generated", true),
+            caption("fr", "French", true),
+            caption("de", "German", false),
+            caption("en", "English", false)
+        ]}});
+        let formats = formats(&data).unwrap();
+        assert_eq!(formats.audio.len(), 3);
+        assert_eq!(formats.audio[0].0.label, "English");
+        assert_eq!(formats.audio[1].0.key, "ru");
+        assert_eq!(formats.audio[2].0.key, "en-desc");
+        assert!(!formats.pick(360).unwrap().muxed);
+        assert_eq!(formats.captions.len(), 2);
+        assert_eq!(formats.captions[0].label, "English");
+        assert!(!formats.captions[0].automatic);
+        assert_eq!(formats.captions[1].key, "fr");
+        assert!(formats.captions[1].automatic);
     }
 }

@@ -30,10 +30,10 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
 - Share YouTube links in a room, chat, signal readiness, and synchronize playback.
-- Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
-- Yucha prioritizes the new position after a seek. Once playback has enough data, it prepares the next YouTube video without signing in. Yucha can reuse recently resolved links for up to 30 minutes.
+- Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Choose audio and subtitle tracks on local files and YouTube videos when available. YouTube lists English and system-language subtitles, preferring authored tracks to automatic ones. Only the selected track downloads. Click a chapter mark in the main window or Picture-in-Picture to jump to its start.
+- Yucha prioritizes the new position after a seek. Once playback has enough data, it prepares the next YouTube video without signing in. You can open that video as soon as its track list arrives, while audio and video are still loading. Yucha can reuse recently resolved links for up to 30 minutes. Replacing an imported cookies file invalidates its cached links.
 - The player uses hardware decoding when supported and switches to software if needed.
-- Yucha uses its own Rust client for YouTube requests. Playback starts as soon as the first audio and video data are ready, with the next blocks loading in parallel. It prefers separate video and audio tracks within your quality limit and can also play a combined track. If the first stream fails, Yucha tries other video formats and audio tracks in the same language. When opening a new video, it can also try a lower resolution. Neither package requires Python. If playback stalls, Yucha tries to recover once at the current quality, position and pause state.
+- Yucha uses its own Rust client for YouTube requests. Playback starts as soon as the first audio and video data are ready, with the next blocks loading in parallel. It prefers separate video and audio tracks within your quality limit and can also play a combined track. If the first stream fails, Yucha tries other video formats and audio tracks in the same language. When opening a new video, it can also try a lower resolution. When the player response provides only a static DASH manifest, Yucha can also use its direct, single-file tracks. Neither package requires Python. If playback stalls, Yucha checks the replacement tracks before resuming once at the same quality, language, position and pause state.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
@@ -78,7 +78,7 @@ With the built-in proxy off, YouTube and update checks use the first available m
 
 **YouTube access**
 
-If YouTube asks for sign-in or refuses the video or audio, choose a profile or file and click `Import`. After verification Yucha retries the selected video once. If playback had already started, Yucha requests the last position and keeps the pause state. `Open in browser` links to the same point on YouTube. Cancelling leaves the video in the playlist.
+If YouTube asks for sign-in or refuses the video or audio, choose a profile or file and click `Import`. After verification Yucha retries the selected video once. If playback had already started, Yucha requests the last position and selected audio language and keeps the pause state and subtitles. `Open in browser` links to the same point on YouTube. Cancelling leaves the video in the playlist.
 
 After you import a profile or file, Yucha uses that session first for videos you add or select yourself. It checks the session on the watch page. If the saved profile is missing or expired, Yucha can still open public videos as a guest. Preparing the next video and automatically opening links from the room always happen anonymously. Select a shared video yourself in the playlist to use your saved session.
 
@@ -151,6 +151,7 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` and upstream component notices | Protocol reference and preserved source snapshot. |
 | `egui` and `eframe` | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Native window and interface. |
 | `yt-dlp` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube) | `Unlicense` | Source for the partial Rust port of YouTube extraction. |
+| `roxmltree` 0.21.3 | [RazrFalcon/roxmltree](https://github.com/RazrFalcon/roxmltree) | `MIT OR Apache-2.0` | Reads static DASH manifests. |
 | `QuickJS-NG` | [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs) | `MIT` | Runs the bundled page reader through rquickjs. |
 | `cookie-scoop` 0.3.0 | [jimmystridh/cookie-scoop](https://github.com/jimmystridh/cookie-scoop) | `MIT` | Reads YouTube cookies from the browser profile you select. |
 

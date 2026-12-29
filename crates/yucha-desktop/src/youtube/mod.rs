@@ -1,22 +1,25 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Resolve only canonical YouTube videos. Keep the two upstream URLs private.
+//! Resolve only canonical YouTube videos. Keep upstream URLs private.
 
 mod auth;
 pub(crate) mod browser;
+mod captions;
 mod formats;
 mod relay;
 
+pub use captions::{Caption, CaptionFile, CaptionJob};
 use formats::Formats;
 use reqwest::{Client, ClientBuilder};
 use std::{
     collections::VecDeque,
+    os::unix::fs::MetadataExt,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use syncplay_client::{Proxy, ProxyKind};
-use tokio::{runtime::Runtime, task::JoinHandle, time::timeout};
+use tokio::{runtime::Runtime, sync::watch, task::JoinHandle, time::timeout};
 use url::Url;
 use yucha_core::playlist::video_url;
 use yucha_youtube::YoutubeClient;
@@ -40,15 +43,29 @@ pub enum Error {
 }
 
 #[derive(Clone)]
+pub struct Language {
+    pub key: String,
+    pub label: String,
+    damaged: bool,
+}
+
+#[derive(Clone)]
 pub struct Stream {
+    pub video_id: String,
+    pub chapters: Vec<yucha_youtube::Chapter>,
+    pub duration: Option<Duration>,
     pub title: String,
     pub height: u16,
     pub fps: u16,
     pub qualities: Vec<u16>,
+    pub audio: Vec<Language>,
+    pub selected: usize,
+    pub captions: Vec<Caption>,
     relay: Arc<relay::Relay>,
 }
 
 impl Stream {
+    #[cfg(test)]
     pub fn failed(&self) -> bool {
         self.failure().is_some()
     }
@@ -116,7 +133,38 @@ fn client(proxy: Option<&Url>) -> Result<ClientBuilder, Error> {
     Ok(builder)
 }
 
+// File identity and timestamps only. Cached URLs must not survive a replaced cookie export.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    Profile,
+    Export {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        changed: (i64, i64),
+    },
+}
+
+impl Request {
+    fn stamp(&self) -> Option<Stamp> {
+        let Some(browser::Session::Imported(path)) = &self.session else {
+            return Some(Stamp::Profile);
+        };
+        if !browser::valid_path(path) {
+            return None;
+        }
+        let file = path.symlink_metadata().ok()?;
+        (file.is_file() && file.len() <= browser::MAX_FILE).then(|| Stamp::Export {
+            dev: file.dev(),
+            ino: file.ino(),
+            len: file.len(),
+            changed: (file.ctime(), file.ctime_nsec()),
+        })
+    }
+}
+
 struct Cached {
+    stamp: Stamp,
     request: Request,
     formats: Arc<Formats>,
     created: Instant,
@@ -199,10 +247,14 @@ impl Cache {
     }
 
     fn get(&self, request: &Request) -> Option<Arc<Formats>> {
+        let stamp = request.stamp()?;
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|entry| entry.created.elapsed() < LIFETIME);
         let index = entries.iter().position(|entry| entry.request == *request)?;
         let hit = entries.remove(index)?;
+        if hit.stamp != stamp {
+            return None;
+        }
         let formats = hit.formats.clone();
         entries.push_back(hit);
         Some(formats)
@@ -214,7 +266,14 @@ impl Cache {
         }
     }
 
-    fn insert(&self, request: Request, formats: Formats) {
+    fn remove_if_current(&self, request: &Request, formats: &Arc<Formats>) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries
+                .retain(|entry| entry.request != *request || !Arc::ptr_eq(&entry.formats, formats));
+        }
+    }
+
+    fn insert(&self, request: Request, stamp: Stamp, formats: Arc<Formats>) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|entry| entry.request != request && entry.created.elapsed() < LIFETIME);
             if entries.len() == MAX_CACHED {
@@ -222,7 +281,8 @@ impl Cache {
             }
             entries.push_back(Cached {
                 request,
-                formats: Arc::new(formats),
+                stamp,
+                formats,
                 created: Instant::now(),
             });
         }
@@ -237,11 +297,13 @@ pub enum Mode {
     AfterLogin(YoutubeClient),
 }
 
+type Progress = Option<Result<String, Error>>;
+
 struct Preparation {
     request: Request,
     height: u16,
     started: Instant,
-    title: mpsc::Receiver<Result<String, Error>>,
+    title: watch::Receiver<Progress>,
     retry_at: Option<Instant>,
     retries: usize,
     task: JoinHandle<Result<Stream, Error>>,
@@ -253,7 +315,11 @@ impl Preparation {
     }
 
     fn poll_title(&mut self, now: Instant) -> Option<String> {
-        match self.title.try_recv().ok()? {
+        let event = self.title.borrow_and_update();
+        if !event.has_changed() {
+            return None;
+        }
+        match event.clone()? {
             Ok(title) => Some(title),
             Err(Error::Network | Error::Timeout | Error::Playback | Error::Player) => {
                 if let Some(delay) = [10, 30].get(self.retries) {
@@ -265,13 +331,33 @@ impl Preparation {
         }
     }
 
-    async fn take_ready(mut self) -> Option<Stream> {
-        // A manual selection must not inherit the entire background timeout.
-        timeout(Duration::from_millis(750), &mut self.task)
-            .await
-            .ok()?
-            .ok()?
-            .ok()
+    async fn take_ready(mut self) -> Result<Option<Stream>, Error> {
+        // Reuse a finished stream or take over as soon as its metadata is cached.
+        let result = tokio::select! {
+            biased;
+            result = &mut self.task => result.ok(),
+            event = self.title.wait_for(Option::is_some) => match event.as_deref() {
+                Ok(Some(Err(error))) => Some(Err(*error)),
+                _ => None,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(750)) => None,
+        };
+        let result = result.map(|r| {
+            r.and_then(|stream| match stream.failure() {
+                Some(error) => Err(error),
+                None => Ok(stream),
+            })
+        });
+        match result {
+            Some(Ok(stream)) => Ok(Some(stream)),
+            Some(Err(
+                error @ (Error::TryLater
+                | Error::Blocked
+                | Error::LoginRequired
+                | Error::MediaDenied),
+            )) => Err(error),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -366,20 +452,24 @@ impl Resolver {
         self.next = None;
         let background = request.clone();
         let cache = self.cache.clone();
-        let (sender, title) = mpsc::channel();
+        let (sender, title) = watch::channel(None);
         let task = self.runtime()?.spawn(async move {
             let result = timeout(
                 RESOLVE_TIMEOUT,
-                resolve(background, height, cache, Mode::Prepare),
+                resolve(
+                    background,
+                    height,
+                    None,
+                    cache,
+                    Mode::Prepare,
+                    Some(&sender),
+                ),
             )
             .await
             .unwrap_or(Err(Error::Timeout));
-            let _ = sender.send(
-                result
-                    .as_ref()
-                    .map(|stream| stream.title.clone())
-                    .map_err(|e| *e),
-            );
+            if let Err(error) = &result {
+                sender.send_replace(Some(Err(*error)));
+            }
             result
         });
         self.next = Some(Preparation {
@@ -412,6 +502,7 @@ impl Resolver {
         &mut self,
         watch: &str,
         height: u16,
+        audio: Option<String>,
         proxy: Option<Proxy>,
         session: Option<browser::Session>,
         mode: Mode,
@@ -422,7 +513,7 @@ impl Resolver {
             proxy: proxy.map(route).transpose()?,
             session,
         };
-        self.start(request, height, mode)
+        self.start(request, height, audio, mode)
     }
 
     pub fn after_login(
@@ -431,6 +522,7 @@ impl Resolver {
         height: u16,
         proxy: Option<Proxy>,
         verified: Verified,
+        audio: Option<String>,
     ) -> Result<(), Error> {
         let proxy = proxy.map(route).transpose()?;
         if proxy != verified.proxy {
@@ -442,26 +534,30 @@ impl Resolver {
             session: Some(verified.session),
         };
         self.cancel();
-        self.start(request, height, Mode::AfterLogin(verified.extractor))
+        self.start(request, height, audio, Mode::AfterLogin(verified.extractor))
     }
 
-    fn start(&mut self, request: Request, height: u16, mode: Mode) -> Result<(), Error> {
-        let prepared = self
-            .next
-            .take()
-            .filter(|next| matches!(mode, Mode::Play) && next.matches(&request, height));
+    fn start(
+        &mut self,
+        request: Request,
+        height: u16,
+        audio: Option<String>,
+        mode: Mode,
+    ) -> Result<(), Error> {
+        let prepared = self.next.take().filter(|next| {
+            matches!(mode, Mode::Play) && audio.is_none() && next.matches(&request, height)
+        });
         let (sender, receiver) = mpsc::sync_channel(1);
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
         let handle = self.runtime()?.spawn(async move {
             let load = async {
                 if let Some(next) = prepared
-                    && let Some(stream) = next.take_ready().await
-                    && !stream.failed()
+                    && let Some(stream) = next.take_ready().await?
                 {
                     return Ok(stream);
                 }
-                resolve(request, height, cache, mode).await
+                resolve(request, height, audio.as_deref(), cache, mode, None).await
             };
             let result = timeout(RESOLVE_TIMEOUT, load)
                 .await
@@ -509,7 +605,14 @@ impl Drop for Resolver {
     }
 }
 
-async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Result<Stream, Error> {
+async fn resolve(
+    request: Request,
+    height: u16,
+    audio: Option<&str>,
+    cache: Cache,
+    mode: Mode,
+    progress: Option<&watch::Sender<Progress>>,
+) -> Result<Stream, Error> {
     let prepare = matches!(mode, Mode::Prepare);
     if prepare && request.session.is_some() {
         return Err(Error::Unavailable);
@@ -526,35 +629,51 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         });
         cache.remove(&request);
     }
-    let attempt = |source| fetch_source(source, height, &cache, &mode, &media);
+    let attempt = |source| fetch_source(source, height, audio, &cache, &mode, &media, progress);
     open_source(&request, &mode, attempt).await
 }
 
 async fn fetch_source(
     source: Request,
     height: u16,
+    audio: Option<&str>,
     cache: &Cache,
     mode: &Mode,
     media: &Client,
+    progress: Option<&watch::Sender<Progress>>,
 ) -> Result<Stream, Error> {
+    let notify = |formats: &Formats| {
+        if let Some(progress) = progress {
+            progress.send_replace(Some(Ok(formats.title.clone())));
+        }
+    };
     if !matches!(mode, Mode::AfterLogin(_))
         && let Some(formats) = cache.get(&source)
     {
-        match formats.open(media, height, mode).await {
+        notify(&formats);
+        match formats.open(media, height, audio, mode).await {
             Err(Error::Playback | Error::MediaDenied | Error::Unavailable) => (),
             result => return result,
         }
-        cache.remove(&source);
+        cache.remove_if_current(&source, &formats);
     }
+    let stamp = source.stamp().ok_or(Error::Profile)?;
     let extractor = match (&source.session, mode) {
         (Some(_), Mode::AfterLogin(extractor)) => extractor.clone(),
         (Some(session), _) => auth::saved(source.proxy.as_ref(), session).await?,
         (None, _) => cache.guest(&source.proxy)?,
     };
-    let formats = formats::native(&source, &extractor).await?;
-    let stream = formats.open(media, height, mode).await?;
-    cache.insert(source, formats);
-    Ok::<_, Error>(stream)
+    let formats = Arc::new(formats::native(&source, &extractor).await?);
+    if source.stamp() != Some(stamp) {
+        return Err(Error::Profile);
+    }
+    cache.insert(source.clone(), stamp, formats.clone());
+    notify(&formats);
+    let result = formats.open(media, height, audio, mode).await;
+    if result.is_err() {
+        cache.remove_if_current(&source, &formats);
+    }
+    result
 }
 
 async fn open_source<T, F: Future<Output = Result<T, Error>>>(
@@ -621,6 +740,11 @@ mod tests {
             retry_error(Error::MediaDenied, Error::TryLater),
             Error::TryLater
         );
+    }
+
+    fn seed(cache: &Cache, req: Request) {
+        let stamp = req.stamp().unwrap();
+        cache.insert(req, stamp, Arc::new(Formats::new(String::new())));
     }
 
     fn request(index: usize) -> Request {
@@ -691,7 +815,7 @@ mod tests {
             (Error::TryLater, 0, None),
             (Error::MediaDenied, 0, None),
         ] {
-            let (sender, title) = mpsc::channel();
+            let (sender, title) = watch::channel(None);
             let mut prep = Preparation {
                 request: request(1),
                 height: 720,
@@ -701,7 +825,7 @@ mod tests {
                 retries,
                 task: tokio::spawn(async move { Err(error) }),
             };
-            sender.send(Err(error)).unwrap();
+            sender.send(Some(Err(error))).unwrap();
             assert!(prep.poll_title(now).is_none());
             assert_eq!(prep.retry_at, delay.map(|n| now + Duration::from_secs(n)));
             let mut signed = request(1);
@@ -715,11 +839,11 @@ mod tests {
     fn format_cache_is_lru_expires_and_isolates_profiles_and_routes() {
         let cache = Cache::default();
         for index in 0..MAX_CACHED {
-            cache.insert(request(index), Formats::new(String::new()));
+            seed(&cache, request(index));
         }
         let first = request(0);
         let hit = cache.get(&first).unwrap();
-        cache.insert(request(MAX_CACHED), Formats::new(String::new()));
+        seed(&cache, request(MAX_CACHED));
         assert!(cache.get(&request(1)).is_none());
         assert!(Arc::ptr_eq(&hit, &cache.get(&first).unwrap()));
         let mut other = first.clone();
@@ -735,20 +859,90 @@ mod tests {
         assert!(cache.get(&request(3)).is_some());
     }
 
+    #[test]
+    fn replacing_an_imported_file_invalidates_only_its_cached_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.txt");
+        std::fs::write(&path, "fixture").unwrap();
+        let mut signed = request(3);
+        signed.session = Some(browser::Session::Imported(path.clone()));
+        let cache = Cache::default();
+        seed(&cache, request(3));
+        seed(&cache, signed.clone());
+        assert!(cache.get(&signed).is_some());
+        let next = dir.path().join("replacement.txt");
+        std::fs::write(&next, "updated").unwrap();
+        std::fs::rename(next, &path).unwrap();
+        assert!(cache.get(&signed).is_none());
+        seed(&cache, signed.clone());
+        std::fs::remove_file(path).unwrap();
+        assert!(cache.get(&signed).is_none());
+        assert!(cache.get(&request(3)).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_manual_start_uses_available_metadata_without_waiting_for_warm_media() {
+        let cache = Cache::default();
+        let req = request(1);
+        let (sender, title) = watch::channel(None);
+        let mut prep = Preparation {
+            request: req.clone(),
+            height: 720,
+            started: Instant::now(),
+            title,
+            retry_at: None,
+            retries: 0,
+            task: tokio::spawn(std::future::pending()),
+        };
+        let formats = Arc::new(Formats::new("prepared".to_owned()));
+        cache.insert(req.clone(), Stamp::Profile, formats.clone());
+        sender.send_replace(Some(Ok(formats.title.clone())));
+        assert_eq!(prep.poll_title(Instant::now()).as_deref(), Some("prepared"));
+        assert!(prep.poll_title(Instant::now()).is_none());
+        let stream = timeout(Duration::from_millis(100), prep.take_ready())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stream.is_none());
+        assert!(Arc::ptr_eq(&cache.get(&req).unwrap(), &formats));
+        seed(&cache, req.clone());
+        cache.remove_if_current(&req, &formats);
+        assert!(cache.get(&req).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_preparation_cannot_restart_a_rate_limited_request() {
+        let (sender, title) = watch::channel(None);
+        let prep = Preparation {
+            request: request(1),
+            height: 720,
+            started: Instant::now(),
+            title,
+            retry_at: None,
+            retries: 0,
+            task: tokio::spawn(std::future::pending()),
+        };
+        sender.send_replace(Some(Err(Error::TryLater)));
+        assert!(matches!(prep.take_ready().await, Err(Error::TryLater)));
+    }
+
     #[tokio::test]
     async fn preparation_never_uses_saved_sessions_or_replaces_their_results() {
         let mut req = request(0);
-        req.session = Some(browser::Session::Imported("missing".into()));
+        req.session = Some(browser::Session::Browser {
+            key: "firefox",
+            path: "missing".into(),
+        });
         let cache = Cache::default();
-        cache.insert(req.clone(), Formats::new(String::new()));
-        let result = resolve(req.clone(), 720, cache.clone(), Mode::Prepare).await;
+        seed(&cache, req.clone());
+        let result = resolve(req.clone(), 720, None, cache.clone(), Mode::Prepare, None).await;
         assert!(matches!(result, Err(Error::Unavailable)));
         assert!(cache.get(&req).is_some());
     }
 
     #[tokio::test]
     async fn a_manual_selection_cancels_stalled_background_preparation() {
-        let (_, title) = mpsc::channel();
+        let (_sender, title) = watch::channel(None);
         let (dropped, done) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _guard = dropped;
@@ -764,7 +958,7 @@ mod tests {
             task,
         };
         timeout(Duration::from_secs(3), async {
-            assert!(prep.take_ready().await.is_none());
+            assert!(prep.take_ready().await.unwrap().is_none());
             assert!(done.await.is_err());
         })
         .await
@@ -777,7 +971,7 @@ mod tests {
         let req = request(0);
         let cache = resolver.cache.clone();
         let task = resolver.runtime().unwrap().spawn(std::future::pending());
-        let (sender, title) = mpsc::channel();
+        let (sender, title) = watch::channel(None);
         resolver.next = Some(Preparation {
             request: req.clone(),
             height: 720,
@@ -787,13 +981,13 @@ mod tests {
             retries: 0,
             task,
         });
-        sender.send(Ok("ready".to_owned())).unwrap();
+        sender.send(Some(Ok("ready".to_owned()))).unwrap();
         let title = resolver.prepare_next(&req.watch, 720, None).unwrap();
         assert_eq!(title.as_deref(), Some("ready"));
         assert!(!resolver.pending());
         resolver.invalidate();
         assert!(resolver.next.is_none());
-        cache.insert(req.clone(), Formats::new(String::new()));
+        seed(&cache, req.clone());
         assert!(resolver.cache.get(&req).is_none());
     }
 
@@ -815,7 +1009,7 @@ mod tests {
                 path: temp.path().join("missing"),
             }),
         };
-        let result = resolve(request, 720, Cache::default(), Mode::Play).await;
+        let result = resolve(request, 720, None, Cache::default(), Mode::Play, None).await;
         assert!(matches!(result, Err(Error::Profile)));
         timeout(Duration::from_secs(2), reject)
             .await
@@ -829,15 +1023,17 @@ mod tests {
         let mut req = request(42);
         req.proxy = Some(Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap());
         let cache = Cache::default();
-        cache.insert(req.clone(), Formats::new(String::new()));
+        seed(&cache, req.clone());
         let reject = tokio::spawn(async move {
             let _ = proxy.accept().await.unwrap();
         });
         let result = resolve(
             req.clone(),
             720,
+            None,
             cache.clone(),
             Mode::Recover(Default::default()),
+            None,
         )
         .await;
         assert!(result.is_err());
@@ -859,7 +1055,7 @@ mod tests {
         let mut login = Verified::fixture(browser::Session::Imported("fixture".into()));
         login.proxy = other;
         assert_eq!(
-            resolver.after_login(&request(1).watch, 720, None, login),
+            resolver.after_login(&request(1).watch, 720, None, login, None),
             Err(Error::Proxy)
         );
         assert!(!resolver.pending());
@@ -885,11 +1081,11 @@ mod tests {
         ));
         assert!(resolver.runtime.is_none());
         assert_eq!(
-            resolver.request(video, 720, Some(proxy.clone()), None, Mode::Play),
+            resolver.request(video, 720, None, Some(proxy.clone()), None, Mode::Play),
             Err(Error::Proxy)
         );
         assert_eq!(
-            resolver.request("https://example.com/", 720, None, None, Mode::Play),
+            resolver.request("https://example.com/", 720, None, None, None, Mode::Play),
             Err(Error::InvalidUrl)
         );
         assert!(!resolver.pending());

@@ -56,7 +56,7 @@ fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
 }
 
-fn https(raw: &str) -> Option<Url> {
+pub(super) fn https(raw: &str) -> Option<Url> {
     if raw.len() > 32768 || raw.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
         return None;
     }
@@ -186,7 +186,10 @@ impl Streams {
                     });
                 } else if !combined && mime.starts_with("audio/") {
                     let info = &item["audioTrack"];
-                    let key = info["id"].as_str().unwrap_or_default();
+                    let key = info["id"]
+                        .as_str()
+                        .filter(|s| s.len() <= 100)
+                        .unwrap_or_default();
                     let name = info["displayName"].as_str().unwrap_or_default();
                     let drc = item["isDrc"] == true;
                     let lower = name.to_ascii_lowercase();
@@ -199,7 +202,7 @@ impl Streams {
                         track,
                         id: key.to_owned(),
                         language,
-                        name: name.to_owned(),
+                        name: name.chars().take(100).collect(),
                         default: info["audioIsDefault"].as_bool().unwrap_or(info.is_null()),
                         original: lower.contains("original"),
                         descriptive,
@@ -264,7 +267,7 @@ impl Streams {
     }
 
     /// The stable player's default is English plus the system language, manual before ASR.
-    pub fn preferred_captions(&self, locale: &str) -> Vec<&Caption> {
+    pub fn caption_candidates(&self, locale: &str) -> Vec<&Caption> {
         let base = |s: &str| {
             s.split(['.', '-', '_'])
                 .next()
@@ -281,6 +284,11 @@ impl Streams {
             })
             .collect();
         result.sort_by_key(|c| (c.language.as_str(), c.automatic));
+        result
+    }
+
+    pub fn preferred_captions(&self, locale: &str) -> Vec<&Caption> {
+        let mut result = self.caption_candidates(locale);
         result.dedup_by_key(|c| c.language.as_str());
         result
     }

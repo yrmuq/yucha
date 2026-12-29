@@ -224,7 +224,7 @@ impl App {
                         self.connect();
                     }
                     if let Some((height, paused)) = self.services.video_after_start.take() {
-                        self.resolve_video(height, paused, false);
+                        self.resolve_video(height, paused);
                     }
                 } else {
                     self.services.connect_after_start = false;

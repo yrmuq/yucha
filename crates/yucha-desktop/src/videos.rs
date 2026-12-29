@@ -2,21 +2,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{
-    App, video_url,
-    youtube::{Error, Mode, Resolver, browser::Session},
+    App,
+    playback::Track,
+    video_url,
+    youtube::{CaptionFile, CaptionJob, Error, Mode, Resolver, browser::Session},
 };
 use egui::Context;
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 use syncplay_client::Command;
 
 pub struct Video {
     pub(crate) resolver: Resolver,
     pub height: u16,
     qualities: Vec<u16>,
+    caption: Option<CaptionFile>,
+    caption_job: Option<(String, CaptionJob)>,
     paused: bool,
     switching: bool,
     recovering: bool,
     login_position: Option<f64>,
+    login_audio: Option<String>,
     check_next: Instant,
 }
 
@@ -26,24 +34,31 @@ impl Video {
             resolver: Resolver::new(ctx),
             height: 0,
             qualities: vec![],
+            caption: None,
+            caption_job: None,
             paused: true,
             switching: false,
             recovering: false,
             login_position: None,
+            login_audio: None,
             check_next: Instant::now(),
         }
     }
 
     pub fn invalidate(&mut self) {
+        self.caption_job = None;
         self.resolver.invalidate();
     }
     pub fn clear(&mut self) {
+        self.caption_job = None;
+        self.caption = None;
         self.resolver.cancel();
         self.height = 0;
         self.qualities.clear();
         self.switching = false;
         self.recovering = false;
         self.login_position = None;
+        self.login_audio = None;
     }
 }
 
@@ -82,23 +97,156 @@ impl App {
         }
     }
 
-    pub fn set_quality(&mut self, height: u16) {
-        if self.is_youtube() && self.video.qualities.contains(&height) {
-            self.resolve_video(height, self.player.paused, true);
+    pub fn track_choices(&self) -> Cow<'_, [Track]> {
+        let Some(stream) = self.player.youtube() else {
+            return Cow::Borrowed(&self.player.tracks);
+        };
+        let audio = stream
+            .audio
+            .iter()
+            .enumerate()
+            .map(|(index, language)| Track {
+                id: index as i64 + 1,
+                title: language.label.clone(),
+                subtitle: false,
+                selected: stream.selected == index,
+            });
+        let captions = stream
+            .captions
+            .iter()
+            .enumerate()
+            .map(|(index, caption)| Track {
+                id: index as i64 + 1,
+                title: if caption.automatic {
+                    self.lang.trf(9316, &[&caption.label])
+                } else {
+                    caption.label.clone()
+                },
+                subtitle: true,
+                selected: self
+                    .video
+                    .caption
+                    .as_ref()
+                    .is_some_and(|c| c.key == caption.key),
+            });
+        Cow::Owned(audio.chain(captions).collect())
+    }
+
+    pub fn select_track(&mut self, subtitle: bool, id: Option<i64>) {
+        let Some(stream) = self.player.youtube() else {
+            if let Err(e) = self.player.select(subtitle, id) {
+                self.player_error(e);
+            }
+            return;
+        };
+        let index = id.and_then(|id| usize::try_from(id).ok()?.checked_sub(1));
+        if !subtitle {
+            if let Some(i) = index
+                && i != stream.selected
+                && let Some(language) = stream.audio.get(i)
+            {
+                self.switch_video(stream.height, Some(language.key.clone()));
+            }
+            return;
+        }
+        self.video.caption_job = None;
+        let Some(i) = index else {
+            if self.player.caption(None).is_ok() {
+                self.video.caption = None;
+            } else {
+                self.session.warn(&self.lang, 9108);
+            }
+            return;
+        };
+        let Some(caption) = stream.captions.get(i) else {
+            return;
+        };
+        if self
+            .video
+            .caption
+            .as_ref()
+            .is_some_and(|c| c.key == caption.key)
+        {
+            return;
+        }
+        let Ok(route) = self.services.proxy(false) else {
+            self.session.warn(&self.lang, 9310);
+            return;
+        };
+        match self.video.resolver.caption(caption.clone(), route) {
+            Ok(job) => self.video.caption_job = Some((stream.video_id.clone(), job)),
+            Err(Error::Proxy) => self.session.warn(&self.lang, 9310),
+            Err(_) => self.session.warn(&self.lang, 9317),
         }
     }
 
-    pub fn resolve_video(&mut self, height: u16, paused: bool, switching: bool) {
-        self.video.recovering = false;
-        self.request_video(height, paused, switching);
+    pub fn restore_caption(&mut self) {
+        if let Some(caption) = &self.video.caption
+            && self.player.caption(Some(caption)).is_err()
+        {
+            self.video.caption = None;
+            self.session.warn(&self.lang, 9317);
+        }
     }
 
-    fn request_video(&mut self, height: u16, paused: bool, switching: bool) {
+    fn poll_caption(&mut self) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some((video_id, job)) = &mut self.video.caption_job else {
+            return;
+        };
+        if !self.player.loaded {
+            return;
+        }
+        if self
+            .player
+            .youtube()
+            .is_none_or(|s| s.video_id != *video_id)
+        {
+            self.video.caption_job = None;
+            return;
+        }
+        match job.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(caption)) if self.player.caption(Some(&caption)).is_ok() => {
+                self.video.caption = Some(caption);
+            }
+            _ => self.session.warn(&self.lang, 9317),
+        }
+        self.video.caption_job = None;
+    }
+
+    pub fn set_quality(&mut self, height: u16) {
+        if self.is_youtube() && self.video.qualities.contains(&height) {
+            let audio = self
+                .player
+                .youtube()
+                .filter(|s| s.audio.len() > 1)
+                .and_then(|s| s.audio.get(s.selected))
+                .map(|l| l.key.clone());
+            self.switch_video(height, audio);
+        }
+    }
+
+    fn switch_video(&mut self, height: u16, audio: Option<String>) {
+        self.video.recovering = false;
+        self.request_video(height, self.player.paused, true, audio);
+    }
+
+    pub fn resolve_video(&mut self, height: u16, paused: bool) {
+        self.video.recovering = false;
+        self.request_video(height, paused, false, None);
+    }
+
+    fn request_video(&mut self, height: u16, paused: bool, switching: bool, audio: Option<String>) {
         let Some(item) = self.queue.current() else {
             return;
         };
         if self.services.starting(false) {
-            self.services.video_after_start = Some((height, paused));
+            if switching {
+                self.session.warn(&self.lang, 9310);
+            } else {
+                self.services.video_after_start = Some((height, paused));
+            }
             return;
         }
         let Ok(route) = self.services.proxy(false) else {
@@ -106,6 +254,7 @@ impl App {
             return;
         };
         self.video.login_position = None;
+        self.video.login_audio = None;
         self.video.switching = switching;
         self.video.paused = paused;
         let session = if item.guest_only {
@@ -126,7 +275,7 @@ impl App {
         if let Err(e) = self
             .video
             .resolver
-            .request(&item.path, height, route, session, mode)
+            .request(&item.path, height, audio, route, session, mode)
         {
             self.video_error(e);
         }
@@ -138,16 +287,25 @@ impl App {
         }
         let height = self.quality();
         let proxy = self.services.proxy(false).map_err(|_| Error::Proxy);
-        if let Err(e) =
-            proxy.and_then(|proxy| self.video.resolver.after_login(watch, height, proxy, login))
-        {
+        let audio = self.video.login_audio.take();
+        if let Err(e) = proxy.and_then(|proxy| {
+            self.video
+                .resolver
+                .after_login(watch, height, proxy, login, audio)
+        }) {
             self.video_error(e);
         }
     }
 
+    fn interrupted_video(&self) -> Option<Error> {
+        self.player
+            .youtube_source()?
+            .failure()
+            .or_else(|| self.player.waiting_for_video().then_some(Error::Playback))
+    }
+
     fn resolve_error(&mut self, ctx: &Context, error: Error) {
-        let broken =
-            self.video.recovering && self.player.youtube_source().is_some_and(|s| s.failed());
+        let broken = self.video.recovering && self.interrupted_video().is_some();
         let position = if broken {
             self.player.position.max(0.)
         } else {
@@ -163,7 +321,16 @@ impl App {
         {
             if broken {
                 let (height, paused) = (self.video.height, self.player.paused);
+                let audio = self
+                    .player
+                    .youtube_source()
+                    .filter(|s| s.audio.len() > 1)
+                    .and_then(|s| s.audio.get(s.selected))
+                    .map(|language| language.key.clone());
+                let caption = self.video.caption.take();
                 self.apply(yucha_core::player::Action::Stop);
+                self.video.login_audio = audio;
+                self.video.caption = caption;
                 self.video.height = height;
                 self.video.paused = paused;
             }
@@ -182,7 +349,7 @@ impl App {
     }
 
     fn video_error(&mut self, error: Error) {
-        if self.video.recovering && self.player.youtube_source().is_some_and(|s| s.failed()) {
+        if self.video.recovering && self.interrupted_video().is_some() {
             self.apply(yucha_core::player::Action::Stop);
         }
         if !self.player.loaded {
@@ -191,6 +358,9 @@ impl App {
         let id = match error {
             Error::InvalidUrl => 9301,
             Error::Proxy => 9310,
+            Error::Unavailable | Error::Playback if self.video.switching && self.player.loaded => {
+                9318
+            }
             Error::Unavailable => 9302,
             Error::LoginRequired if self.queue.current().is_some_and(|item| item.guest_only) => {
                 9354
@@ -251,17 +421,22 @@ impl App {
     }
 
     pub fn poll_video(&mut self, ctx: &Context) {
+        self.poll_caption();
         if !self.video_busy() {
             self.prepare_next_video(ctx);
             let Some(stream) = self.player.youtube_source() else {
                 return;
             };
             ctx.request_repaint_after(Duration::from_millis(500));
-            if stream.failed() || self.player.waiting_for_video() {
+            if let Some(error) = self.interrupted_video() {
                 if !self.video.recovering {
                     self.video.recovering = true;
-                    self.request_video(stream.height, self.player.paused, true);
-                } else if let Some(error) = stream.failure() {
+                    let audio = (stream.audio.len() > 1)
+                        .then(|| stream.audio.get(stream.selected))
+                        .flatten()
+                        .map(|lang| lang.key.clone());
+                    self.request_video(stream.height, self.player.paused, true, audio);
+                } else {
                     self.resolve_error(ctx, error);
                 }
             }
@@ -287,6 +462,7 @@ impl App {
                     return;
                 }
                 self.queue.rename_video(&item.path.clone(), &stream.title);
+                self.video.switching = false;
                 self.video.height = stream.height;
                 self.video.qualities = stream.qualities;
                 let mut status = format!("YouTube  ·  {}p", stream.height);

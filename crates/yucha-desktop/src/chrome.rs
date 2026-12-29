@@ -748,14 +748,24 @@ impl App {
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
+        let timeline = bar::Timeline {
+            left: track.left(),
+            right: track.right(),
+            duration,
+            chapters: self
+                .player
+                .youtube()
+                .map_or(&[], |stream| stream.chapters.as_slice()),
+        };
         let mut pos = self.player.position.min(duration);
+        let mut seek = None;
         if duration > 0.
             && (hit.dragged() || hit.clicked() || hit.drag_stopped())
             && let Some(pt) = hit.interact_pointer_pos()
         {
-            pos = f64::from(((pt.x - track.left()) / track.width()).clamp(0., 1.)) * duration;
+            pos = timeline.target(pt.x, hit.clicked(), timeline.seconds(pt.x));
             if hit.clicked() || hit.drag_stopped() {
-                self.local(Action::SeekAbsolute(pos), ui.ctx());
+                seek = Some(pos);
             }
         }
         let y = line.center().y - 2.;
@@ -778,13 +788,12 @@ impl App {
             .hline(track.x_range(), y, Stroke::new(4., c.border));
         ui.painter()
             .hline(track.left()..=x, y, Stroke::new(4., c.accent));
+        timeline.paint(ui.painter(), y, c.surface);
         ui.painter()
             .circle_filled(pos2(x, y), 4.5 + motion::hot(&hit) * 1.5, c.accent);
-        if duration > 0.
-            && let Some(at) = hit.hover_pos()
-        {
-            let fraction = ((at.x - track.left()) / track.width()).clamp(0., 1.);
-            hit.on_hover_text_at_pointer(hint_text(&clock(f64::from(fraction) * duration)));
+        timeline.hint(hit);
+        if let Some(pos) = seek {
+            self.local(Action::SeekAbsolute(pos), ui.ctx());
         }
         back
     }
@@ -801,11 +810,16 @@ impl App {
             audio_count: 0,
             subtitle_count: 0,
         };
-        for track in &self.player.tracks {
-            if track.subtitle {
-                media.subtitle_count += 1;
-            } else {
-                media.audio_count += 1;
+        if let Some(stream) = self.player.youtube() {
+            media.audio_count = stream.audio.len();
+            media.subtitle_count = stream.captions.len();
+        } else {
+            for track in &self.player.tracks {
+                if track.subtitle {
+                    media.subtitle_count += 1;
+                } else {
+                    media.audio_count += 1;
+                }
             }
         }
         let state = bar::State {
@@ -813,6 +827,10 @@ impl App {
             colors: c,
             alpha: self.motion.bar_alpha,
             media,
+            chapters: self
+                .player
+                .youtube()
+                .map_or(&[], |stream| stream.chapters.as_slice()),
             position: self.player.position as u32,
             duration: self.player.duration as u32,
             paused: self.player.paused,
@@ -836,7 +854,7 @@ impl App {
                 if response.complete
                     && let Some(v) = response.seek_to
                 {
-                    self.local(Action::SeekAbsolute(v.into()), ui.ctx());
+                    self.local(Action::SeekAbsolute(v), ui.ctx());
                 }
             }
             Control::None => {}
@@ -946,9 +964,9 @@ impl App {
                             egui::ScrollArea::vertical()
                                 .max_height(ctx.content_rect().height() * 0.5)
                                 .show(ui, |ui| {
+                                    let choices = self.track_choices();
                                     for sub in [false, true] {
-                                        let tracks =
-                                            self.player.tracks.iter().filter(|t| t.subtitle == sub);
+                                        let tracks = choices.iter().filter(|t| t.subtitle == sub);
                                         if tracks.clone().next().is_none() {
                                             continue;
                                         }
@@ -984,9 +1002,7 @@ impl App {
                                     }
                                 });
                             if let Some((sub, id)) = selected {
-                                if let Err(e) = self.player.select(sub, id) {
-                                    self.player_error(e);
-                                }
+                                self.select_track(sub, id);
                                 self.popup = Control::None;
                             }
                         }

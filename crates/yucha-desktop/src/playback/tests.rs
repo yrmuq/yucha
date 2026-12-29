@@ -2,7 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use std::io::Write;
 use std::time::{Duration, Instant};
+
+#[test]
+fn temporary_mpv_duration_gaps_preserve_the_valid_timeline() {
+    let metadata = Duration::from_secs(6815).as_secs_f64();
+    assert_eq!(duration_or(0., metadata), 6815.);
+    assert_eq!(duration_or(6814.75, metadata), 6814.75);
+    for bad in [0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(duration_or(bad, 6814.75), 6814.75);
+        assert_eq!(duration_or(bad, bad), 0.);
+    }
+}
 
 #[test]
 fn files_and_render_bounds() {
@@ -27,13 +39,12 @@ fn playback() {
     let mut player = Player::new(&ctx);
     assert!(player.available());
     player.subtitles(&Appearance::default()).unwrap();
-    player
-        .apply(&Action::Load {
-            path: std::env::var("YUCHA_TEST_VIDEO").unwrap(),
-            paused: true,
-            advance: false,
-        })
-        .unwrap();
+    let load = Action::Load {
+        path: std::env::var("YUCHA_TEST_VIDEO").unwrap(),
+        paused: true,
+        advance: false,
+    };
+    player.apply(&load).unwrap();
     let wait = |player: &mut Player, target: fn(&Player, &[Event]) -> bool| {
         let started = Instant::now();
         let mut seen = Vec::new();
@@ -83,6 +94,39 @@ fn playback() {
     wait(&mut player, |p, _| {
         p.tracks.iter().all(|t| !t.subtitle || !t.selected)
     });
+    let external = |key: &str| {
+        let mut file = tempfile::Builder::new().suffix(".vtt").tempfile().unwrap();
+        writeln!(file, "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{key}\n").unwrap();
+        CaptionFile {
+            key: key.to_owned(),
+            file,
+        }
+    };
+    let first = external("first");
+    let second = external("second");
+    let count = |player: &Player| {
+        track_list(player.client().unwrap())
+            .iter()
+            .filter(|track| track.subtitle)
+            .count()
+    };
+    assert_eq!(player.caption(Some(&first)), Err(Error::Command));
+    set_caption(player.client().unwrap(), Some(&first)).unwrap();
+    assert_eq!(count(&player), 2);
+    player.select(true, None).unwrap();
+    set_caption(player.client().unwrap(), Some(&second)).unwrap();
+    set_caption(player.client().unwrap(), Some(&second)).unwrap();
+    assert_eq!(count(&player), 2);
+    set_caption(player.client().unwrap(), None).unwrap();
+    assert_eq!(count(&player), 1);
+    set_caption(player.client().unwrap(), Some(&first)).unwrap();
+    player.apply(&load).unwrap();
+    assert!(player.frame().is_none());
+    wait(&mut player, |p, seen| {
+        seen.contains(&Event::Loaded) && p.frame().is_some()
+    });
+    assert_eq!(count(&player), 1);
+    assert!(player.duration > 0.);
     player.set_volume(70.).unwrap();
     player.apply(&Action::ToggleMute).unwrap();
     player.apply(&Action::SeekAbsolute(1.)).unwrap();
@@ -137,7 +181,7 @@ fn online() {
         }
         let start = Instant::now();
         resolver
-            .request(&url, quality, None, None, crate::youtube::Mode::Play)
+            .request(&url, quality, None, None, None, crate::youtube::Mode::Play)
             .unwrap();
         let stream = loop {
             if let Some(result) = resolver.poll() {
@@ -156,7 +200,16 @@ fn online() {
             stream.fps,
             start.elapsed()
         );
+        let previous = player.frame().map(TextureHandle::id);
         player.stream(&stream, resume, false).unwrap();
+        if position == 0. {
+            assert_eq!(player.frame().map(TextureHandle::id), previous);
+        } else {
+            assert!(player.frame().is_none());
+        }
+        if stream.duration.is_some_and(|duration| !duration.is_zero()) {
+            assert!(player.duration.is_finite() && player.duration > 0.);
+        }
         let loading = Instant::now();
         loop {
             let mut output = ctx.run_ui(Default::default(), |ui| {
