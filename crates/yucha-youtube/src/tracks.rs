@@ -26,6 +26,10 @@ pub struct Video {
     pub mime: String,
     pub combined: bool,
     pub hdr: bool,
+    /// Relative quality in half steps, with DRC ranked below plain audio.
+    pub quality: i8,
+    /// Source preference for alternatives at the same quality and frame rate.
+    pub source_preference: i8,
 }
 
 pub struct Audio {
@@ -79,8 +83,6 @@ pub(super) fn https(raw: &str) -> Option<Url> {
 impl Track {
     fn parse(item: &Value, duration: Option<u64>) -> Option<Self> {
         if [
-            "signatureCipher",
-            "cipher",
             "drmFamilies",
             "drmTrackType",
             "drmSystems",
@@ -92,10 +94,7 @@ impl Track {
         {
             return None;
         }
-        let url = https(item["url"].as_str()?)?;
-        if !crate::segments::is_media_url(&url) {
-            return None;
-        }
+        let url = crate::locations::media(item)?;
         let itag = u32::try_from(number(&item["itag"])?).ok()?;
         if itag == 0 {
             return None;
@@ -111,14 +110,31 @@ impl Track {
             damaged: number(&item["approxDurationMs"])
                 .filter(|ms| *ms != 0)
                 .zip(duration)
-                .is_some_and(|(ms, s)| ms < s.saturating_mul(500)),
+                .is_some_and(|(ms, s)| ms < (s / 2).saturating_mul(1000)),
         })
     }
 }
 
 fn caption(item: &Value, id: &str) -> Option<Caption> {
-    let url = https(item["baseUrl"].as_str()?)?;
-    let language = item["languageCode"].as_str()?;
+    let base = item["baseUrl"].as_str()?;
+    let url = if base.starts_with("/api/timedtext?") {
+        https(&format!("https://www.youtube.com{base}"))?
+    } else if base.starts_with("//") {
+        https(&format!("https:{base}"))?
+    } else {
+        https(base)?
+    };
+    let automatic = item["kind"] == "asr";
+    let vss_id = item["vssId"]
+        .as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 38);
+    let mut language = match vss_id {
+        Some(id) => id.strip_prefix('.').unwrap_or(id).replace('.', "-"),
+        None => item["languageCode"].as_str()?.to_owned(),
+    };
+    if automatic && language.starts_with("a-") {
+        language.drain(..2);
+    }
     if !matches!(url.host_str()?, "www.youtube.com" | "youtube.com")
         || url.path() != "/api/timedtext"
         || url
@@ -136,16 +152,94 @@ fn caption(item: &Value, id: &str) -> Option<Caption> {
         .pointer("/name/simpleText")
         .or_else(|| item.pointer("/name/runs/0/text"))
         .and_then(Value::as_str)
-        .unwrap_or(language)
-        .chars()
-        .take(100)
-        .collect();
+        .unwrap_or(&language);
+    let name = if automatic {
+        name.strip_suffix(" (auto-generated)").unwrap_or(name)
+    } else {
+        name
+    };
     Some(Caption {
-        language: language.to_owned(),
-        name,
+        name: name.chars().take(100).collect(),
+        language,
         url,
-        automatic: item["kind"] == "asr",
+        automatic,
     })
+}
+
+fn captions(player: &Value, id: &str, clock: &Clock) -> (Vec<Caption>, Option<String>) {
+    let mut tracks = Vec::new();
+    let mut language = None;
+    let mut seen = HashSet::new();
+    if let Some(items) = player
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+    {
+        for item in items.iter().take(256) {
+            let Some(track) = caption(item, id).filter(|c| clock.fresh(&c.url)) else {
+                continue;
+            };
+            // YoutubeIE.set_audio_lang_from_orig_subs_lang only fills unlabeled audio.
+            if language.is_none() && track.automatic && item["isTranslatable"] == true {
+                language = Some(track.language.clone());
+            }
+            if seen.insert((track.language.clone(), track.automatic, track.url.clone())) {
+                tracks.push(track);
+            }
+        }
+    }
+    (tracks, language)
+}
+
+// The extractor scores DRC half a quality level lower. Keep scores in half steps.
+fn quality(item: &Value, itag: u32) -> i8 {
+    let mut quality = item["quality"].as_str().unwrap_or_default();
+    if itag == 17 {
+        quality = "tiny";
+    } else if matches!(quality, "" | "tiny") {
+        quality = item["audioQuality"].as_str().unwrap_or(quality);
+    }
+    const LEVELS: [&str; 14] = [
+        "tiny",
+        "audio_quality_ultralow",
+        "audio_quality_low",
+        "audio_quality_medium",
+        "audio_quality_high",
+        "small",
+        "medium",
+        "large",
+        "hd720",
+        "hd1080",
+        "hd1440",
+        "hd2160",
+        "hd2880",
+        "highres",
+    ];
+    let rank = LEVELS
+        .iter()
+        .position(|q| quality.eq_ignore_ascii_case(q))
+        .map_or(-1, |i| i as i8);
+    rank * 2 - i8::from(item["isDrc"] == true)
+}
+
+fn source_preference(item: &Value, itag: u32) -> i8 {
+    let premium = item["qualityLabel"]
+        .as_str()
+        .is_some_and(|s| s.contains("Premium"));
+    (if itag == 22 { -5 } else { -1 }) + if premium { 100 } else { 0 }
+}
+
+fn has_audio_codec(mime: &str) -> bool {
+    mime.split(';')
+        .skip(1)
+        .filter_map(|s| s.trim().split_once('='))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("codecs"))
+        .flat_map(|(_, v)| v.trim().trim_matches('"').split(','))
+        .any(|codec| {
+            matches!(
+                codec.trim().split('.').next(),
+                Some("mp4a" | "opus" | "vorbis" | "ac-3" | "ec-3" | "ac-4" | "flac" | "dtsc")
+            )
+        })
 }
 
 impl Streams {
@@ -198,9 +292,14 @@ impl Streams {
             .as_str()
             .and_then(|raw| crate::segments::manifest_url(raw, false))
             .filter(|url| clock.fresh(url));
-        let duration = player
-            .pointer("/videoDetails/lengthSeconds")
-            .and_then(number);
+        let duration = [
+            "/videoDetails/lengthSeconds",
+            "/microformat/playerMicroformatRenderer/lengthSeconds",
+        ]
+        .into_iter()
+        .filter_map(|path| number(player.pointer(path)?))
+        .find(|&n| n > 0);
+        let (captions, original_language) = captions(player, id, &clock);
         let mut video = Vec::new();
         let mut audio = Vec::new();
         for (field, combined) in [("adaptiveFormats", false), ("formats", true)] {
@@ -208,6 +307,10 @@ impl Streams {
                 continue;
             };
             for item in items.iter().take(512) {
+                // On-the-fly streams are fragment sequences and cannot be opened as files.
+                if item["type"] == "FORMAT_STREAM_TYPE_OTF" {
+                    continue;
+                }
                 let Some(mime) = item["mimeType"].as_str() else {
                     continue;
                 };
@@ -217,6 +320,13 @@ impl Streams {
                 if !clock.fresh(&track.url) {
                     continue;
                 }
+                let quality = quality(item, track.itag);
+                let info = &item["audioTrack"];
+                let key = info["id"]
+                    .as_str()
+                    .filter(|s| s.len() <= 100)
+                    .unwrap_or_default();
+                let drc = item["isDrc"] == true;
                 if mime.starts_with("video/") {
                     let Some(height) = number(&item["height"]).filter(|v| (1..=16384).contains(v))
                     else {
@@ -224,6 +334,7 @@ impl Streams {
                     };
                     let fps = number(&item["fps"])
                         .and_then(|v| u16::try_from(v).ok())
+                        .filter(|&v| v > 1)
                         .unwrap_or_default();
                     let hdr = matches!(
                         item.pointer("/colorInfo/transferCharacteristics")
@@ -233,98 +344,117 @@ impl Streams {
                                 | "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67"
                         )
                     );
-                    video.push(Video {
-                        track,
-                        height: height as u16,
-                        fps,
-                        mime: mime.to_owned(),
-                        combined,
-                        hdr,
-                    });
-                } else if !combined && mime.starts_with("audio/") {
-                    let info = &item["audioTrack"];
-                    let key = info["id"]
-                        .as_str()
-                        .filter(|s| s.len() <= 100)
-                        .unwrap_or_default();
+                    let combined = combined || has_audio_codec(mime);
+                    video.push((
+                        key,
+                        drc,
+                        Video {
+                            quality,
+                            source_preference: source_preference(item, track.itag),
+                            track,
+                            height: height as u16,
+                            fps,
+                            mime: mime.to_owned(),
+                            combined,
+                            hdr,
+                        },
+                    ));
+                } else if mime.starts_with("audio/") {
                     let name = info["displayName"].as_str().unwrap_or_default();
-                    let drc = item["isDrc"] == true;
                     let lower = name.to_ascii_lowercase();
                     let descriptive = lower.contains("descriptive");
                     let mut language = key.split('.').next().unwrap_or_default().to_owned();
                     if descriptive {
-                        language.push_str("-desc");
+                        if !language.is_empty() {
+                            language.push('-');
+                        }
+                        language.push_str("desc");
+                    } else if language.is_empty()
+                        && let Some(original) = &original_language
+                    {
+                        language.clone_from(original);
                     }
-                    audio.push(Audio {
-                        track,
-                        id: key.to_owned(),
-                        language,
-                        name: name.chars().take(100).collect(),
-                        default: info["audioIsDefault"].as_bool().unwrap_or(info.is_null()),
-                        original: lower.contains("original"),
-                        descriptive,
-                        channels: number(&item["audioChannels"]).unwrap_or_default(),
-                        sample_rate: number(&item["audioSampleRate"]).unwrap_or_default(),
-                        drc,
-                    });
+                    audio.push((
+                        quality,
+                        Audio {
+                            track,
+                            id: key.to_owned(),
+                            language,
+                            name: name.chars().take(100).collect(),
+                            default: info["audioIsDefault"] == true,
+                            original: !descriptive && lower.contains("original"),
+                            descriptive,
+                            channels: number(&item["audioChannels"]).unwrap_or_default(),
+                            sample_rate: number(&item["audioSampleRate"]).unwrap_or_default(),
+                            drc,
+                        },
+                    ));
                 }
             }
         }
         if hls.is_none()
             && dash.is_empty()
-            && !video.iter().any(|v| v.combined || !audio.is_empty())
+            && !video.iter().any(|(.., v)| v.combined || !audio.is_empty())
         {
             return Err(Error::NoDirectStreams);
         }
-        audio.sort_by_key(|a| {
+        audio.sort_by_key(|(quality, a)| {
             Reverse((
                 !a.track.damaged,
                 !a.descriptive,
                 a.original,
                 a.default,
-                a.track.bitrate,
+                *quality,
                 a.channels,
+                a.track.bitrate,
                 a.sample_rate,
-                !a.drc,
             ))
         });
         // Rank before deduplication so a truncated copy cannot hide the full encoding.
         let mut languages = HashSet::new();
         let mut audio_formats = HashSet::new();
-        audio.retain(|a| {
-            if !a.track.damaged {
-                languages.insert(a.language.clone());
-            } else if languages.contains(&a.language) {
-                return false;
-            }
-            audio_formats.insert((a.track.itag, a.id.clone(), a.drc))
-        });
-        video.sort_by_key(|v| Reverse((!v.track.damaged, v.height, v.fps, v.track.bitrate)));
-        // The player applies its quality cap before deciding whether it needs a short fallback.
-        let mut video_formats = HashSet::new();
-        video.retain(|v| {
-            video_formats.insert((
-                v.track.itag,
+        let audio: Vec<_> = audio
+            .into_iter()
+            .map(|(_, a)| a)
+            .filter(|a| {
+                if !a.track.damaged {
+                    languages.insert(a.language.clone());
+                } else if languages.contains(&a.language) {
+                    return false;
+                }
+                audio_formats.insert((a.track.itag, a.id.clone(), a.drc))
+            })
+            .collect();
+        video.sort_by_key(|(_, _, v)| {
+            Reverse((
+                !v.track.damaged,
+                v.track.itag != 17,
                 v.height,
+                v.quality,
                 v.fps,
-                v.combined,
-                v.hdr,
-                v.mime.clone(),
+                v.source_preference,
+                v.track.bitrate,
             ))
         });
-        let mut captions = Vec::new();
-        if let Some(items) = player
-            .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
-            .and_then(Value::as_array)
-        {
-            captions.extend(
-                items
-                    .iter()
-                    .take(256)
-                    .filter_map(|item| caption(item, id))
-                    .filter(|track| clock.fresh(&track.url)),
-            );
-        }
+        // The player applies its quality cap before deciding whether it needs a short fallback.
+        let mut video_formats = HashSet::new();
+        let video: Vec<_> = video
+            .into_iter()
+            .filter_map(|(key, drc, v)| {
+                video_formats
+                    .insert((
+                        v.track.itag,
+                        key,
+                        drc,
+                        v.height,
+                        v.fps,
+                        v.combined,
+                        v.hdr,
+                        v.mime.clone(),
+                    ))
+                    .then_some(v)
+            })
+            .collect();
         let dash_url = data["dashManifestUrl"]
             .as_str()
             .and_then(|raw| crate::segments::manifest_url(raw, true))
@@ -495,6 +625,99 @@ mod tests {
         assert_eq!(result.video.len(), 2);
         assert!(result.video.iter().any(|v| v.combined));
     }
+    #[test]
+    fn player_metadata_sorts_audio_quality_and_keeps_drc_as_an_alternative() {
+        let mut data = stream();
+        let audio = |itag, quality, bitrate, drc| {
+            json!({
+                "url":"https://cdn.googlevideo.com/videoplayback",
+                "mimeType":"audio/webm","quality":"tiny","audioQuality":quality,
+                "itag":itag,"bitrate":bitrate,"isDrc":drc
+            })
+        };
+        let formats = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        formats.truncate(1);
+        formats.extend([
+            audio(249, "AUDIO_QUALITY_LOW", 98000, false),
+            audio(250, "AUDIO_QUALITY_MEDIUM", 150000, true),
+            audio(250, "AUDIO_QUALITY_MEDIUM", 90000, false),
+            audio(250, "AUDIO_QUALITY_MEDIUM", 90000, false),
+        ]);
+        let parsed = Streams::parse(&data, ID).unwrap();
+        assert_eq!(parsed.audio.len(), 3);
+        assert_eq!(parsed.audio[0].track.itag, 250);
+        assert!(!parsed.audio[0].drc);
+        assert!(parsed.audio[1].drc);
+        assert_eq!(parsed.audio[2].track.itag, 249);
+    }
+
+    #[test]
+    fn codec_roles_and_duration_are_independent_of_the_format_list() {
+        let mut data = stream();
+        data["videoDetails"]["lengthSeconds"] = json!("0");
+        data["microformat"] = json!({"playerMicroformatRenderer":{"lengthSeconds":"101"}});
+        let formats = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        formats.truncate(1);
+        formats[0]["fps"] = json!(1);
+        formats[0]["approxDurationMs"] = json!("50100");
+        formats[0]["mimeType"] = json!("video/mp4; codecs=\"avc1.4d401f, mp4a.40.2\"");
+        let mut partial = formats[0].clone();
+        partial["height"] = json!(720);
+        partial["itag"] = json!(22);
+        partial["approxDurationMs"] = json!("49000");
+        formats.push(partial);
+        let mut otf = formats[0].clone();
+        otf["itag"] = json!(264);
+        otf["type"] = json!("FORMAT_STREAM_TYPE_OTF");
+        formats.push(otf);
+        let parsed = Streams::parse(&data, ID).unwrap();
+        assert_eq!(parsed.video.len(), 2);
+        assert!(parsed.video[0].combined);
+        assert!(parsed.audio.is_empty());
+        assert_eq!(parsed.video[0].fps, 0);
+        assert!(!parsed.video[0].track.damaged);
+        assert!(parsed.video[1].track.damaged);
+        data["streamingData"]["adaptiveFormats"][0]["mimeType"] =
+            json!("video/mp4; codecs=\"avc1.4d401f\"");
+        data["streamingData"]["formats"] = json!([{
+            "url":"https://cdn.googlevideo.com/videoplayback","itag":140,"mimeType":"audio/mp4"
+        }]);
+        let parsed = Streams::parse(&data, ID).unwrap();
+        assert!(!parsed.video[0].combined);
+        assert_eq!(parsed.audio.len(), 1);
+    }
+
+    #[test]
+    fn original_captions_identify_unlabeled_audio_without_replacing_known_languages() {
+        let mut data = stream();
+        data["streamingData"]["adaptiveFormats"][1]["audioTrack"] = Value::Null;
+        let caption = json!({
+            "vssId":"a.en.US", "kind":"asr", "isTranslatable":true,
+            "baseUrl":"/api/timedtext?v=abcdefghijk&lang=en-US",
+            "name":{"runs":[{"text":"English (auto-generated)"}]}
+        });
+        data["captions"] = json!({"playerCaptionsTracklistRenderer":{"captionTracks":[
+            caption,caption,
+            {"baseUrl":"//www.youtube.com/api/timedtext?v=abcdefghijk&lang=ru","vssId":".ru.1"},
+            {"baseUrl":"//example.invalid/api/timedtext?v=abcdefghijk","vssId":".ru.2"}
+        ]}});
+        let streams = Streams::parse(&data, ID).unwrap();
+        assert_eq!(streams.captions.len(), 2);
+        assert_eq!(streams.captions[0].language, "en-US");
+        assert_eq!(streams.captions[0].name, "English");
+        assert_eq!(streams.captions[1].language, "ru-1");
+        assert_eq!(streams.audio[0].language, "ru");
+        assert_eq!(streams.audio[1].language, "en-US");
+        assert_eq!(
+            streams.captions[0].url.as_str(),
+            "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en-US"
+        );
+    }
+
     #[test]
     fn stable_subtitle_preferences_and_origin_checks() {
         let mut value = stream();

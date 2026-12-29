@@ -4820,6 +4820,7 @@ dependencies = [
  "roxmltree",
  "rquickjs",
  "serde_json",
+ "sha1",
  "tokio",
  "url",
  "yucha-media",

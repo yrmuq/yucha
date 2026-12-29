@@ -25,6 +25,8 @@ struct Video {
     height: u16,
     fps: u16,
     codec: u8,
+    quality: i8,
+    source_preference: i8,
     muxed: bool,
     damaged: bool,
 }
@@ -110,6 +112,12 @@ impl Formats {
             height,
             fps,
             codec: codec + 4 * u8::from(!hdr),
+            quality: if video.track.itag == 17 {
+                i8::MIN
+            } else {
+                video.quality
+            },
+            source_preference: video.source_preference,
             muxed,
             damaged: video.track.damaged,
         });
@@ -172,7 +180,7 @@ impl Formats {
                 v.muxed,
                 std::cmp::Reverse(v.height),
                 avoid,
-                std::cmp::Reverse((v.fps, v.codec)),
+                std::cmp::Reverse((v.quality, v.fps, v.source_preference, v.codec)),
             )
         });
         videos
@@ -186,6 +194,8 @@ impl Formats {
             height: 720,
             fps: 30,
             codec: 1,
+            quality: 0,
+            source_preference: -1,
             muxed: false,
             damaged: false,
         });
@@ -541,6 +551,38 @@ mod tests {
         assert!(formats.pick(240).is_err());
         assert_eq!(formats.ranked(1080, &Mode::Switch, None)[0].height, 1080);
         assert!(formats.ranked(480, &Mode::Switch, None).is_empty());
+    }
+
+    #[test]
+    fn extractor_priorities_survive_desktop_codec_selection_and_quality_caps() {
+        let mut premium = video(720, 30, "vp9");
+        premium["itag"] = json!(616);
+        premium["qualityLabel"] = json!("720p Premium");
+        let mut drc = video(720, 60, "avc1");
+        drc["isDrc"] = json!(true);
+        let mut damaged = premium.clone();
+        damaged["itag"] = json!(235);
+        damaged["fps"] = json!(60);
+        damaged["approxDurationMs"] = json!("1000");
+        let data = player(
+            vec![],
+            vec![
+                video(720, 30, "avc1"),
+                drc,
+                premium,
+                damaged,
+                video(1080, 60, "avc1"),
+                audio(),
+            ],
+        );
+        let choices = formats(&data).unwrap();
+        assert_eq!(choices.pick(1080).unwrap().height, 1080);
+        let preferred = choices.pick(720).unwrap();
+        assert_eq!(
+            (preferred.height, preferred.fps, preferred.codec),
+            (720, 30, 5)
+        );
+        assert_eq!(choices.ranked(720, &Mode::Switch, None).len(), 3);
     }
 
     #[test]

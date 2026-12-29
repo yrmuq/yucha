@@ -3,6 +3,9 @@
 
 //! Public watch metadata and chapter sources from yt-dlp 2026.12.12.
 
+mod head;
+pub(super) use head::supplement_page;
+
 use serde_json::Value;
 use url::Url;
 
@@ -38,21 +41,47 @@ fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-fn text(value: &Value) -> Option<String> {
-    let plain = value
-        .as_str()
-        .or_else(|| value["simpleText"].as_str())
-        .or_else(|| value["content"].as_str());
-    let raw: String = match plain {
-        Some(s) => s.chars().take(400).collect(),
-        None => items(&value["runs"])
-            .filter_map(|run| run["text"].as_str())
-            .flat_map(str::chars)
-            .take(400)
-            .collect(),
+fn rich(value: &Value, limit: usize) -> Option<String> {
+    let plain = [value, &value["simpleText"], &value["content"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|s| !s.trim().is_empty());
+    let raw = match plain {
+        Some(s) => s.chars().take(limit).collect::<String>(),
+        None => items(if value.is_array() {
+            value
+        } else {
+            &value["runs"]
+        })
+        .filter_map(|run| run["text"].as_str())
+        .flat_map(str::chars)
+        .take(limit)
+        .collect(),
     };
-    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!clean.is_empty()).then_some(clean)
+    (!raw.trim().is_empty()).then_some(raw)
+}
+
+fn text(value: &Value) -> Option<String> {
+    Some(
+        rich(value, 400)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn channel(id: &str) -> bool {
+    id.starts_with("UC") && identifier(id, 24)
+}
+
+fn first_collaborator(owner: &Value) -> Option<String> {
+    items(&owner["attributedTitle"]["commandRuns"]).find_map(|run| {
+        let list = run.pointer(concat!(
+            "/onTap/innertubeCommand/showDialogCommand/panelLoadingStrategy",
+            "/inlineContent/dialogViewModel/customContent/listViewModel/listItems"
+        ))?;
+        items(list).find_map(|row| text(&row["listItemViewModel"]["title"]))
+    })
 }
 
 fn identifier(value: &str, len: usize) -> bool {
@@ -63,6 +92,13 @@ fn identifier(value: &str, len: usize) -> bool {
 }
 
 impl VideoDetails {
+    fn duration(details: &Value, micro: &Value) -> Option<u64> {
+        [details, micro]
+            .into_iter()
+            .filter_map(|d| number(&d["lengthSeconds"]))
+            .find(|&n| n > 0 && n <= u64::MAX / 1000)
+    }
+
     /// Metadata does not establish playability or authorization.
     pub fn parse(player: &Value, initial_data: Option<&Value>) -> Option<Self> {
         let details = &player["videoDetails"];
@@ -78,20 +114,15 @@ impl VideoDetails {
         let title = text(&details["title"])
             .or_else(|| text(&micro["title"]))
             .or_else(|| {
-                panels(data).find_map(|p| {
-                    items(&p["structuredDescriptionContentRenderer"]["items"])
-                        .find_map(|i| text(&i["videoDescriptionHeaderRenderer"]["title"]))
-                })
+                description_items(data)
+                    .find_map(|i| text(&i["videoDescriptionHeaderRenderer"]["title"]))
             })
             .or_else(|| {
                 text(&overlay["videoDetails"]["playerOverlayVideoDetailsRenderer"]["title"])
             })
             .or_else(|| items(contents).find_map(|i| text(&i["videoPrimaryInfoRenderer"]["title"])))
             .unwrap_or_default();
-        let duration = [details, micro]
-            .into_iter()
-            .filter_map(|d| number(&d["lengthSeconds"]))
-            .find(|&n| n > 0);
+        let duration = Self::duration(details, micro);
         let channel_id = [
             &details["channelId"],
             &micro["externalChannelId"],
@@ -99,25 +130,25 @@ impl VideoDetails {
         ]
         .into_iter()
         .filter_map(Value::as_str)
-        .find(|s| s.starts_with("UC") && identifier(s, 24))
+        .find(|s| channel(s))
         .map(str::to_owned);
         let channel_name = text(&owner["title"])
+            .or_else(|| first_collaborator(owner))
             .or_else(|| text(&details["author"]))
             .or_else(|| text(&micro["ownerChannelName"]));
-        let description = details["shortDescription"]
-            .as_str()
-            .or_else(|| micro["description"]["simpleText"].as_str())
-            .unwrap_or_default();
         let chapters = duration
-            .and_then(|n| n.checked_mul(1000))
-            .map(|end| chapters(overlay, data, description, end))
+            .map(|n| chapters(overlay, data, n * 1000, details, micro))
             .unwrap_or_default();
-        let mut thumbnails = Vec::new();
+        let mut thumbnails: Vec<Thumbnail> = Vec::new();
         for source in [details, micro] {
             for item in items(&source["thumbnail"]["thumbnails"]).take(32) {
-                if let Some(thumb) = thumbnail(item, id)
-                    && !thumbnails.iter().any(|t: &Thumbnail| t.url == thumb.url)
-                {
+                let Some(thumb) = thumbnail(item, id) else {
+                    continue;
+                };
+                if let Some(previous) = thumbnails.iter_mut().find(|t| t.url == thumb.url) {
+                    previous.width = previous.width.or(thumb.width);
+                    previous.height = previous.height.or(thumb.height);
+                } else {
                     thumbnails.push(thumb);
                 }
             }
@@ -139,7 +170,7 @@ impl VideoDetails {
 
 fn thumbnail(item: &Value, id: &str) -> Option<Thumbnail> {
     let raw = item["url"].as_str().filter(|s| s.len() <= 4096)?;
-    let url = Url::parse(raw).ok()?;
+    let mut url = Url::parse(raw).ok()?;
     let host = url.host_str()?;
     let mut path = url.path_segments()?;
     if url.scheme() != "https"
@@ -153,6 +184,10 @@ fn thumbnail(item: &Value, id: &str) -> Option<Thumbnail> {
     {
         return None;
     }
+    // YouTube sometimes attaches invalid resize parameters to maxresdefault.
+    if url.path().contains("/maxresdefault.") {
+        url.set_query(None);
+    }
     let size = |name: &str| u32::try_from(number(&item[name])?).ok().filter(|n| *n > 0);
     Some(Thumbnail {
         url: url.into(),
@@ -165,6 +200,10 @@ fn panels(data: &Value) -> impl Iterator<Item = &Value> {
     items(&data["engagementPanels"])
         .take(32)
         .filter_map(|p| p.pointer("/engagementPanelSectionListRenderer/content"))
+}
+
+fn description_items(data: &Value) -> impl Iterator<Item = &Value> {
+    panels(data).flat_map(|p| items(&p["structuredDescriptionContentRenderer"]["items"]))
 }
 
 fn clock_ms(value: &str) -> Option<u64> {
@@ -193,7 +232,13 @@ fn clock_ms(value: &str) -> Option<u64> {
         .checked_mul(1000)
 }
 
-fn chapters(overlay: &Value, data: &Value, description: &str, end: u64) -> Vec<Chapter> {
+fn chapters(
+    overlay: &Value,
+    data: &Value,
+    end: u64,
+    details: &Value,
+    micro: &Value,
+) -> Vec<Chapter> {
     let mut chapters = Vec::new();
     let bar = &overlay["decoratedPlayerBarRenderer"]["decoratedPlayerBarRenderer"]["playerBar"]["chapteredPlayerBarRenderer"];
     for item in items(&bar["chapters"]) {
@@ -201,11 +246,14 @@ fn chapters(overlay: &Value, data: &Value, description: &str, end: u64) -> Vec<C
         if let (Some(start_ms), Some(title)) = (
             number(&entry["timeRangeStartMillis"]),
             text(&entry["title"]),
-        ) {
+        ) && start_ms < end
+            && chapters
+                .last()
+                .is_none_or(|last: &Chapter| last.start_ms < start_ms)
+        {
             chapters.push(Chapter { start_ms, title });
         }
     }
-    chapters.retain(|c| c.start_ms < end);
     for panel in panels(data) {
         if !chapters.is_empty() {
             break;
@@ -214,39 +262,61 @@ fn chapters(overlay: &Value, data: &Value, description: &str, end: u64) -> Vec<C
             let entry = &item["macroMarkersListItemRenderer"];
             if let Some(start_ms) = text(&entry["timeDescription"]).and_then(|s| clock_ms(&s))
                 && start_ms < end
+                && chapters.last().is_none_or(|last| last.start_ms < start_ms)
                 && let Some(title) = text(&entry["title"])
             {
                 chapters.push(Chapter { start_ms, title });
             }
         }
     }
-    if chapters.is_empty() {
-        for line in description.lines().take(512) {
-            let line = line.trim();
-            let pair = line
-                .split_once(char::is_whitespace)
-                .and_then(|(stamp, title)| Some((clock_ms(stamp)?, title)))
-                .or_else(|| {
-                    let (title, stamp) = line.rsplit_once(char::is_whitespace)?;
-                    Some((clock_ms(stamp)?, title))
-                });
-            if let Some((start_ms, title)) = pair
-                && start_ms < end
-            {
-                let title: String = title
-                    .trim_matches([' ', '\t', '-', '–', '—', '|'])
-                    .chars()
-                    .take(400)
-                    .collect();
-                if !title.is_empty() {
-                    chapters.push(Chapter { start_ms, title });
-                }
+    if !chapters.is_empty() {
+        return chapters;
+    }
+    // A deliberately empty original description takes precedence.
+    if let Some(raw) = details["shortDescription"].as_str() {
+        return description_chapters(raw, end);
+    }
+    let description = rich(&micro["description"], 65536).or_else(|| {
+        description_items(data).find_map(|i| {
+            let body = &i["expandableVideoDescriptionBodyRenderer"];
+            rich(&body["attributedDescriptionBodyText"], 65536)
+        })
+    });
+    description_chapters(description.as_deref().unwrap_or_default(), end)
+}
+
+fn description_chapters(description: &str, end: u64) -> Vec<Chapter> {
+    let mut chapters = Vec::new();
+    for line in description.lines().take(512) {
+        let line = line.trim();
+        let pair = line
+            .split_once(char::is_whitespace)
+            .and_then(|(stamp, title)| {
+                Some((
+                    clock_ms(stamp.trim_end_matches(separator))?,
+                    title.trim_start_matches(separator),
+                ))
+            })
+            .or_else(|| {
+                let (title, stamp) = line.rsplit_once(char::is_whitespace)?;
+                Some((clock_ms(stamp)?, title.trim_end_matches(separator)))
+            });
+        if let Some((start_ms, title)) = pair
+            && start_ms < end
+        {
+            let title: String = title.chars().take(400).collect();
+            if !title.is_empty() {
+                chapters.push(Chapter { start_ms, title });
             }
         }
     }
     chapters.sort_by_key(|c| c.start_ms);
     chapters.dedup_by_key(|c| c.start_ms);
     chapters
+}
+
+fn separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | ':' | '.' | '•' | ')')
 }
 
 #[cfg(test)]
@@ -306,6 +376,65 @@ mod tests {
             ]
         );
         assert!(clock_ms("18446744073709551615:00:00").is_none());
+    }
+
+    #[test]
+    fn structured_description_fills_missing_title_and_chapters() {
+        let data = json!({"engagementPanels":[{"engagementPanelSectionListRenderer":{"content":
+          {"structuredDescriptionContentRenderer":{"items":[
+            {"videoDescriptionHeaderRenderer":{"title":[{"text":"Part "},{"text":"two"}]}},
+            {"expandableVideoDescriptionBodyRenderer":{"attributedDescriptionBodyText":{
+               "content":"0:00: Intro!\n1:07 — Part two (live)\n7:00 Outside"}}}
+          ]}}
+        }}]});
+        let mut player = json!({"videoDetails":{"videoId":"abcdefghijk","lengthSeconds":120}});
+        let info = VideoDetails::parse(&player, Some(&data)).unwrap();
+        assert_eq!(info.title, "Part two");
+        assert_eq!(
+            info.chapters,
+            [
+                Chapter {
+                    start_ms: 0,
+                    title: "Intro!".into()
+                },
+                Chapter {
+                    start_ms: 67000,
+                    title: "Part two (live)".into()
+                },
+            ]
+        );
+        player["microformat"] = json!({"playerMicroformatRenderer":{"description":{
+            "simpleText":"", "runs":[{"text":"0:00 First\n"},{"text":"0:33 Second"}]
+        }}});
+        let info = VideoDetails::parse(&player, Some(&data)).unwrap();
+        assert_eq!(info.chapters[1].start_ms, 33000);
+        player["videoDetails"]["shortDescription"] = json!("");
+        assert!(
+            VideoDetails::parse(&player, Some(&data))
+                .unwrap()
+                .chapters
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn malformed_structured_chapters_cannot_reorder_the_timeline() {
+        let marker = |time| {
+            json!({"macroMarkersListItemRenderer":{
+                "timeDescription":{"runs":[{"text":time}]},"title":"Title"
+            }})
+        };
+        let data = json!({"engagementPanels":[{"engagementPanelSectionListRenderer":{"content":
+            {"macroMarkersListRenderer":{"contents":[marker("1:00"),marker("0:40"),marker("1:10")]}}
+        }}]});
+        let info = VideoDetails::parse(&player(), Some(&data)).unwrap();
+        assert_eq!(
+            info.chapters
+                .iter()
+                .map(|chapter| chapter.start_ms)
+                .collect::<Vec<_>>(),
+            [60000, 70000]
+        );
     }
 
     #[test]

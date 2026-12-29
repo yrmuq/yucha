@@ -53,7 +53,9 @@ pub(super) fn watch(page: &str, id: &str) -> Result<Value, Error> {
             result = Some(response);
         }
     }
-    result.ok_or(Error::InvalidData)
+    let mut player = result.ok_or(Error::InvalidData)?;
+    crate::metadata::supplement_page(&mut player, page);
+    Ok(player)
 }
 
 fn append(target: &mut Value, extra: &mut Value, limit: usize) {

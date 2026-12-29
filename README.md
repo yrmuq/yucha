@@ -80,7 +80,7 @@ With the built-in proxy off, YouTube and update checks use the first available m
 
 If YouTube asks for sign-in or refuses the video or audio, choose a profile or file and click `Import`. After verification Yucha retries the selected video once. If playback had already started, Yucha requests the last position and selected audio language and keeps the pause state and subtitles. `Open in browser` links to the same point on YouTube. Cancelling leaves the video in the playlist.
 
-After you import a profile or file, Yucha uses that session first for videos you add or select yourself. It checks the session on the watch page. If the saved profile is missing or expired, Yucha can still open public videos as a guest. Preparing the next video and automatically opening links from the room always happen anonymously. Select a shared video yourself in the playlist to use your saved session.
+After you import a profile or file, Yucha uses that session first for videos you add or select yourself. It checks the session on the watch page, then requests available formats for your selected account and channel. Account credentials stay on YouTube. Media servers receive only the stream requests. If the saved profile is missing or expired, Yucha can still open public videos as a guest. Preparing the next video and automatically opening links from the room always happen anonymously. Select a shared video yourself in the playlist to use your saved session.
 
 - Choose an accessible Firefox, Chrome, Chromium, Brave or Edge profile. Yucha also looks for portable profiles beside browser AppImages without launching the browser. Chrome and related browsers may need access to the desktop keyring.
 - For Opera, Vivaldi or a profile Yucha cannot read, use `Choose cookies.txt…` and select your own YouTube cookies file in Netscape format. This also works when the Flatpak sandbox hides your browser profile. Keep the file private and accessible to Yucha.
@@ -150,7 +150,7 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | `libmpv` | [mpv-player/mpv](https://github.com/mpv-player/mpv) | `GPL-2.0-or-later` | Copied from the build machine. `third_party/mpv` is not built or shipped. |
 | `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` and upstream component notices | Protocol reference and preserved source snapshot. |
 | `egui` and `eframe` | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Native window and interface. |
-| `yt-dlp` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube) | `Unlicense` | Source for the partial Rust port of YouTube extraction. |
+| `yt-dlp` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube) | `Unlicense` | Source for the Rust port of YouTube player requests, account selection, metadata and format ranking. Some links that require player JavaScript remain unsupported. |
 | `roxmltree` 0.21.3 | [RazrFalcon/roxmltree](https://github.com/RazrFalcon/roxmltree) | `MIT OR Apache-2.0` | Reads static DASH manifests. |
 | `QuickJS-NG` | [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs) | `MIT` | Runs the bundled page reader through rquickjs. |
 | `cookie-scoop` 0.3.0 | [jimmystridh/cookie-scoop](https://github.com/jimmystridh/cookie-scoop) | `MIT` | Reads YouTube cookies from the browser profile you select. |

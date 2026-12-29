@@ -4,17 +4,25 @@
 //! Native YouTube player requests. A session is bound to the YouTube origin,
 //! independent of the client that fetches the resulting media.
 
-use crate::{Error, MAX_PAGE, VideoInfo, login, responses};
+#[cfg(test)]
+use crate::innertube::PLAYER;
+use crate::{
+    Error, MAX_PAGE, VideoInfo,
+    innertube::{self, Profile},
+    login, player_version, responses,
+};
 use reqwest::{
     Client, ClientBuilder, Request, StatusCode,
     header::{COOKIE, HeaderValue, USER_AGENT},
     redirect::Policy,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::time::Duration;
 
 const HOME: &str = "https://www.youtube.com/";
-const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+
 pub const AGENT: &str = concat!("yucha/", env!("CARGO_PKG_VERSION"));
 const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const MAX_PLAYER: usize = 4 * 1024 * 1024;
@@ -90,14 +98,96 @@ fn session_header(cookies: String) -> Result<HeaderValue, ClientError> {
 pub struct YoutubeClient {
     http: Client,
     session: Option<HeaderValue>,
+    versions: player_version::Versions,
     #[cfg(test)]
     responses: Option<std::sync::Arc<std::sync::Mutex<tests::Script>>>,
 }
 
-struct WebRequest {
-    version: String,
+struct Watch {
+    state: login::State,
     player: Option<Value>,
     data: Option<Value>,
+}
+
+impl Watch {
+    fn parse(page: &str, id: &str, signed: bool, with_metadata: bool) -> Result<Self, ClientError> {
+        let mut state = login::parse(page).unwrap_or_default();
+        let result = responses::watch(page, id);
+        if signed {
+            let confirmed = result.as_ref().ok().and_then(login::response_state);
+            if state.login == Some(false)
+                || confirmed == Some(false)
+                || state.login.or(confirmed) != Some(true)
+            {
+                return Err(ClientError::InvalidSession);
+            }
+            state.login = Some(true);
+        }
+        let player = match result {
+            Ok(response) => {
+                if !state.config.supplement(&response) && signed {
+                    return Err(ClientError::InvalidSession);
+                }
+                Some(response)
+            }
+            Err(Error::InvalidData) => None,
+            Err(error) => return Err(ClientError::Parse(error)),
+        };
+        let missing = |key: &str| {
+            player
+                .as_ref()
+                .and_then(|p| p.pointer(key))
+                .is_none_or(|v| v.is_null() || v == "")
+        };
+        let data = if with_metadata
+            || page.contains("chapteredPlayerBarRenderer")
+            || page.contains("macroMarkersListRenderer")
+            || missing("/videoDetails/title")
+            || (page.contains("expandableVideoDescriptionBodyRenderer")
+                && missing("/videoDetails/shortDescription")
+                && missing("/microformat/playerMicroformatRenderer/description"))
+        {
+            crate::initial_data(page).ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            state,
+            player,
+            data,
+        })
+    }
+
+    fn add(&mut self, profile: Profile, mut response: Value) {
+        if let Some(initial) = self.player.as_mut() {
+            // Keep the watch metadata, but rank the requested TV formats before WEB duplicates.
+            if profile == Profile::Tv {
+                std::mem::swap(
+                    &mut initial["streamingData"],
+                    &mut response["streamingData"],
+                );
+            }
+            responses::supplement(initial, response);
+        } else {
+            self.player = Some(response);
+        }
+    }
+
+    fn has_formats(&self, id: &str) -> bool {
+        self.player.as_ref().is_some_and(|p| {
+            crate::Streams::parse(p, id).is_ok()
+                || p["streamingData"]["dashManifestUrl"]
+                    .as_str()
+                    .and_then(|raw| crate::segments::manifest_url(raw, true))
+                    .is_some_and(|url| crate::expiry::Clock::new().fresh(&url))
+                    && crate::expiry::lifetime(&p["streamingData"]) != Some(0)
+        })
+    }
+
+    fn source(self, id: &str) -> Result<Source, ClientError> {
+        let player = self.player.ok_or(ClientError::Parse(Error::InvalidData))?;
+        Source::parse(player, id, self.data)
+    }
 }
 
 enum Source {
@@ -111,12 +201,8 @@ enum Source {
 }
 
 impl Source {
-    fn parse(mut player: Value, id: &str, mut data: Option<Value>) -> Result<Self, ClientError> {
-        Self::read(&mut player, id, &mut data)
-    }
-
-    fn read(player: &mut Value, id: &str, data: &mut Option<Value>) -> Result<Self, ClientError> {
-        let result = VideoInfo::from_player(player, id, data.as_ref());
+    fn parse(player: Value, id: &str, data: Option<Value>) -> Result<Self, ClientError> {
+        let result = VideoInfo::from_player(&player, id, data.as_ref());
         let needs_manifest = match &result {
             Ok(info) => !info.streams.has_direct(),
             Err(Error::NoDirectStreams) => true,
@@ -131,8 +217,8 @@ impl Source {
         {
             return Ok(Self::Manifest {
                 url,
-                player: player.take(),
-                data: data.take(),
+                player,
+                data,
                 fallback: result.ok().map(Box::new),
             });
         }
@@ -155,6 +241,7 @@ impl YoutubeClient {
         Ok(Self {
             http,
             session: None,
+            versions: player_version::Versions::default(),
             #[cfg(test)]
             responses: None,
         })
@@ -205,7 +292,8 @@ impl YoutubeClient {
             return Err(ClientError::Blocked);
         }
         req.headers_mut()
-            .insert(USER_AGENT, HeaderValue::from_static(AGENT));
+            .entry(USER_AGENT)
+            .or_insert(HeaderValue::from_static(AGENT));
         if let Some(session) = &self.session {
             req.headers_mut().insert(COOKIE, session.clone());
         }
@@ -278,118 +366,132 @@ impl YoutubeClient {
         }
     }
 
-    /// Use the same anonymous player format as dev.24. A verified web session
-    /// stays on the web client version supplied by its own watch page.
-    async fn player(&self, id: &str, web: Option<WebRequest>) -> Result<VideoInfo, ClientError> {
-        let (name, version) = match (&self.session, web.as_ref()) {
-            (None, None) => ("IOS", "20.03.02"),
-            (Some(_), Some(request)) => ("WEB", request.version.as_str()),
-            _ => return Err(ClientError::InvalidSession),
+    async fn build_number(&self, state: &mut login::State) -> Result<(), ClientError> {
+        let config = &mut state.config;
+        if config.sts.is_some() {
+            return Ok(());
+        }
+        let Some(url) = config
+            .player_url
+            .as_deref()
+            .and_then(player_version::script)
+        else {
+            return Ok(());
         };
+        if let Some(version) = self.versions.get(&url) {
+            config.sts = Some(version);
+            return Ok(());
+        }
         let request = self
             .http
-            .post(PLAYER)
-            .json(&json!({
-                "videoId":id,
-                "context":{"client":{"clientName":name,"clientVersion":version,"hl":"en"}}
-            }))
+            .get(url.clone())
+            .header(USER_AGENT, AGENT)
+            .timeout(Duration::from_secs(4))
             .build()?;
+        let source = match self.send(request, player_version::MAX_SCRIPT, false).await {
+            Ok(text) => text,
+            Err(
+                ClientError::Network
+                | ClientError::Timeout
+                | ClientError::Unavailable
+                | ClientError::Parse(_),
+            ) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let version = tokio::task::spawn_blocking(move || player_version::timestamp(&source))
+            .await
+            .map_err(|_| ClientError::Unavailable)?;
+        if let Some(version) = version {
+            self.versions.insert(url, version);
+            config.sts = Some(version);
+        }
+        Ok(())
+    }
+
+    async fn player(
+        &self,
+        id: &str,
+        profile: Profile,
+        state: &login::State,
+        optional: bool,
+    ) -> Result<Value, ClientError> {
+        let mut request = profile.request(&self.http, id, state, self.session.as_ref())?;
+        if optional {
+            *request.timeout_mut() = Some(Duration::from_secs(2));
+        }
         let text = self.fetch(request, MAX_PLAYER).await?;
-        let video_id = id.to_owned();
         let signed = self.signed_in();
-        let source = tokio::task::spawn_blocking(move || {
-            let player: Value =
+        let video_id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let raw =
                 serde_json::from_str(&text).map_err(|_| ClientError::Parse(Error::InvalidData))?;
-            let mut player = responses::unpack(player).map_err(ClientError::Parse)?;
-            if signed && login::response_state(&player) != Some(true) {
-                return Err(ClientError::InvalidSession);
-            }
-            let data = if let Some(web) = web {
-                crate::check_video(&player, &video_id).map_err(ClientError::Parse)?;
-                if let Some(initial) = web.player {
-                    responses::supplement(&mut player, initial);
+            let player = responses::unpack(raw).map_err(ClientError::Parse)?;
+            crate::check_video(&player, &video_id).map_err(ClientError::Parse)?;
+            if signed {
+                match login::response_state(&player) {
+                    Some(true) => (),
+                    // TV does not use WEB account markers. The signed watch page verified this session.
+                    None if profile == Profile::Tv => (),
+                    _ => return Err(ClientError::InvalidSession),
                 }
-                web.data
-            } else {
-                None
-            };
-            Source::parse(player, &video_id, data)
+            }
+            Ok(player)
         })
         .await
-        .map_err(|_| ClientError::Unavailable)??;
-        self.resolve(id, source).await
+        .map_err(|_| ClientError::Unavailable)?
     }
 
     pub async fn video(&self, id: &str) -> Result<VideoInfo, ClientError> {
         self.load_video(id, true).await
     }
 
-    /// Parse optional watch metadata only when the page contains chapters.
     pub async fn playback(&self, id: &str) -> Result<VideoInfo, ClientError> {
         self.load_video(id, false).await
     }
 
     async fn load_video(&self, id: &str, with_metadata: bool) -> Result<VideoInfo, ClientError> {
         let url = page_url(id)?;
-        if !self.signed_in() {
-            match self.player(id, None).await {
-                Err(ClientError::Parse(Error::InvalidData | Error::NoDirectStreams)) => (),
-                other => return other,
-            }
-        }
-        let page = self.fetch(self.http.get(url).build()?, MAX_PAGE).await?;
         let signed = self.signed_in();
+        let page = self.fetch(self.http.get(url).build()?, MAX_PAGE).await?;
         let video_id = id.to_owned();
-        let (info, web) = tokio::task::spawn_blocking(move || {
-            let response = responses::watch(&page, &video_id);
-            let version = if signed {
-                let state = login::parse(&page).unwrap_or_default();
-                let confirmed = response.as_ref().ok().and_then(login::response_state);
-                if state.login == Some(false)
-                    || confirmed == Some(false)
-                    || state.login.or(confirmed) != Some(true)
-                {
-                    return (Err(ClientError::InvalidSession), None);
-                }
-                state.version
-            } else {
-                None
-            };
-            let mut data = if with_metadata
-                || page.contains("chapteredPlayerBarRenderer")
-                || page.contains("macroMarkersListRenderer")
-            {
-                crate::initial_data(&page).ok()
-            } else {
-                None
-            };
-            let mut initial = None;
-            let info = response.map_err(ClientError::Parse).and_then(|mut player| {
-                let result = Source::read(&mut player, &video_id, &mut data);
-                if result.is_err() {
-                    initial = Some(player);
-                }
-                result
-            });
-            let web = version.map(|version| WebRequest {
-                version,
-                player: initial,
-                data,
-            });
-            (info, web)
+        let mut watch = tokio::task::spawn_blocking(move || {
+            Watch::parse(&page, &video_id, signed, with_metadata)
         })
         .await
-        .map_err(|_| ClientError::Unavailable)?;
-        let result = match info {
-            Ok(source) => self.resolve(id, source).await,
-            Err(error) => Err(error),
-        };
-        match (result, web) {
-            (Err(ClientError::Parse(Error::InvalidData | Error::NoDirectStreams)), Some(web)) => {
-                self.player(id, Some(web)).await
-            }
-            (result, _) => result,
+        .map_err(|_| ClientError::Unavailable)??;
+        let clients = innertube::requested_clients(self.session.as_ref());
+        // YoutubeIE._extract_player_responses keeps initial metadata for all clients.
+        if !clients.contains(&Profile::Web)
+            && let Some(initial) = watch.player.as_mut()
+        {
+            initial["streamingData"] = Value::Null;
         }
+        let web_ready = watch.has_formats(id);
+        let mut ready = web_ready;
+        if !web_ready || clients != [Profile::Web] {
+            self.build_number(&mut watch.state).await?;
+        }
+        for &profile in clients {
+            if profile == Profile::Web && web_ready {
+                continue;
+            }
+            let response = match self.player(id, profile, &watch.state, ready).await {
+                Ok(response) => response,
+                Err(ClientError::Parse(Error::InvalidData)) => continue,
+                Err(ClientError::Network | ClientError::Timeout) if ready => continue,
+                Err(error) => return Err(error),
+            };
+            if !watch.state.config.supplement(&response) && signed {
+                return Err(ClientError::InvalidSession);
+            }
+            watch.add(profile, response);
+            ready = watch.has_formats(id);
+        }
+        let video_id = id.to_owned();
+        let source = tokio::task::spawn_blocking(move || watch.source(&video_id))
+            .await
+            .map_err(|_| ClientError::Unavailable)??;
+        self.resolve(id, source).await
     }
 }
 
@@ -473,8 +575,212 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_extraction_keeps_the_account_on_the_player_api_only() {
+        let mut initial = sample();
+        initial["streamingData"] = json!({});
+        let cfg = json!({
+            "LOGGED_IN":true,"INNERTUBE_CLIENT_VERSION":"2.20261229.00.00",
+            "INNERTUBE_API_KEY":"publicKey",
+            "SESSION_INDEX":"2","DATASYNC_ID":"channel_id||user_id",
+            "VISITOR_DATA":"visit%3D","PLAYER_JS_URL":"/s/player/demo/en_US/base.js",
+            "INNERTUBE_CONTEXT":{"client":{"clientName":"WEB","gl":"FR","platform":"DESKTOP"}}
+        });
+        let page = watch(&format!("<script>ytcfg.set({cfg});</script>"), initial);
+        let mut first = sample();
+        first["streamingData"] = json!({"adaptiveFormats":[{"url":"https://v.googlevideo.com/videoplayback","itag":137,"height":1080,"mimeType":"video/mp4"}]});
+        let mut second = sample();
+        second["streamingData"] = json!({"adaptiveFormats":[{"url":"https://a.googlevideo.com/videoplayback","itag":140,"mimeType":"audio/mp4"}]});
+        let api = YoutubeClient::saved(
+            Client::builder().no_proxy(),
+            "LOGIN_INFO=fixture; SAPISID=example; PREF=x".into(),
+        )
+        .unwrap();
+        let (api, script) = scripted(
+            api,
+            [
+                page.clone(),
+                "p={signatureTimestamp:20001};".into(),
+                first.to_string(),
+                second.to_string(),
+                page,
+                first.to_string(),
+                second.to_string(),
+            ],
+        );
+        for _ in 0..2 {
+            let video = api.playback(ID).await.unwrap();
+            assert!(video.streams.has_direct());
+            assert_eq!(video.streams.video[0].height, 1080);
+            assert_eq!(video.streams.audio[0].track.itag, 140);
+        }
+        let script = script.lock().unwrap();
+        assert_eq!(script.requests.len(), 7);
+        let asset = &script.requests[1];
+        assert_eq!(
+            asset.url().as_str(),
+            "https://www.youtube.com/s/player/demo/en_US/base.js"
+        );
+        assert!(!asset.headers().contains_key("cookie"));
+        for r in &script.requests {
+            if r.url().path() != "/youtubei/v1/player" {
+                assert!(!r.headers().contains_key("authorization"));
+                assert!(!r.headers().contains_key("x-goog-pageid"));
+                continue;
+            }
+            assert_eq!(r.headers()["X-Goog-Visitor-Id"], "visit%3D");
+            assert_eq!(r.headers()["X-Goog-AuthUser"], "2");
+            assert_eq!(r.headers()["X-Goog-PageId"], "channel_id");
+            assert!(r.headers()["authorization"].is_sensitive());
+            assert!(r.headers()["cookie"].is_sensitive());
+            let body: Value =
+                serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(
+                body["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],
+                20001
+            );
+            let context = &body["context"]["client"];
+            assert_eq!(context["timeZone"], "UTC");
+            assert_eq!(context["utcOffsetMinutes"], 0);
+            assert_eq!(context["visitorData"], "visit%3D");
+            assert_eq!(
+                context["clientVersion"],
+                r.headers()["X-YouTube-Client-Version"].to_str().unwrap()
+            );
+        }
+        assert_eq!(script.requests[2].headers()["X-YouTube-Client-Name"], "7");
+        let web = &script.requests[3];
+        assert_eq!(web.headers()["X-YouTube-Client-Name"], "1");
+        assert_eq!(
+            web.headers()["X-YouTube-Client-Version"],
+            "2.20261229.00.00"
+        );
+        assert!(
+            web.url()
+                .query_pairs()
+                .any(|(k, v)| k == "key" && v == "publicKey")
+        );
+        let body: Value = serde_json::from_slice(web.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["context"]["client"]["gl"], "FR");
+    }
+
+    #[tokio::test]
+    async fn guest_metadata_survives_while_requested_clients_supply_the_formats() {
+        let initial = sample();
+        let mut first = sample();
+        first["videoDetails"]["title"] = json!("TV title");
+        first["streamingData"]["formats"][0]["height"] = json!(720);
+        first["streamingData"]["formats"][0]["url"] =
+            json!("https://first.googlevideo.com/videoplayback");
+        let mut second = first.clone();
+        second["streamingData"]["formats"][0]["url"] =
+            json!("https://second.googlevideo.com/videoplayback");
+        let mut high = second["streamingData"]["formats"][0].clone();
+        high["height"] = json!(1080);
+        high["itag"] = json!(37);
+        second["streamingData"]["formats"]
+            .as_array_mut()
+            .unwrap()
+            .push(high);
+        let (api, log) = mock([watch(GUEST, initial), first.to_string(), second.to_string()]);
+        let info = api.playback(ID).await.unwrap();
+        assert_eq!(info.details.title, "Title");
+        assert_eq!(
+            info.streams
+                .video
+                .iter()
+                .map(|v| v.height)
+                .collect::<Vec<_>>(),
+            [1080, 720]
+        );
+        assert_eq!(
+            info.streams.video[1].track.url.host_str(),
+            Some("first.googlevideo.com")
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.requests[1].headers()["X-YouTube-Client-Name"], "7");
+        assert_eq!(log.requests[2].headers()["X-YouTube-Client-Name"], "101");
+    }
+
+    #[tokio::test]
+    async fn verified_tv_session_requires_the_same_account_but_not_a_web_only_marker() {
+        for conflict in [true, false] {
+            let config =
+                r#"<script>ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"primary||"});</script>"#;
+            let mut tv = sample();
+            tv["responseContext"] = if conflict {
+                json!({"mainAppWebResponseContext":{"datasyncId":"other||"}})
+            } else {
+                json!({})
+            };
+            tv["streamingData"]["formats"][0]["height"] = json!(720);
+            let session = YoutubeClient::saved(
+                Client::builder().no_proxy(),
+                "LOGIN_INFO=one; SAPISID=two".to_owned(),
+            )
+            .unwrap();
+            let (api, requests) = scripted(session, [watch(config, sample()), tv.to_string()]);
+            let result = api.playback(ID).await;
+            if conflict {
+                assert_eq!(result.err(), Some(ClientError::InvalidSession));
+            } else {
+                let info = result.unwrap();
+                assert_eq!(info.streams.video.len(), 2);
+                assert_eq!(info.streams.video[0].height, 720);
+            }
+            assert_eq!(requests.lock().unwrap().requests.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_uses_the_published_build_number_and_never_adopts_an_account() {
+        let cfg = json!({"INNERTUBE_CLIENT_VERSION":"2.20261229.00.00","STS":20001,
+            "PLAYER_JS_URL":"/s/player/demo/en_US/base.js","SESSION_INDEX":2,
+            "DATASYNC_ID":"private||user","VISITOR_DATA":"visit"});
+        let page = format!("<script>ytcfg.set({cfg});</script>");
+        let (client, log) = mock([page, sample().to_string(), sample().to_string()]);
+        client.playback(ID).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.requests.len(), 3);
+        let req = &log.requests[1];
+        for key in [
+            "cookie",
+            "authorization",
+            "X-Goog-AuthUser",
+            "X-Goog-PageId",
+            "X-Origin",
+            "X-YouTube-Bootstrap-Logged-In",
+        ] {
+            assert!(!req.headers().contains_key(key));
+        }
+        let data: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            data["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],
+            20001
+        );
+        assert_eq!(data["context"]["client"]["clientName"], "TVHTML5");
+        assert_eq!(req.headers()["X-YouTube-Client-Name"], "7");
+        assert_eq!(req.headers()["X-Goog-Visitor-Id"], "visit");
+    }
+
+    #[tokio::test]
+    async fn player_status_stops_extraction_before_another_profile() {
+        for value in ["LOGIN_REQUIRED", "UNPLAYABLE", "ERROR"] {
+            let (api, log) = mock([
+                GUEST.to_string(),
+                json!({"playabilityStatus":{"status":value}}).to_string(),
+            ]);
+            assert!(api.playback(ID).await.is_err());
+            assert_eq!(log.lock().unwrap().requests.len(), 2);
+        }
+        let (api, log) = mock([GUEST.to_string(), sample().to_string()]);
+        log.lock().unwrap().replies[1].0 = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(api.playback(ID).await.err(), Some(ClientError::TryLater));
+        assert_eq!(log.lock().unwrap().requests.len(), 2);
+    }
+
+    #[tokio::test]
     async fn anonymous_requests_match_the_expected_video_and_never_include_credentials() {
-        let (client, script) = mock([sample().to_string()]);
+        let (client, script) = mock([GUEST.to_owned(), sample().to_string(), sample().to_string()]);
         for bad in ["../short", "abcdefghij&", "abcdefghijk?v=x", "юabcdefghij"] {
             assert_eq!(
                 client.video(bad).await.err(),
@@ -486,8 +792,10 @@ mod tests {
         assert_eq!(info.details.title, "Title");
         assert_eq!(info.streams.video[0].track.itag, 18);
         let script = script.lock().unwrap();
-        assert_eq!(script.requests.len(), 1);
-        let r = &script.requests[0];
+        assert_eq!(script.requests.len(), 3);
+        assert_eq!(script.requests[0].url().as_str(), page_url(ID).unwrap());
+        assert!(!script.requests[0].headers().contains_key(COOKIE));
+        let r = &script.requests[1];
         assert_eq!(r.url().as_str(), PLAYER);
         assert!(r.headers().get(COOKIE).is_none());
         let body: Value = serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
@@ -531,11 +839,15 @@ mod tests {
         let mut player = sample();
         player["streamingData"]["dashManifestUrl"] =
             json!("https://manifest.googlevideo.com/api/manifest/dash");
-        let (client, _) = mock([player.to_string()]);
+        let (client, _) = mock([
+            watch(GUEST, player.clone()),
+            player.to_string(),
+            player.to_string(),
+        ]);
         assert!(client.playback(ID).await.is_ok());
         player["streamingData"]["formats"] = json!([]);
         player["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
-        let (client, _) = mock([player.to_string()]);
+        let (client, _) = mock([watch(GUEST, player.clone())]);
         assert_eq!(
             client.playback(ID).await.err(),
             Some(ClientError::Parse(Error::SignIn))
@@ -638,19 +950,22 @@ mod tests {
 
     #[tokio::test]
     async fn compatibility_fallback_is_limited_to_unreadable_data() {
-        let (client, script) = mock(["{}".to_string(), watch(GUEST, sample())]);
+        let (client, script) = mock([GUEST.to_string(), "{}".to_string(), sample().to_string()]);
         assert!(client.video(ID).await.is_ok());
         let script = script.lock().unwrap();
-        assert_eq!(script.requests.len(), 2);
-        let r = &script.requests[1];
-        assert_eq!(r.url().as_str(), page_url(ID).unwrap());
-        assert!(r.headers().get(COOKIE).is_none());
+        assert_eq!(script.requests.len(), 3);
+        assert_eq!(script.requests[0].url().as_str(), page_url(ID).unwrap());
+        for (r, code) in script.requests[1..].iter().zip(["7", "101"]) {
+            assert_eq!(r.url().as_str(), PLAYER);
+            assert_eq!(r.headers()["X-YouTube-Client-Name"], code);
+            assert!(r.headers().get(COOKIE).is_none());
+        }
     }
 
     #[tokio::test]
     async fn restricted_videos_do_not_trigger_further_requests() {
         for value in ["LOGIN_REQUIRED", "UNPLAYABLE", "ERROR"] {
-            let (client, _) = mock([json!({"playabilityStatus":{"status":value}}).to_string()]);
+            let (client, _) = mock([watch(GUEST, json!({"playabilityStatus":{"status":value}}))]);
             assert!(client.video(ID).await.is_err());
         }
         assert_eq!(
@@ -669,7 +984,13 @@ mod tests {
 
     #[tokio::test]
     async fn verify_and_play_are_isolated_from_the_anonymous_pool() {
-        let (client, script) = saved([LOGIN.into(), watch(LOGIN, sample()), sample().to_string()]);
+        let (client, script) = saved([
+            LOGIN.into(),
+            watch(LOGIN, sample()),
+            watch(GUEST, sample()),
+            sample().to_string(),
+            sample().to_string(),
+        ]);
         let mut guest = YoutubeClient::guest(Client::builder().no_proxy()).unwrap();
         guest.responses = Some(script.clone());
         let client = client.check_sign_in().await.unwrap();
@@ -686,7 +1007,7 @@ mod tests {
         );
         assert!(guest.video(ID).await.is_ok());
         let script = script.lock().unwrap();
-        assert_eq!(script.requests.len(), 3);
+        assert_eq!(script.requests.len(), 5);
         assert_eq!(script.requests[0].url().as_str(), HOME);
         assert_eq!(script.requests[1].url().as_str(), page_url(ID).unwrap());
         for r in &script.requests[..2] {
