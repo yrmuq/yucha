@@ -20,6 +20,9 @@ pub use runtime::Client;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Syncplay compatibility version advertised by the native room client.
+pub const PROTOCOL_VERSION: &str = "1.7.7";
+
 /// Password-bearing types intentionally have no Debug or Serialize implementation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Login {

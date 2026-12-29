@@ -56,6 +56,7 @@ pub struct Response {
     pub seek_to: Option<f64>,
     pub complete: bool,
     pub popup_position: Option<Pos2>,
+    pub volume_anchor: Pos2,
 }
 fn line(p: &Painter, c: Pos2, a: (f32, f32), b: (f32, f32), w: f32, color: C) {
     p.line_segment(
@@ -63,7 +64,7 @@ fn line(p: &Painter, c: Pos2, a: (f32, f32), b: (f32, f32), w: f32, color: C) {
         Stroke::new(w, color),
     );
 }
-fn speaker(p: &Painter, c: Pos2, color: C, muted: bool) {
+pub(crate) fn speaker(p: &Painter, c: Pos2, color: C, muted: bool) {
     let seg = |a, b| line(p, c, a, b, 1.65, color);
     for pair in [
         (-9., -3.),
@@ -170,7 +171,10 @@ fn button(ui: &Ui, id: Control, rect: Rect, state: &State<'_>, out: &mut Respons
         state.popup == id
     };
     let response = ui.interact(rect, ui.scope_id().with(id as u8), Sense::click());
-    if state.popup == id || response.clicked() {
+    if id == Control::Volume {
+        out.volume_anchor = rect.center_top();
+    }
+    if response.clicked() || (state.popup == id && out.action == Control::None) {
         out.popup_position = Some(rect.center_top());
     }
     if response.hovered() {
@@ -276,7 +280,7 @@ impl Timeline<'_> {
                 .collect::<Vec<_>>()
                 .join(" ");
             if !title.is_empty() {
-                label.push_str("  ·  ");
+                label.push_str(" — ");
                 label.push_str(&title);
             }
         }
@@ -300,7 +304,7 @@ impl Timeline<'_> {
     }
 }
 
-/// Call once per frame in a 57-point-high strip, at least 500 points wide.
+/// Call once per frame in a 57-point-high strip, with a compact timeline for portrait videos.
 pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response {
     let mut out = Response::default();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
@@ -340,19 +344,29 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
     }
     let elapsed = state.position.min(state.duration);
     let time_width = if state.duration >= 3600 { 68. } else { 50. };
+    let show_time = right - rect.left() >= 134. + time_width * 2.;
     let elapsed_x = rect.left() + 57. + time_width * 0.5;
     let total_x = right - 3. - time_width * 0.5;
-    for (x, time) in [(elapsed_x, elapsed), (total_x, state.duration)] {
-        p.text(
-            at(x),
-            Align2::CENTER_CENTER,
-            clock(time as f64),
-            FontId::proportional(14.),
-            state.colors.text,
-        );
+    if show_time {
+        for (x, time) in [(elapsed_x, elapsed), (total_x, state.duration)] {
+            p.text(
+                at(x),
+                Align2::CENTER_CENTER,
+                clock(time as f64),
+                FontId::proportional(14.),
+                state.colors.text,
+            );
+        }
     }
-    let x0 = elapsed_x + time_width * 0.5 + 10.;
-    let x1 = (total_x - time_width * 0.5 - 10.).max(x0 + 1.);
+    let (x0, x1) = if show_time {
+        (
+            elapsed_x + time_width * 0.5 + 10.,
+            total_x - time_width * 0.5 - 10.,
+        )
+    } else {
+        (rect.left() + 59., right - 10.)
+    };
+    let x1 = x1.max(x0 + 1.);
     let timeline = Timeline {
         left: x0,
         right: x1,
@@ -422,7 +436,7 @@ mod tests {
         assert_eq!(timeline.target(50., true, 10.), 10.25);
         assert_eq!(timeline.target(50., false, 10.), 10.);
         assert_eq!(timeline.target(54., true, 11.), 11.);
-        assert_eq!(timeline.label(10.5), "0:10  ·  10500");
+        assert_eq!(timeline.label(10.5), "0:10 — 10500");
         timeline.right = 20.;
         assert!(timeline.marks().next().is_none());
         assert_eq!(timeline.seconds(33.), 60.);
@@ -443,7 +457,7 @@ mod tests {
             chapters: &chapters,
         };
         assert_eq!(base.label(1.574), "0:01");
-        assert_eq!(base.label(1.575), "0:01  ·  Глава первая <Intro>");
+        assert_eq!(base.label(1.575), "0:01 — Глава первая <Intro>");
         assert_eq!(
             Timeline {
                 chapters: &[],

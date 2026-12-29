@@ -157,7 +157,7 @@ impl Session {
             self.remember_room(login.room.trim());
         }
         let mut hello = json!({"username":self.username,"room":{"name":self.room},
-            "version":"1.2.255","realversion":"1.7.7","features":self.features()});
+            "version":"1.2.255","realversion":crate::PROTOCOL_VERSION,"features":self.features()});
         if !login.password.is_empty() {
             // Syncplay's legacy server password field is the hexadecimal MD5 of its UTF-8 bytes.
             hello["password"] = json!(format!("{:x}", md5::compute(login.password.as_bytes())));

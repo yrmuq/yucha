@@ -379,7 +379,7 @@ impl App {
             {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("{} · YUCHA-{id}", tr(id)),
+                    format!("{} (YUCHA-{id})", tr(id)),
                 );
             }
             ui.allocate_ui_with_layout(

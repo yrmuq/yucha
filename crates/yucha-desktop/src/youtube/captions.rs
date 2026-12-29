@@ -34,6 +34,25 @@ pub struct Caption {
 }
 
 impl Caption {
+    pub(crate) fn kind(&self, original: Option<&str>) -> Option<crate::tracks::Kind> {
+        use crate::tracks::{self, Kind};
+        if self.url.query_pairs().any(|(key, _)| key == "tlang") {
+            return Some(Kind::Translated);
+        }
+        if self.automatic {
+            return Some(Kind::Automatic);
+        }
+        tracks::kind(&self.label, true).or_else(|| {
+            original.map(|audio| {
+                if tracks::base(&self.key) == tracks::base(audio) {
+                    Kind::Original
+                } else {
+                    Kind::Translated
+                }
+            })
+        })
+    }
+
     pub(super) fn new(key: &str, name: &str, automatic: bool, url: &str) -> Option<Self> {
         let key = key.strip_suffix("-orig").unwrap_or(key);
         if key.is_empty()
@@ -426,6 +445,26 @@ mod tests {
         drop(file);
         assert!(!path.exists());
         text
+    }
+
+    #[test]
+    fn distinguish_translations_from_auto_captions_and_unknown_authored_tracks() {
+        use crate::tracks::Kind;
+        let sub = |query: &str, auto| {
+            Caption::new("ru", "Русский", auto, &format!("{BASE}?{query}")).unwrap()
+        };
+        assert_eq!(
+            sub("lang=en&tlang=ru", true).kind(None),
+            Some(Kind::Translated)
+        );
+        assert_eq!(
+            sub("lang=ru&kind=asr", true).kind(None),
+            Some(Kind::Automatic)
+        );
+        let authored = sub("lang=ru", false);
+        assert_eq!(authored.kind(Some("ru-RU")), Some(Kind::Original));
+        assert_eq!(authored.kind(Some("en")), Some(Kind::Translated));
+        assert_eq!(authored.kind(None), None);
     }
 
     #[test]

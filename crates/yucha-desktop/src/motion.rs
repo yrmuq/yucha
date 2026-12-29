@@ -15,6 +15,8 @@ pub struct Motion {
     pub flash: Option<Instant>,
     pub pip_active: Option<Instant>,
     pub pip_menu: Option<Instant>,
+    pub background_press: bool,
+    pub header_press: bool,
     pub panel_pos: Option<Pos2>,
     pub drag_from: Option<usize>,
     pub compact_tab: usize,

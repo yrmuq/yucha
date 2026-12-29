@@ -10,6 +10,7 @@ mod desktop;
 mod diagnostics;
 mod drop_files;
 mod engine;
+mod fit;
 mod icons;
 mod instance;
 mod join;
@@ -23,7 +24,9 @@ mod room;
 mod services;
 mod settings;
 mod sidebar;
+mod tracks;
 mod videos;
+mod volume;
 mod wayland_icon;
 mod youtube;
 
@@ -81,7 +84,7 @@ fn main() -> std::process::ExitCode {
             {
                 std::process::ExitCode::SUCCESS
             } else {
-                eprintln!("YUCHA-9106 · {}", lang.tr(9106));
+                eprintln!("YUCHA-9106 — {}", lang.tr(9106));
                 std::process::ExitCode::FAILURE
             };
         }
@@ -95,12 +98,12 @@ fn main() -> std::process::ExitCode {
         Ok(Some(instance)) => instance,
         Ok(None) => return std::process::ExitCode::SUCCESS,
         Err(_) => {
-            eprintln!("YUCHA-205 · {}", lang.tr(205));
+            eprintln!("YUCHA-205 — {}", lang.tr(205));
             return std::process::ExitCode::FAILURE;
         }
     };
     let Ok(store) = ConfigStore::for_channel(CHANNEL) else {
-        eprintln!("YUCHA-9122 · {}", lang.tr(9122));
+        eprintln!("YUCHA-9122 — {}", lang.tr(9122));
         return std::process::ExitCode::FAILURE;
     };
     let mut viewport = egui::ViewportBuilder::default()
@@ -123,7 +126,7 @@ fn main() -> std::process::ExitCode {
         Box::new(move |cc| Ok(Box::new(App::new(cc, store, primary, files)))),
     );
     if result.is_err() {
-        eprintln!("YUCHA-9134 · {}", lang.tr(9134));
+        eprintln!("YUCHA-9134 — {}", lang.tr(9134));
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
@@ -157,6 +160,7 @@ struct App {
     session: Session,
     joining: join::Joining,
     player: Player,
+    fit_on_load: bool,
     queue: Playlist,
     logo: egui::TextureHandle,
     picker: Option<Picker>,
@@ -211,6 +215,7 @@ impl App {
             dialog: Dialog::default(),
             theme: ThemeWatcher::new(),
             player: Player::new(ctx),
+            fit_on_load: false,
             session: Session::default(),
             joining: join::Joining::default(),
             queue: Playlist::default(),
@@ -319,7 +324,7 @@ impl App {
                         {
                             let text = match self.diagnostics.export(dir) {
                                 Ok(file) => self.lang.trf(199, &[&file.to_string_lossy()]),
-                                Err(_) => format!("{} · YUCHA-200", self.lang.tr(9518)),
+                                Err(_) => format!("{} (YUCHA-200)", self.lang.tr(9518)),
                             };
                             self.services.message(text);
                         }
@@ -373,6 +378,7 @@ impl App {
     fn apply(&mut self, action: Action) {
         if matches!(action, Action::Load { .. } | Action::Stop) {
             self.session.send(Command::Media(None), &self.lang);
+            self.fit_on_load = matches!(action, Action::Load { .. });
             self.eof = false;
             self.services.video_after_start = None;
             self.video.clear();
@@ -465,7 +471,7 @@ impl App {
                     self.apply(Action::SeekAbsolute(destination));
                 }
             }
-            Action::VolumeStep(step) => self.volume(self.player.volume + f64::from(step)),
+            Action::VolumeStep(step) => self.change_volume(self.player.volume + f64::from(step)),
             other => self.apply(other),
         }
     }
@@ -514,6 +520,15 @@ impl App {
                 ) {
                     self.apply(action);
                 }
+            }
+        }
+        if self.fit_on_load
+            && self.player.loaded
+            && let Some(aspect) = self.player.display_aspect()
+        {
+            self.fit_on_load = false;
+            if !self.pip {
+                fit::apply(ctx, aspect);
             }
         }
         self.desktop
@@ -719,7 +734,7 @@ impl eframe::App for App {
                 ThemeError::Image => 9103,
                 ThemeError::Desktop => 9104,
             };
-            format!("{} · YUCHA-{code}", self.lang.tr(code))
+            format!("{} (YUCHA-{code})", self.lang.tr(code))
         });
         match self.dialog.show(
             &ctx,

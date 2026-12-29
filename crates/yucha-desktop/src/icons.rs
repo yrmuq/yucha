@@ -93,15 +93,19 @@ pub fn paint(p: &Painter, name: &str, center: Pos2, size: f32, color: Color32) {
                 (5., 18.),
             ]);
         }
-        "send" => path(&[
-            (3., 3.),
-            (22., 12.),
-            (3., 21.),
-            (6., 12.),
-            (15., 12.),
-            (6., 12.),
-            (3., 3.),
-        ]),
+        "send" => {
+            // A solid paper plane with a cut between the two wings.
+            for wing in [
+                [(2., 9.2), (21.5, 2.7), (9., 13.1)],
+                [(10.5, 14.4), (21.5, 2.7), (15.1, 22.)],
+            ] {
+                p.add(Shape::convex_polygon(
+                    wing.map(|(x, y)| point(x, y)).to_vec(),
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
         "folder" => {
             path(&[
                 (2., 18.),

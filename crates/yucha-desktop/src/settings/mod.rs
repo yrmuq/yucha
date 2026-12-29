@@ -6,6 +6,7 @@
 mod bounce;
 pub(crate) use bounce::Bounce;
 mod color;
+mod components;
 mod controls;
 mod menus;
 mod pages;
@@ -231,7 +232,7 @@ impl Dialog {
                     .show(&mut pane, |ui| {
                         ui.add_space(6.0);
                         if self.save_failed {
-                            view.note(ui, &format!("{} · YUCHA-9105", lang.tr(9105)));
+                            view.note(ui, &format!("{} (YUCHA-9105)", lang.tr(9105)));
                         }
                         let a = &mut draft.appearance;
                         match page.tab {
@@ -517,10 +518,7 @@ impl View<'_> {
                                 .font(crate::sidebar::bold(24.)),
                         );
                         ui.add_space(3.);
-                        ui.colored_label(
-                            self.p.muted,
-                            format!("v{}   ·   GPL-3.0+", VERSION.trim()),
-                        );
+                        ui.colored_label(self.p.muted, format!("v{} (GPL-3.0+)", VERSION.trim()));
                         ui.add_space(6.);
                         ui.hyperlink_to(
                             self.lang.tr(66).as_ref(),
@@ -546,12 +544,8 @@ impl View<'_> {
             ui.add_space(12.);
         });
         self.section(ui, 9007, |ui| {
-            for (id, name) in [(78, "egui"), (150, "libmpv"), (151, "Syncplay")] {
-                self.row(ui, id, 100.0, |ui| {
-                    ui.label(name);
-                });
-            }
             self.toggle(ui, 77, &mut a.dev_tab);
+            components::show(self, ui);
         });
         check
     }

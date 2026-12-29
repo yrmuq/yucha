@@ -84,6 +84,7 @@ const PROPERTIES: &[&str] = &[
     "volume",
     "mute",
     "track-list",
+    "video-params",
     "eof-reached",
 ];
 
@@ -145,6 +146,8 @@ impl Client {
             // Network overrides apply only to an explicit YouTube load.
             ("stream-lavf-o", "http_proxy="),
             ("vo", "libmpv"),
+            // Software output cannot safely crop a rotated source. Rotate in the filter chain.
+            ("video-rotate", "no"),
             ("cache-pause-initial", "no"),
             ("cache-pause-wait", "0.5"),
             ("cache", "auto"),

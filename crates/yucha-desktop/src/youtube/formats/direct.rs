@@ -71,14 +71,7 @@ fn has_codec(field: &Value) -> bool {
 fn language(row: &Value) -> (String, String) {
     let mut key = label(&row["language"]).chars().take(40).collect::<String>();
     let note = label(&row["format_note"]);
-    let mut name = note
-        .split(" - ")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(100)
-        .collect::<String>();
+    let mut name = note.trim().chars().take(100).collect::<String>();
     if name.to_ascii_lowercase().contains("descriptive") && !key.ends_with("-desc") {
         key.push_str("-desc");
     }

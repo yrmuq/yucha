@@ -105,6 +105,11 @@ impl App {
         let animated = motion::enabled(ui.ctx());
         let background = c.surface.gamma_multiply(self.motion.osd_alpha);
         let card = |r: Rect| {
+            ui.interact(
+                r,
+                ui.scope_id().with(("status", r.top().to_bits())),
+                egui::Sense::click(),
+            );
             ui.painter().rect(
                 r,
                 13,
@@ -327,7 +332,7 @@ impl App {
             lines.push((m, galley, dims));
         }
         let mut y = area.top();
-        for (m, galley, dims) in lines.into_iter().rev() {
+        for (index, (m, galley, dims)) in lines.into_iter().rev().enumerate() {
             let age = now.saturating_duration_since(m.at);
             let alpha = if animated {
                 edge(age, NOTICE).min((age.as_secs_f32() / 0.14).clamp(0., 1.))
@@ -336,6 +341,11 @@ impl App {
             };
             let rect =
                 Rect::from_min_size(pos2(free.right() - dims.x + (1. - alpha) * 22., y), dims);
+            ui.interact(
+                rect.intersect(free),
+                ui.scope_id().with(("notice", index)),
+                egui::Sense::click(),
+            );
             let mut p = ui.painter().with_clip_rect(free);
             p.set_opacity(alpha);
             p.rect(

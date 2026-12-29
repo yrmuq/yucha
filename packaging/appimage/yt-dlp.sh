@@ -42,3 +42,10 @@ install -m 755 "$cache/qjs" "$usr/bin/qjs"
 install -m 644 "$cache/LICENSE" "$cache/THIRD_PARTY_LICENSES.txt" "$cache/LICENSE.quickjs-ng" "$docs/"
 test "$("$usr/bin/qjs" --version)" = "$quickjs"
 test "$("$usr/bin/yt-dlp" --ignore-config --no-plugin-dirs --version)" = "$version"
+
+# Record the exact packaged runtimes for the About page.
+set -- "$usr"/bin/_internal/libpython*.so.1.0
+test "$#" -eq 1 && test -f "$1" || exit 1
+python_version=${1##*/libpython}
+python_version=${python_version%.so.1.0}
+printf 'yt-dlp %s\nQuickJS-NG %s\nPython %s\n' "$version" "$quickjs" "$python_version" > "$docs/versions.txt"

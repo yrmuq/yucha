@@ -138,7 +138,7 @@ impl YouTube {
                 view.lang.trf(9508, &[&(i + 1).to_string()])
             }
         } else if profiles.iter().filter(|(n, _)| n == name).count() > 1 {
-            format!("{name} · {}", i + 1)
+            format!("{name} ({})", i + 1)
         } else {
             name.clone()
         }
@@ -194,8 +194,10 @@ impl YouTube {
         let p = view.p;
         let sources = &self.found.sources;
         if let Some(Session::Imported(path)) = &self.file {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            ui.label(format!("{} · {name}", tr(9335)));
+            if self.file != self.saved {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                ui.label(format!("{} — {name}", tr(9335)));
+            }
         } else if !sources.is_empty() {
             let before = (self.browser, self.profile);
             view.section(ui, 9516, |ui| {
@@ -247,18 +249,17 @@ impl YouTube {
                 }
             }
         });
-        ui.label(RichText::new(tr(9514)).size(14.).color(p.muted));
         if let Some(saved) = &self.saved {
             match (saved, self.saved_position()) {
                 (Session::Imported(path), _) => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    ui.label(RichText::new(format!("{} · {name}", tr(9340))).color(p.muted));
+                    ui.label(RichText::new(format!("{} — {name}", tr(9340))).color(p.muted));
                 }
                 (_, Some((b, i))) => {
                     let source = &sources[b];
                     ui.label(
                         RichText::new(format!(
-                            "{} · {} · {}",
+                            "{} — {} ({})",
                             tr(9343),
                             source.name,
                             Self::profile_label(view, &source.profiles, i)

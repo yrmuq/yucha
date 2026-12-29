@@ -91,12 +91,12 @@ impl Session {
 
     fn store(&self, dir: &Path, jar: &str) -> io::Result<Self> {
         let snapshot = dir.join(IMPORTED);
-        if let Self::Imported(path) = self {
-            Self::write(dir, Some(self))?;
-            if *path != snapshot && snapshot.try_exists()? {
-                fs::remove_file(snapshot)?;
-            }
-            return Ok(self.clone());
+        if matches!(self, Self::Imported(_)) {
+            // Save the filtered, verified bytes even if the source moved during import.
+            save_private(&snapshot, jar.as_bytes())?;
+            let saved = Self::Imported(snapshot);
+            Self::write(dir, Some(&saved))?;
+            return Ok(saved);
         }
         let Self::Browser { key, path } = self else {
             unreachable!()
@@ -389,11 +389,11 @@ impl Discovery {
                 // AppImages without a portable directory share the usual Linux profile.
                 if stem.to_ascii_lowercase().contains(b.key)
                     && let Some(i) = self.sources.iter().position(|s| {
-                        s.name == format!("{} · RPM / DEB", b.name)
-                            || s.name == format!("{} · RPM / DEB + AppImage", b.name)
+                        s.name == format!("{} (RPM / DEB)", b.name)
+                            || s.name == format!("{} (RPM / DEB + AppImage)", b.name)
                     })
                 {
-                    self.sources[i].name = format!("{} · RPM / DEB + AppImage", b.name);
+                    self.sources[i].name = format!("{} (RPM / DEB + AppImage)", b.name);
                     return Some(i);
                 }
                 continue;
@@ -411,7 +411,7 @@ impl Discovery {
             if let Some(i) = self
                 .sources
                 .iter()
-                .position(|s| s.name == format!("{} · {label}", b.name))
+                .position(|s| s.name == format!("{} ({label})", b.name))
             {
                 return Some(i);
             }
@@ -423,7 +423,7 @@ impl Discovery {
         let Ok(entries) = fs::read_dir(root) else {
             return;
         };
-        let name = format!("{} · {origin}", browser.name);
+        let name = format!("{} ({origin})", browser.name);
         let mut profiles = Vec::new();
         let labels = names(root, browser.key == "firefox");
         for entry in entries.flatten() {
@@ -549,11 +549,11 @@ mod tests {
         assert_eq!(found.sources.len(), BROWSERS.len() * 3);
         for b in BROWSERS {
             for origin in ["RPM / DEB", "Flatpak", "AppImage"] {
-                let name = format!("{} · {origin}", b.name);
+                let name = format!("{} ({origin})", b.name);
                 let source = found.sources.iter().find(|s| s.name == name).unwrap();
                 assert_eq!(
                     source.profiles.len(),
-                    if name == "Chrome · RPM / DEB" { 2 } else { 1 }
+                    if name == "Chrome (RPM / DEB)" { 2 } else { 1 }
                 );
             }
         }
@@ -579,7 +579,7 @@ mod tests {
         .unwrap();
         let mut found = Discovery::default();
         found.launchers(dir.path());
-        assert_eq!(found.sources[0].name, "Chrome · Browser.AppImage");
+        assert_eq!(found.sources[0].name, "Chrome (Browser.AppImage)");
     }
 
     #[test]
@@ -617,15 +617,35 @@ mod tests {
         let other = dir.path().join("export.txt");
         fs::write(&other, "external").unwrap();
         let file = Session::Imported(other.clone());
-        file.store(dir.path(), "ignored").unwrap();
-        assert!(!path.exists());
-        assert!(Session::playback(dir.path()).unwrap() == file);
+        let imported = file.store(dir.path(), "youtube session").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "youtube session");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert!(Session::playback(dir.path()).unwrap() == imported);
+        assert!(imported != file);
         Session::write(dir.path(), None).unwrap();
         assert_eq!(fs::read_to_string(other).unwrap(), "external");
     }
 
     #[test]
-    fn remember_only_file_location_and_never_delete_user_exports() {
+    fn file_import_survives_source_removal_and_clear_deletes_only_our_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let external = base.join("desktop.txt");
+        fs::write(&external, "original").unwrap();
+        let selected = Session::Imported(external.clone());
+        let jar = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture\n";
+        let saved = selected.store(base, jar).unwrap();
+        assert_eq!(fs::read_to_string(&external).unwrap(), "original");
+        fs::remove_file(external).unwrap();
+        assert!(Session::playback(base) == Some(saved));
+        assert_eq!(fs::read_to_string(base.join(IMPORTED)).unwrap(), jar);
+        Session::write(base, None).unwrap();
+        assert!(Session::playback(base).is_none());
+        assert!(!base.join(IMPORTED).exists());
+    }
+
+    #[test]
+    fn legacy_file_references_never_delete_user_exports() {
         let dir = tempdir().unwrap();
         let base = dir.path();
         let export = base.join("my cookies.txt");

@@ -258,7 +258,7 @@ impl View<'_> {
             } else {
                 (&c.room, &c.name)
             };
-            let details = format!("{}  ·  {}:{}", name, c.host, c.port);
+            let details = format!("{} ({}:{})", name, c.host, c.port);
             ui.push_id(i, |ui| {
                 let (_, r) = ui.allocate_space(vec2(ui.available_width(), 86.));
                 let narrow = r.width() < 412.;

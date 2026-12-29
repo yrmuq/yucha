@@ -64,19 +64,56 @@ impl Session {
             self.warn(lang, 9123);
         }
     }
-    pub fn say(&mut self, name: &str, text: String, icon: &'static str) {
-        if self.notices.len() >= 6 {
-            self.notices.pop_front();
+    fn history(&mut self, message: Message) {
+        if self.chat.len() >= 300 {
+            self.chat.pop_front();
         }
-        self.notices.push_back(Message {
+        self.chat.push_back(message);
+    }
+
+    fn status(&mut self, name: &str, text: String) {
+        if !text.trim().is_empty() {
+            self.history(Message {
+                name: name.into(),
+                text,
+                icon: "info",
+                at: Instant::now(),
+            });
+        }
+    }
+
+    pub fn say(&mut self, name: &str, text: String, icon: &'static str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let message = Message {
             name: name.into(),
             text,
             icon,
             at: Instant::now(),
-        });
+        };
+        self.history(message.clone());
+        if self.notices.len() >= 6 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(message);
     }
+
+    fn enter_room(&mut self, room: String, lang: &Catalog) {
+        if self.room != room {
+            self.users.clear();
+            self.chat.clear();
+            self.notices.clear();
+            self.ready_since.clear();
+            self.changes = Room::default();
+            self.paused = None;
+            self.room = room;
+        }
+        self.status("", lang.trf(9605, &[&self.room]));
+    }
+
     pub fn warn(&mut self, lang: &Catalog, id: u32) {
-        self.say("", format!("{} · YUCHA-{id}", lang.tr(id)), "info");
+        self.say("", format!("{} (YUCHA-{id})", lang.tr(id)), "info");
     }
     pub fn ready(&self) -> bool {
         !self.readiness
@@ -99,13 +136,16 @@ impl Session {
                 self.connected = true;
                 self.nudge = features.nudge;
                 self.name = username;
-                self.room = room;
+                self.enter_room(room, lang);
                 self.readiness = features.readiness;
                 if !encrypted {
                     self.say("", lang.tr(9127).into_owned(), "info");
                 }
             }
             Event::Disconnected => {
+                if self.connected {
+                    self.status("", lang.tr(9606).into_owned());
+                }
                 self.connected = false;
                 self.nudge = false;
                 self.connecting = false;
@@ -114,17 +154,59 @@ impl Session {
                 self.changes = Room::default();
                 self.ready_since.clear();
             }
-            Event::Room(room) => {
-                if self.room != room {
-                    self.users.clear();
-                    self.chat.clear();
-                    self.notices.clear();
-                    self.ready_since.clear();
-                    self.changes = Room::default();
-                    self.room = room;
-                }
+            Event::Room(room) if room != self.room => self.enter_room(room, lang),
+            Event::Motd(text) => self.status(&lang.tr(9609), text),
+            Event::Ready {
+                user,
+                ready: Some(ready),
+                manual: true,
+                ..
+            } if self
+                .users
+                .iter()
+                .any(|u| u.username == user && u.ready != Some(ready)) =>
+            {
+                self.status(&user, lang.tr(if ready { 87 } else { 88 }).into_owned());
+            }
+            Event::Countdown(Some(left)) if left > 0 => {
+                self.status("", lang.trf(9608, &[&left.to_string()]))
             }
             Event::Users(users) => {
+                let current: std::collections::HashSet<_> =
+                    users.iter().map(|u| u.username.as_str()).collect();
+                let departed: Vec<_> = self
+                    .users
+                    .iter()
+                    .filter(|u| u.username != self.name && !current.contains(u.username.as_str()))
+                    .map(|u| u.username.clone())
+                    .collect();
+                for name in departed {
+                    self.say("", lang.trf(9603, &[&name]), "users");
+                }
+                for u in &users {
+                    if let Some(file) = &u.file
+                        && self
+                            .users
+                            .iter()
+                            .find(|old| old.username == u.username)
+                            .and_then(|old| old.file.as_ref())
+                            .is_none_or(|old| {
+                                old.name != file.name
+                                    || old.youtube.as_ref().map(|y| &y.title)
+                                        != file.youtube.as_ref().map(|y| &y.title)
+                            })
+                    {
+                        let title = file
+                            .youtube
+                            .as_ref()
+                            .map(|yt| yt.title.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&file.name);
+                        if !title.is_empty() {
+                            self.status(&u.username, lang.trf(9607, &[title]));
+                        }
+                    }
+                }
                 let updates = self.changes.update(
                     &self.name,
                     users
@@ -151,13 +233,7 @@ impl Session {
                 }
                 self.users = users;
             }
-            Event::Chat { user, text } => {
-                self.say(&user, text, "");
-                if self.chat.len() >= 200 {
-                    self.chat.pop_front();
-                }
-                self.chat.push_back(self.notices.back().unwrap().clone());
-            }
+            Event::Chat { user, text } => self.say(&user, text, ""),
             Event::State {
                 user,
                 playback,
@@ -172,7 +248,7 @@ impl Session {
                     && name != self.name
                 {
                     if seek {
-                        self.say(&name, clock(playback.position), "seek");
+                        self.say(&name, lang.trf(9604, &[&clock(playback.position)]), "seek");
                     } else if changed {
                         self.playback_note(&name, playback.paused, playback.position, lang);
                     }
@@ -182,7 +258,7 @@ impl Session {
                 self.say(
                     "",
                     format!(
-                        "{} · YUCHA-{code}",
+                        "{} (YUCHA-{code})",
                         lang.tr(if self.connected { 9123 } else { 8 })
                     ),
                     "info",
@@ -210,6 +286,46 @@ impl Session {
 mod tests {
     use super::*;
     use syncplay_client::Media;
+    #[test]
+    fn history_keeps_room_notices_and_each_chat_message_once() {
+        let lang = Catalog::bundled("English");
+        let mut s = Session::default();
+        let person = User {
+            username: "Guest".into(),
+            ready: Some(false),
+            ..Default::default()
+        };
+        s.changed(Event::Users(vec![person]), &lang);
+        s.changed(
+            Event::Ready {
+                user: "Guest".into(),
+                ready: Some(true),
+                set_by: None,
+                manual: true,
+            },
+            &lang,
+        );
+        s.changed(
+            Event::Chat {
+                user: "Guest".into(),
+                text: "message".into(),
+            },
+            &lang,
+        );
+        s.changed(Event::Users(vec![]), &lang);
+        assert!(s.chat.iter().any(|m| m.text == "Ready"));
+        assert!(s.chat.iter().any(|m| m.text.contains("left the room")));
+        assert_eq!(s.chat.iter().filter(|m| m.text == "message").count(), 1);
+        for i in 0..305 {
+            s.say("", i.to_string(), "info");
+        }
+        assert_eq!(s.chat.len(), 300);
+        assert_eq!(s.notices.len(), 6);
+        assert_eq!(s.chat.front().unwrap().text, "5");
+        s.changed(Event::Room("new".into()), &lang);
+        assert_eq!(s.chat.len(), 1);
+        assert!(s.notices.is_empty());
+    }
     #[test]
     fn unrelated_updates_do_not_restart_the_ready_timer() {
         let mut s = Session::default();

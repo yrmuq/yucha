@@ -79,6 +79,7 @@ fn playback() {
         Some("auto-copy")
     );
     assert!(player.paused);
+    assert!(player.display_aspect().is_some_and(|aspect| aspect > 0.));
     assert!(
         player
             .tracks

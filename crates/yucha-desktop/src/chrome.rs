@@ -99,7 +99,7 @@ pub fn tool(ui: &Ui, c: Palette, at: Pos2, icon: &str, label: &str) -> Response 
         ui.painter(),
         icon,
         at,
-        19.,
+        if icon == "send" { 22. } else { 19. },
         if primary {
             c.accent
         } else {
@@ -158,11 +158,27 @@ pub(crate) fn line_label(
     truncated
 }
 
+fn popup_width<'a>(ui: &Ui, labels: impl IntoIterator<Item = &'a str>, min: f32, max: f32) -> f32 {
+    labels
+        .into_iter()
+        .map(|s| {
+            ui.painter()
+                .layout_no_wrap(s.to_owned(), FontId::proportional(14.), C::WHITE)
+                .size()
+                .x
+                .ceil()
+                + 26.
+        })
+        .fold(min, f32::max)
+        .min(max)
+        .min((ui.ctx().content_rect().width() - 36.).max(60.))
+}
+
 pub(crate) const MENU_ROW: f32 = 30.;
 
 fn menu_title(ui: &mut Ui, label: &str, color: C) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
-    line_label(ui, r, label, FontId::proportional(14.), color, true);
+    line_label(ui, r, label, crate::sidebar::bold(14.), color, true);
 }
 
 pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
@@ -199,6 +215,30 @@ pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) 
     }
 }
 
+const EDGE: f32 = 12.;
+
+// Arm only the click target so leaving a button cannot hand its drag to the background.
+fn background_drag(screen: &Response, armed: &mut bool, enabled: bool) -> bool {
+    let ctx = &screen.ctx;
+    let windowed = corners::windowed(ctx);
+    ctx.input(|i| {
+        let pointer = &i.pointer;
+        if !enabled || !pointer.primary_down() || i.viewport().fullscreen.unwrap_or(false) {
+            *armed = false;
+        } else if pointer.primary_pressed() {
+            *armed = screen.is_pointer_button_down_on()
+                && (!windowed
+                    || pointer
+                        .press_origin()
+                        .is_some_and(|p| i.content_rect().shrink(EDGE).contains(p)));
+        } else if *armed && pointer.is_decidedly_dragging() && pointer.delta() != egui::Vec2::ZERO {
+            *armed = false;
+            return true;
+        }
+        false
+    })
+}
+
 fn resize_edges(ui: &Ui, r: Rect) {
     use egui::ResizeDirection as D;
     let ctx = ui.ctx();
@@ -208,7 +248,6 @@ fn resize_edges(ui: &Ui, r: Rect) {
     let Some(at) = ctx.pointer_hover_pos() else {
         return;
     };
-    const EDGE: f32 = 12.;
     let x = if at.x < r.left() + EDGE {
         -1
     } else if at.x > r.right() - EDGE {
@@ -270,7 +309,7 @@ fn pip_window_menu() {
         });
 }
 
-fn wheel(ctx: &Context) -> f64 {
+pub(crate) fn wheel(ctx: &Context) -> f64 {
     ctx.input(|i| {
         i.events
             .iter()
@@ -311,48 +350,8 @@ impl App {
     fn scroll_volume(&mut self, ui: &Ui) {
         let delta = wheel(ui.ctx());
         if delta != 0. && self.player.loaded {
-            self.volume(self.player.volume + delta);
-            self.motion.flash = Some(Instant::now());
+            self.change_volume(self.player.volume + delta);
         }
-    }
-
-    fn volume_notice(&mut self, ui: &Ui, c: Palette) {
-        let recent = self
-            .motion
-            .flash
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(850));
-        let opacity = motion::ease(ui.ctx(), ui.scope_id().with("volume-notice"), recent, 0.12);
-        if opacity <= 0. {
-            return;
-        }
-        if let Some(t) = self.motion.flash
-            && recent
-        {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(850).saturating_sub(t.elapsed()));
-        }
-        let center = ui.max_rect().center();
-        let card_rect = Rect::from_center_size(center, vec2(178., 42.));
-        let mut p = ui.painter().clone();
-        p.multiply_opacity(opacity);
-        p.rect_filled(card_rect, 12, c.surface.gamma_multiply(0.95));
-        let display = if self.player.muted {
-            0.
-        } else {
-            self.player.volume
-        };
-        p.text(
-            center - vec2(55., 0.),
-            Align2::CENTER_CENTER,
-            format!("{display:.0} %"),
-            FontId::proportional(14.),
-            c.text,
-        );
-        let x = center.x - 23.;
-        let level = (display / f64::from(self.store.data().appearance.volume_ceiling()))
-            .clamp(0., 1.) as f32;
-        p.hline(x..=x + 93., center.y, Stroke::new(4., c.border));
-        p.hline(x..=x + 93. * level, center.y, Stroke::new(4., c.accent));
     }
 
     pub fn window(&mut self, ui: &mut Ui, c: Palette) {
@@ -380,6 +379,10 @@ impl App {
             },
         );
         let screen = ui.interact(r, ui.scope_id().with("video"), Sense::click());
+        let can_move = !modal && !self.pip && !self.video_busy();
+        if background_drag(&screen, &mut self.motion.background_press, can_move) {
+            self.drag_window(&ctx);
+        }
         if !modal {
             if screen.double_clicked() {
                 fullscreen(&ctx);
@@ -479,23 +482,27 @@ impl App {
                 c.text,
             );
         }
-        if !self.pip {
-            self.volume_notice(ui, c);
-        }
         if !modal {
             resize_edges(ui, r);
         }
     }
 
-    fn header(&self, ui: &Ui, c: Palette) {
+    fn drag_window(&mut self, ctx: &Context) {
+        self.panel = false;
+        self.popup = Control::None;
+        self.quick = false;
+        start_drag(ctx);
+    }
+
+    fn header(&mut self, ui: &Ui, c: Palette) {
         let ctx = ui.ctx();
         let r = ui.max_rect();
         let y = r.top() + 44.;
         let tools = Rect::from_center_size(pos2(r.right() - 89., y), vec2(130., 44.));
         let header = Rect::from_min_max(r.min + vec2(8., 8.), pos2(tools.left() - 12., y + 24.));
-        let handle = ui.interact(header, ui.scope_id().with("title"), Sense::click_and_drag());
-        if handle.drag_started() && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-            start_drag(ctx);
+        let handle = ui.interact(header, ui.scope_id().with("title"), Sense::click());
+        if background_drag(&handle, &mut self.motion.header_press, ui.is_enabled()) {
+            self.drag_window(ctx);
         }
         if handle.double_clicked() {
             maximize(ctx);
@@ -527,6 +534,7 @@ impl App {
     fn welcome(&mut self, ui: &Ui, c: Palette, group: Rect) {
         // The cup has a transparent rim inside its square texture.
         let image = Rect::from_center_size(group.center_top() + vec2(0., 36.5), vec2(104., 104.));
+        ui.interact(image, ui.scope_id().with("cup"), Sense::click());
         ui.painter().image(
             self.logo.id(),
             image,
@@ -570,12 +578,17 @@ impl App {
             self.add_link();
         }
         if !self.video_busy() && !self.player.available() {
-            ui.painter().text(
+            let warning = ui.painter().text(
                 open.center() + vec2(0., 95.),
                 Align2::CENTER_CENTER,
                 self.lang.tr(9106),
                 FontId::proportional(14.),
                 c.muted,
+            );
+            ui.interact(
+                warning,
+                ui.scope_id().with("player-warning"),
+                Sense::click(),
             );
         }
     }
@@ -687,7 +700,7 @@ impl App {
                         }
                     }
                 }
-                self.volume_notice(ui, c);
+                self.volume_panel(&ctx, c, r.center_bottom() - vec2(0., 54.));
                 resize_edges(ui, r);
             },
         );
@@ -810,7 +823,7 @@ impl App {
             audio_count: 0,
             subtitle_count: 0,
         };
-        if let Some(stream) = self.player.youtube() {
+        if let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) {
             media.audio_count = stream.audio.len();
             media.subtitle_count = stream.captions.len();
         } else {
@@ -859,6 +872,7 @@ impl App {
             }
             Control::None => {}
             action => {
+                self.motion.flash = None;
                 self.popup = if self.popup == action {
                     Control::None
                 } else {
@@ -871,26 +885,23 @@ impl App {
         {
             self.popup = Control::None;
         }
-        if self.popup != Control::None
-            && let Some(anchor) = response.popup_position
-        {
+        if !self.pip && !self.modal_open() {
+            self.volume_panel(ui.ctx(), c, response.volume_anchor);
+        }
+        let menu_open = matches!(self.popup, Control::Tracks | Control::Quality);
+        if menu_open && let Some(anchor) = response.popup_position {
             self.motion.anchor = anchor;
             self.motion.menu = self.popup;
         }
-        let t = motion::ease(
-            ui.ctx(),
-            ui.scope_id().with("options"),
-            self.popup != Control::None,
-            0.12,
-        );
-        if t > 0. {
+        let t = motion::ease(ui.ctx(), ui.scope_id().with("options"), menu_open, 0.12);
+        if t > 0. && self.popup != Control::Volume {
             self.menu(ui.ctx(), self.motion.anchor, c, t);
         }
     }
 
     fn menu(&mut self, ctx: &Context, anchor: Pos2, c: Palette, t: f32) {
         let menu = self.motion.menu;
-        let open = self.popup != Control::None;
+        let open = self.popup == menu;
         egui::Area::new(egui::Id::unique(("popup", menu as u8)))
             .movable(false)
             .interactable(open)
@@ -907,31 +918,15 @@ impl App {
                     .fill(c.surface)
                     .stroke(Stroke::new(1., c.border))
                     .corner_radius(14)
-                    .inner_margin(14)
+                    .inner_margin(8)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
-                        if menu == Control::Volume {
-                            let mut volume = self.player.volume;
-                            let a = &self.store.data().appearance;
-                            let vertical = a.volume_overlay == "vertical";
-                            ui.set_width(if vertical { 120. } else { 160. });
-                            let mut slider =
-                                egui::Slider::new(&mut volume, 0.0..=f64::from(a.volume_ceiling()))
-                                    .integer()
-                                    .suffix(" %");
-                            if vertical {
-                                slider = slider.vertical();
-                            }
-                            if ui.vertical_centered(|ui| ui.add(slider)).inner.changed() {
-                                self.volume(volume);
-                            }
-                            if menu_entry(ui, &c, &self.lang.tr(9133), self.player.muted).clicked()
-                            {
-                                self.apply(Action::ToggleMute);
-                            }
-                        } else if menu == Control::Quality {
-                            ui.set_width(180.);
-                            menu_title(ui, &self.lang.tr(120), c.secondary);
+                        if menu == Control::Quality {
+                            let heading = self.lang.tr(120);
+                            let width =
+                                popup_width(ui, [heading.as_ref(), "4K (2160p)"], 96., 154.);
+                            ui.set_width(width);
+                            menu_title(ui, &heading, c.secondary);
                             let list = self.qualities();
                             if list.is_empty() {
                                 menu_title(
@@ -946,8 +941,8 @@ impl App {
                                     for quality in list {
                                         let selected = quality == self.quality();
                                         let label = match quality {
-                                            2160 => "4K  ·  2160p".to_owned(),
-                                            1440 => "2K  ·  1440p".to_owned(),
+                                            2160 => "4K (2160p)".to_owned(),
+                                            1440 => "2K (1440p)".to_owned(),
                                             n => format!("{n}p"),
                                         };
                                         if menu_entry(ui, &c, &label, selected).clicked() {
@@ -959,13 +954,19 @@ impl App {
                                     }
                                 });
                         } else if menu == Control::Tracks {
-                            ui.set_width(244.);
+                            let choices = self.track_choices();
+                            let headers = [self.lang.tr(12), self.lang.tr(13), self.lang.tr(122)];
+                            let labels = choices
+                                .iter()
+                                .map(|t| t.title.as_str())
+                                .chain(headers.iter().map(|s| s.as_ref()));
+                            let width = popup_width(ui, labels, 128., 220.);
+                            ui.set_width(width);
                             let mut selected = None;
                             egui::ScrollArea::vertical()
                                 .max_height(ctx.content_rect().height() * 0.5)
                                 .show(ui, |ui| {
-                                    let choices = self.track_choices();
-                                    for sub in [false, true] {
+                                    for sub in [true, false] {
                                         let tracks = choices.iter().filter(|t| t.subtitle == sub);
                                         if tracks.clone().next().is_none() {
                                             continue;
@@ -1008,5 +1009,58 @@ impl App {
                         }
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn dragging_the_window_must_start_on_video_or_bare_background() {
+        for scale in [1., 1.5, 2.] {
+            for (origin, enabled, expected) in [
+                (pos2(200., 100.), true, true),
+                (pos2(200., 100.), false, false),
+                (pos2(100., 100.), true, false),
+                (pos2(5., 100.), true, false),
+            ] {
+                let ctx = Context::default();
+                ctx.set_pixels_per_point(scale);
+                let mut armed = false;
+                let mut frame = |events| {
+                    let mut moved = false;
+                    let mut output = ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 360.))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let screen = ui.interact(
+                                ui.max_rect(),
+                                ui.scope_id().with("screen"),
+                                Sense::click(),
+                            );
+                            moved |= background_drag(&screen, &mut armed, enabled);
+                            let button = Rect::from_center_size(pos2(100., 100.), vec2(60., 40.));
+                            ui.interact(button, ui.scope_id().with("button"), Sense::click());
+                        },
+                    );
+                    output.textures_delta.clear();
+                    moved
+                };
+                assert!(!frame(vec![Event::PointerMoved(origin)]));
+                assert!(!frame(vec![Event::PointerButton {
+                    pos: origin,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]));
+                assert_eq!(frame(vec![Event::PointerMoved(pos2(290., 160.))]), expected);
+                assert!(!frame(vec![Event::PointerMoved(pos2(320., 160.))]));
+            }
+        }
     }
 }

@@ -31,7 +31,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
 - Share YouTube links in a room, chat, signal readiness, and synchronize playback.
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Choose audio and subtitle tracks on local files and YouTube videos when available. YouTube lists English and system-language subtitles, preferring authored tracks to automatic ones. Only the selected track downloads. Click a chapter mark in the main window or Picture-in-Picture to jump to its start.
-- Yucha prioritizes the new position after a seek. When you add YouTube links, Yucha starts looking up their tracks and buffers the start of the next video. It uses your imported session for links you add yourself. You can open that video as soon as its track list arrives, while audio and video are still loading. Yucha can reuse links for up to 30 minutes and refreshes them on demand if YouTube sets an earlier expiry. Replacing an imported cookies file invalidates its cached links.
+- Yucha prioritizes the new position after a seek. When you add YouTube links, Yucha starts looking up their tracks and buffers the start of the next video. It uses your imported session for links you add yourself. You can open that video as soon as its track list arrives, while audio and video are still loading. Yucha can reuse links for up to 30 minutes and refreshes them on demand if YouTube sets an earlier expiry. Importing a new copy of your YouTube cookies invalidates cached links.
 - The player uses hardware decoding when supported and switches to software if needed.
 - Yucha uses the original yt-dlp to open YouTube videos. It supports direct files and unencrypted on-demand HLS and static DASH streams, including separate audio. It loads the next parts in parallel and can switch to another available stream after an interruption, keeping the quality, language, playback position and pause state. After 15 seconds of steady playback, it can recover again if another interruption occurs. AppImage and Flatpak include QuickJS-NG and the standalone Linux build of yt-dlp with its own Python runtime. No system Python is required.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
@@ -57,12 +57,14 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | Physical `P` key / minimize with media open | Move the video into a separate frameless window. Drag the video to move it; drag any edge or corner to resize it. Controls appear on hover and remain visible for three seconds. Press `P`, double-click the video, use the up-arrow button, or close the small window to return. Playback and the room connection continue. |
 | Click / drag the PiP progress thumb | Seek to that position. |
 | `Double Click` | Toggle fullscreen outside Picture-in-Picture. |
-| Drag the top of the player or the Settings heading | Move the whole player window. Clicking a tab or a window button still activates that control. |
+| Left-drag the video, the bare background of the empty player or the title area | Move the window and hide the side panel. |
+| Drag the Settings heading | Move the whole player window. Tabs and window buttons keep their own actions. |
 | `Left` / `Right` | Seek backward / forward by 5 seconds. |
-| `Up` / `Down` / wheel over video | Adjust volume. |
+| `Up` / `Down` / wheel over video | Adjust volume and unmute. The volume display follows your horizontal or vertical preference. |
+| Speaker icon | Open a vertical slider with the current level and a mute button. |
 | Physical `M` / `R` keys | Toggle mute / cycle repeat: episode, playlist, off. |
-| `Enter` | Open chat; send the message on the next press. |
-| Tracks icon / quality label | Choose audio language, subtitles, or YouTube quality. |
+| `Enter` | Open chat and press again to send. The side panel keeps the last 300 chat messages and room notices. |
+| Tracks icon / quality label | Choose subtitles, audio or YouTube quality. Track labels show the language and identify originals, automated tracks, dubs and translations when known. |
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
 | `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
 | `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
@@ -71,6 +73,8 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | `Settings` → `Theme` → `Subtitles` | Choose an installed font, size and color. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
 | Fullscreen screen edge | Toggle the side panel. |
+
+In a floating window, opening a file or YouTube link adjusts the window to the video proportions while keeping roughly the same area where space permits. Maximized windows and fullscreen stay as they are. Cards, panels and controls keep their own mouse actions. Settings → About lists the main components, their versions, licenses and project links.
 
 Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube and proxy dialogs save independently of the appearance preview.
 
@@ -85,11 +89,11 @@ If YouTube asks for sign-in or refuses the video or audio, choose a profile or f
 After you import a profile or file, Yucha uses that session first for videos you add or select yourself. The bundled yt-dlp gets a temporary copy of your YouTube cookies for that video. Changes made by yt-dlp never overwrite the profile or file. Account credentials stay on YouTube. Media servers receive only the stream requests. If the saved profile is missing or expired, Yucha can still open public videos as a guest. Yucha prepares and opens incoming room links as a guest until you select one yourself. Select a shared video yourself in the playlist to use your saved session.
 
 - Choose an accessible Firefox, Chrome, Chromium, Brave or Edge profile. Yucha also looks for portable profiles beside browser AppImages without launching the browser. Chrome and related browsers may need access to the desktop keyring.
-- For Opera, Vivaldi or a profile Yucha cannot read, use `Choose cookies.txt…` and select your own YouTube cookies file in Netscape format. This also works when the Flatpak sandbox hides your browser profile. Keep the file private and accessible to Yucha.
+- For Opera, Vivaldi or a profile Yucha cannot read, use `Choose cookies.txt` and select your own YouTube cookies file in Netscape format. This also works when the Flatpak sandbox hides your browser profile. Keep the file private.
 
-When you click `Import`, Yucha checks for account cookies locally. It stores a private copy of YouTube cookies from the chosen browser profile. For a cookies file, it remembers the path and reads the file again on playback. YouTube checks session validity when you open a video. If your session expires, sign in again or select an updated file, then click `Import` and reopen the video.
+When you click `Import`, Yucha checks for account cookies locally. It saves a private copy of the YouTube cookies from either source in its configuration folder. Once the import succeeds you can move or delete the exported file. To use newer cookies, import them again. YouTube checks session validity when you open a video. If your session expires, sign in again or select an updated file, then click `Import` and reopen the video.
 
-Yucha can still read profile selections and imported files from earlier versions. `Clear cookies` forgets the selection and deletes any old copy stored by Yucha. Your browser profile and the file you chose stay intact.
+Yucha can still read profile selections and file paths from earlier versions. If an earlier version only saved the path, import the file again before deleting it. `Clear cookies` forgets the selection and deletes any old copy stored by Yucha. Your browser profile and the file you chose stay intact.
 
 **Rooms and player settings**
 

@@ -8,10 +8,7 @@ use super::{
     youtube::{CaptionFile, CaptionJob, Error, Mode, Resolver, browser::Session},
 };
 use egui::Context;
-use std::{
-    borrow::Cow,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use syncplay_client::Command;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -169,17 +166,42 @@ impl App {
         }
     }
 
-    pub fn track_choices(&self) -> Cow<'_, [Track]> {
+    pub fn track_choices(&self) -> Vec<Track> {
+        use crate::tracks::{self, Kind};
         let Some(stream) = self.player.youtube().filter(|s| s.backup().is_none()) else {
-            return Cow::Borrowed(&self.player.tracks);
+            return self
+                .player
+                .tracks
+                .iter()
+                .cloned()
+                .map(|mut track| {
+                    let kind = tracks::kind(&track.title, track.subtitle);
+                    if !track.language.is_empty() && track.language != "und" {
+                        track.title =
+                            tracks::label(&self.lang, &track.language, &track.title, kind);
+                    }
+                    track
+                })
+                .collect();
         };
+        let original = stream
+            .audio
+            .iter()
+            .find(|a| !a.key.is_empty() && tracks::kind(&a.label, false) == Some(Kind::Original))
+            .map(|a| a.key.as_str());
         let audio = stream
             .audio
             .iter()
             .enumerate()
             .map(|(index, language)| Track {
                 id: index as i64 + 1,
-                title: language.label.clone(),
+                language: language.key.clone(),
+                title: tracks::label(
+                    &self.lang,
+                    &language.key,
+                    &language.label,
+                    tracks::kind(&language.label, false),
+                ),
                 subtitle: false,
                 selected: stream.selected == index,
             });
@@ -189,11 +211,13 @@ impl App {
             .enumerate()
             .map(|(index, caption)| Track {
                 id: index as i64 + 1,
-                title: if caption.automatic {
-                    self.lang.trf(9316, &[&caption.label])
-                } else {
-                    caption.label.clone()
-                },
+                language: caption.key.clone(),
+                title: tracks::label(
+                    &self.lang,
+                    &caption.key,
+                    &caption.label,
+                    caption.kind(original),
+                ),
                 subtitle: true,
                 selected: self
                     .video
@@ -201,7 +225,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|c| c.key == caption.key),
             });
-        Cow::Owned(audio.chain(captions).collect())
+        captions.chain(audio).collect()
     }
 
     pub fn select_track(&mut self, subtitle: bool, id: Option<i64>) {
@@ -589,10 +613,10 @@ impl App {
                 let mut status = if stream.height == 0 {
                     "YouTube".to_owned()
                 } else {
-                    format!("YouTube  ·  {}p", stream.height)
+                    format!("YouTube {}p", stream.height)
                 };
                 if stream.fps > 0 {
-                    status.push_str(&format!("  ·  {} fps", stream.fps));
+                    status.push_str(&format!(", {} fps", stream.fps));
                 }
                 self.session.say("", status, "play");
             }

@@ -98,11 +98,14 @@ fn chat_history(
                 if i > 0 {
                     ui.add_space(8.);
                 }
-                let name = egui::RichText::new(&msg.name)
-                    .font(bold(font))
-                    .color(person(c, &msg.name, &session.name));
-                ui.add(egui::Label::new(name).wrap());
-                let message = egui::RichText::new(&msg.text).size(font).color(c.text);
+                if !msg.name.is_empty() {
+                    let name = egui::RichText::new(&msg.name)
+                        .font(bold(font))
+                        .color(person(c, &msg.name, &session.name));
+                    ui.add(egui::Label::new(name).wrap());
+                }
+                let color = if msg.icon.is_empty() { c.text } else { c.muted };
+                let message = egui::RichText::new(&msg.text).size(font).color(color);
                 ui.add(egui::Label::new(message).wrap());
             }
         });
@@ -171,6 +174,7 @@ impl App {
         let left = dock_left;
         let edge = if left { r.right() } else { r.left() };
         let grip = Rect::from_center_size(pos2(edge, r.center().y), vec2(12., r.height() - 24.));
+        ui.interact(grip, ui.scope_id().with("resize-bg"), Sense::click());
         let drag = ui
             .interact(grip, ui.scope_id().with("resize"), Sense::drag())
             .on_hover_cursor(CursorIcon::ResizeHorizontal);
@@ -667,7 +671,12 @@ impl App {
     pub fn quick_message(&mut self, ui: &mut Ui, c: Palette) {
         let at = ui.max_rect().center_bottom() - vec2(0., 106.);
         let r = Rect::from_center_size(at, vec2(576f32.min(ui.max_rect().width() - 28.), 45.));
-        let mut area = ui.new_child(UiBuilder::new().id_salt("quick").max_rect(r));
+        let mut area = ui.new_child(
+            UiBuilder::new()
+                .id_salt("quick")
+                .max_rect(r)
+                .sense(Sense::click()),
+        );
         self.write_message(&mut area, r, c, true);
     }
     fn write_message(&mut self, ui: &mut Ui, r: Rect, c: Palette, quick: bool) {

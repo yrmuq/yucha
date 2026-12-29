@@ -42,6 +42,7 @@ fn record_failure(events: &mut Vec<Event>, video_failed: bool) {
 pub struct Track {
     pub id: i64,
     pub subtitle: bool,
+    pub language: String,
     pub selected: bool,
     pub title: String,
 }
@@ -74,6 +75,8 @@ pub struct Player {
     buffered: Vec<(f64, f64)>,
     texture: Option<TextureHandle>,
     ended: bool,
+    rotation: i32,
+    aspect: Option<f32>,
     pub loaded: bool,
     pub paused: bool,
     pub position: f64,
@@ -116,6 +119,29 @@ fn track_indices(client: &Client) -> std::ops::Range<usize> {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or_default();
     0..count.min(256)
+}
+
+fn rotation_filter(angle: i32) -> &'static str {
+    match angle {
+        90 => "lavfi=[transpose=clock]",
+        180 => "lavfi=[hflip,vflip]",
+        270 => "lavfi=[transpose=cclock]",
+        _ => "",
+    }
+}
+
+fn display_aspect(client: &Client, rotation: i32) -> Option<f32> {
+    // Display dimensions account for non-square pixels, before video filters.
+    let width = number(client, "video-params/dw", 0.);
+    let height = number(client, "video-params/dh", 0.);
+    if width <= 0. || height <= 0. {
+        return None;
+    }
+    Some(if matches!(rotation, 90 | 270) {
+        height / width
+    } else {
+        width / height
+    } as f32)
 }
 
 fn video_tracks(client: &Client) -> impl Iterator<Item = (u16, String, bool)> + '_ {
@@ -181,21 +207,14 @@ fn track_list(client: &Client) -> Vec<Track> {
                 _ => return None,
             };
             let id = field("id")?.parse().ok()?;
-            let title = [field("lang"), field("title")]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let language = field("lang").unwrap_or_default();
+            let title = field("title").unwrap_or_default();
             Some(Track {
                 id,
                 subtitle,
                 selected: field("selected").as_deref() == Some("yes"),
-                title: if title.is_empty() {
-                    format!("#{id}")
-                } else {
-                    title
-                },
+                language,
+                title,
             })
         })
         .collect()
@@ -259,6 +278,8 @@ impl Player {
             buffering: Buffering::default(),
             buffered: Vec::new(),
             texture: None,
+            rotation: 0,
+            aspect: None,
             loaded: false,
             ended: false,
             paused: true,
@@ -269,6 +290,10 @@ impl Player {
             muted: false,
             tracks: Vec::new(),
         }
+    }
+
+    pub fn display_aspect(&self) -> Option<f32> {
+        self.aspect
     }
 
     pub fn available(&self) -> bool {
@@ -297,6 +322,7 @@ impl Player {
             return events;
         };
         let mut read_tracks = false;
+        let mut read_size = false;
         while let Some(change) = client.next() {
             match change {
                 Change::Loaded => {
@@ -304,6 +330,15 @@ impl Player {
                     self.video_failed = false;
                     self.ended = false;
                     read_tracks = true;
+                    read_size = true;
+                    let rotation = (number(client, "current-tracks/video/demux-rotation", 0.)
+                        as i32)
+                        .rem_euclid(360);
+                    if rotation != self.rotation
+                        && client.set("vf", rotation_filter(rotation)).is_ok()
+                    {
+                        self.rotation = rotation;
+                    }
                     self.duration = duration_or(number(client, "duration", 0.), self.duration);
                     if let Some(stream) = self.stream.as_mut().filter(|s| s.backup().is_some()) {
                         backup_metadata(client, stream);
@@ -345,10 +380,14 @@ impl Player {
                         self.paused = client.get(key).as_deref() == Some("yes")
                     }
                     "mute" => self.muted = client.get(key).as_deref() == Some("yes"),
+                    "video-params" => read_size = true,
                     "track-list" => read_tracks = true,
                     _ => (),
                 },
             }
+        }
+        if read_size && self.loaded {
+            self.aspect = display_aspect(client, self.rotation);
         }
         if read_tracks && self.loaded {
             self.tracks = track_list(client);
@@ -448,6 +487,7 @@ impl Player {
         self.next_cache_poll = Instant::now();
         self.buffering = Buffering::default();
         self.loaded = false;
+        self.aspect = None;
         self.ended = false;
         self.texture = None;
         self.tracks.clear();
