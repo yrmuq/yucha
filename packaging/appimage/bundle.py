@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
 
@@ -97,6 +98,16 @@ def excluded(name):
     if status not in (0, 1):
         raise SystemExit("Library exclusion check failed")
     return status == 0
+
+
+def unpack_ytdlp(source, usr):
+    # The upstream directory build bundles some libraries supplied by the host.
+    with zipfile.ZipFile(source) as archive:
+        for entry in archive.infolist():
+            name = Path(entry.filename).name
+            if ".so" in name and excluded(name):
+                continue
+            archive.extract(entry, usr / "bin")
 
 
 def install_libraries(usr):
@@ -198,6 +209,9 @@ def verify(usr):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--yt-dlp":
+        unpack_ytdlp(Path(sys.argv[2]), Path(sys.argv[3]))
+        sys.exit(0)
     usr = Path(sys.argv[2]).resolve() / "usr"
     if sys.argv[1] == "--verify":
         verify(usr)

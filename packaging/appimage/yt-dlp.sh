@@ -33,7 +33,7 @@ fetch "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$version/THIRD_PARTY_LICE
 fetch "https://nodejs.org/download/release/v24.24.0/$node.tar.xz" \
     "$cache/node.tar.xz" e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
 
-python3 -I -m zipfile -e "$cache/yt-dlp_linux.zip" "$usr/bin"
+python3 -I "$(dirname "$0")/bundle.py" --yt-dlp "$cache/yt-dlp_linux.zip" "$usr"
 mv "$usr/bin/yt-dlp_linux" "$usr/bin/yt-dlp"
 chmod 755 "$usr/bin/yt-dlp"
 install -m 644 "$cache/LICENSE" "$cache/THIRD_PARTY_LICENSES.txt" "$docs/"
