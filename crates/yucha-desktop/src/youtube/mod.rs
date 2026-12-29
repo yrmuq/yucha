@@ -497,9 +497,6 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         cache.insert(source.clone(), formats);
         Ok::<_, Error>(stream)
     };
-    if matches!(mode, Mode::AfterLogin(_)) {
-        return attempt(&request).await;
-    }
     // Retry a dropped connection once, never a site restriction or a rate limit.
     let guest = || {
         timeout(Duration::from_secs(12), async {
@@ -512,28 +509,59 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
             }
         })
     };
-    if recover && request.session.is_some() {
+    if matches!(mode, Mode::AfterLogin(_)) || (recover && request.session.is_some()) {
         return match attempt(&request).await {
-            Ok(stream) => Ok(stream),
-            Err(Error::TryLater) => Err(Error::TryLater),
-            Err(error) => guest().await.unwrap_or(Err(Error::Timeout)).or(Err(error)),
+            Err(signed) if signed == Error::Player || (recover && signed != Error::TryLater) => {
+                guest()
+                    .await
+                    .unwrap_or(Err(Error::Timeout))
+                    .map_err(|public| retry_error(public, signed))
+            }
+            result => result,
         };
     }
     match guest().await.unwrap_or(Err(Error::Timeout)) {
         Err(
-            Error::LoginRequired
+            first @ (Error::LoginRequired
             | Error::Playback
             | Error::MediaDenied
             | Error::Unavailable
-            | Error::Player,
-        ) if request.session.is_some() => attempt(&request).await,
+            | Error::Player),
+        ) if request.session.is_some() => {
+            attempt(&request).await.map_err(|e| retry_error(first, e))
+        }
         result => result,
+    }
+}
+
+// A failed account lookup must not hide a known delivery error for the same video.
+fn retry_error(public: Error, signed: Error) -> Error {
+    match (public, signed) {
+        (Error::TryLater, _) => Error::TryLater,
+        (Error::Playback | Error::MediaDenied, Error::Player) => public,
+        _ => signed,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_compatibility_errors_do_not_mask_playback_or_repeat_login() {
+        for error in [Error::MediaDenied, Error::Playback, Error::TryLater] {
+            assert_eq!(retry_error(error, Error::Player), error);
+        }
+        assert_eq!(
+            retry_error(Error::LoginRequired, Error::Player),
+            Error::Player
+        );
+        assert_eq!(retry_error(Error::Player, Error::Cookies), Error::Cookies);
+        assert_eq!(
+            retry_error(Error::MediaDenied, Error::TryLater),
+            Error::TryLater
+        );
+    }
 
     fn request(index: usize) -> Request {
         Request {

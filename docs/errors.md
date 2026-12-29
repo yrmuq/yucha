@@ -67,7 +67,7 @@
 | YUCHA-9350 | YouTube could not be reached or its service returned a server error. |
 | YUCHA-9351 | YouTube rejected the connection or restricted access in the current region. |
 | YUCHA-9352 | YouTube temporarily limited requests or asked the player to try again later. |
-| YUCHA-9353 | The YouTube player response is unsupported or could not be interpreted. |
+| YUCHA-9353 | Yucha could not read the YouTube player response or recover a usable direct stream for the selected video. |
 | YUCHA-9354 | An automatically opened room link requires sign-in. Select the item yourself to allow account access. |
 | YUCHA-9357 | YouTube denied a request for video or audio data and Yucha could not find a working alternative. Check playback in the browser. |
 | YUCHA-9410 | Another saved profile already has the same server, port, username and room. |

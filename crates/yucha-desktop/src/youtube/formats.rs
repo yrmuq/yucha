@@ -1,6 +1,8 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod direct;
+
 use super::{
     Error, Mode, Request, Stream,
     relay::{self, Track},
@@ -38,6 +40,10 @@ impl Formats {
             video: Vec::new(),
             audio: Vec::new(),
         }
+    }
+
+    fn add_direct_audio(&mut self, _key: &str, _name: &str, track: Track) {
+        self.audio.push(track);
     }
 
     fn video(&mut self, track: Track, height: u16, fps: u16, codec: &str, muxed: bool, hdr: bool) {
@@ -191,28 +197,55 @@ pub(super) async fn native(
     pipe: &rustypipe::client::RustyPipe,
 ) -> Result<Formats, Error> {
     let id = request.watch.rsplit('=').next().ok_or(Error::InvalidUrl)?;
-    let query;
-    let player = if request.session.is_some() {
-        query = pipe.query().authenticated();
-        query
-            .player_from_clients(id, &[ClientType::Desktop, ClientType::Mobile])
-            .await
+    let signed_in = request.session.is_some();
+    let query = if signed_in {
+        pipe.query().authenticated()
     } else {
-        query = pipe.query().unauthenticated();
-        query.player(id).await
+        pipe.query().unauthenticated()
+    };
+    let clients: &[ClientType] = if signed_in {
+        &[ClientType::Desktop, ClientType::Mobile]
+    } else {
+        query.player_client_order()
+    };
+    let result = query.player_from_clients(id, clients).await;
+    match result {
+        Ok(player) => {
+            let agent = query.user_agent(player.client_type);
+            from_player(player, &agent)
+        }
+        Err(error) => {
+            let error = player_error(error, signed_in);
+            if error != Error::Player {
+                return Err(error);
+            }
+            // Only retry a player compatibility failure, using the same route and account.
+            let client = clients
+                .iter()
+                .copied()
+                .find(|&c| !signed_in || query.auth_enabled(c))
+                .ok_or(error)?;
+            let raw = query
+                .raw(client, "player", &serde_json::json!({"videoId": id}))
+                .await
+                .map_err(|e| player_error(e, signed_in))?;
+            direct::parse(&raw, id, &query.user_agent(client), signed_in)
+        }
     }
-    .map_err(|error| player_error(error, request.session.is_some()))?;
-    let agent = query.user_agent(player.client_type);
-    from_player(player, &agent)
 }
 
-fn from_player(mut player: VideoPlayer, agent: &str) -> Result<Formats, Error> {
+fn media_headers(agent: &str) -> Result<HeaderMap, Error> {
     // The CDN needs the player user agent. Keep account headers on the API client.
     let mut headers = HeaderMap::new();
     headers.insert(
         reqwest::header::USER_AGENT,
         HeaderValue::from_str(agent).map_err(|_| Error::Unavailable)?,
     );
+    Ok(headers)
+}
+
+fn from_player(mut player: VideoPlayer, agent: &str) -> Result<Formats, Error> {
+    let headers = media_headers(agent)?;
     let mut formats = Formats::new(player.details.name.unwrap_or_default());
     for (videos, muxed) in [
         (player.video_only_streams, false),
