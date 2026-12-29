@@ -6,12 +6,21 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use syncplay_client::Event;
 
-// Only constant labels can cross from the YouTube workers into the report.
-type Events = VecDeque<(Instant, &'static str)>;
+// Keep raw tool output, arguments and process identifiers out of the report.
+enum Detail {
+    Code(u32),
+    Lookup {
+        total: Duration,
+        quickjs: Option<Duration>,
+    },
+}
+
+type Entry<T> = (T, &'static str, Option<Detail>);
+type Events = VecDeque<Entry<Instant>>;
 #[derive(Clone, Default)]
 pub(crate) struct Trace(Arc<Mutex<Option<Events>>>);
 
@@ -21,13 +30,26 @@ impl Trace {
     }
 
     pub fn record(&self, label: &'static str) {
+        self.push(label, None);
+    }
+
+    pub fn lookup(&self, opening: bool, total: Duration, quickjs: Option<Duration>) {
+        let label = if opening {
+            "yt-dlp opening"
+        } else {
+            "yt-dlp other lookup"
+        };
+        self.push(label, Some(Detail::Lookup { total, quickjs }));
+    }
+
+    fn push(&self, label: &'static str, detail: Option<Detail>) {
         if let Ok(mut state) = self.0.lock()
             && let Some(events) = &mut *state
         {
             if events.len() == 128 {
                 events.pop_front();
             }
-            events.push_back((Instant::now(), label));
+            events.push_back((Instant::now(), label, detail));
         }
     }
 }
@@ -36,7 +58,7 @@ impl Trace {
 #[derive(Default)]
 pub struct Diagnostics {
     start: Option<Instant>,
-    entries: VecDeque<(u128, &'static str, Option<u32>)>,
+    entries: VecDeque<Entry<u128>>,
 }
 
 impl Diagnostics {
@@ -56,12 +78,15 @@ impl Diagnostics {
             *state = None;
             return;
         };
-        for (at, label) in state.get_or_insert_default().drain(..) {
+        for (at, label, detail) in state.get_or_insert_default().drain(..) {
             if self.entries.len() >= 512 {
                 self.entries.pop_front();
             }
-            self.entries
-                .push_back((at.saturating_duration_since(start).as_millis(), label, None));
+            self.entries.push_back((
+                at.saturating_duration_since(start).as_millis(),
+                label,
+                detail,
+            ));
         }
     }
 
@@ -71,7 +96,7 @@ impl Diagnostics {
             self.entries.pop_front();
         }
         self.entries
-            .push_back((start.elapsed().as_millis(), event, code));
+            .push_back((start.elapsed().as_millis(), event, code.map(Detail::Code)));
     }
 
     pub fn room(&mut self, event: &Event) {
@@ -99,10 +124,19 @@ impl Diagnostics {
             .suffix(".txt")
             .tempfile_in(dir)?;
         writeln!(file, "{} {}", crate::CHANNEL.display_name(), crate::VERSION)?;
-        for (ms, label, code) in &self.entries {
+        for (ms, label, detail) in &self.entries {
             write!(file, "{ms} ms  {label}")?;
-            if let Some(code) = code {
-                write!(file, "  YUCHA-{code}")?;
+            match detail {
+                Some(Detail::Code(code)) => write!(file, "  YUCHA-{code}")?,
+                Some(Detail::Lookup { total, quickjs }) => {
+                    write!(file, "  total {} ms  QuickJS-NG ", total.as_millis())?;
+                    match quickjs {
+                        Some(n) if n.is_zero() => write!(file, "not observed")?,
+                        Some(n) => write!(file, "~{} ms", n.as_millis())?,
+                        None => write!(file, "timing unavailable")?,
+                    }
+                }
+                None => (),
             }
             writeln!(file)?;
         }
@@ -123,6 +157,13 @@ mod tests {
         log.youtube(&trace);
         assert!(trace.enabled());
         trace.record("yt-dlp warning");
+        trace.lookup(
+            true,
+            Duration::from_millis(18482),
+            Some(Duration::from_millis(1234)),
+        );
+        trace.lookup(false, Duration::from_millis(200), Some(Duration::ZERO));
+        trace.lookup(true, Duration::from_millis(30), None);
         log.youtube(&trace);
         assert!(log.entries.iter().any(|e| e.1 == "yt-dlp warning"));
         log.room(&Event::Chat {
@@ -137,6 +178,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = std::fs::read_to_string(log.export(dir.path()).unwrap()).unwrap();
         assert!(data.contains("YUCHA-306"));
+        assert!(data.contains("yt-dlp opening  total 18482 ms  QuickJS-NG ~1234 ms"));
+        assert!(data.contains("yt-dlp other lookup  total 200 ms  QuickJS-NG not observed"));
+        assert!(data.contains("QuickJS-NG timing unavailable"));
         assert!(
             !data.contains("Secret") && !data.contains("Private") && !data.contains("disabled")
         );

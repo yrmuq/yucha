@@ -373,7 +373,7 @@ async fn extract(
             .transpose()?;
         if waiting.submit(request, jar.as_ref()).await.is_ok() {
             trace.record("yt-dlp ready process");
-            return output(waiting, trace, cookies.is_some()).await;
+            return output(waiting, trace, cookies.is_some(), true).await;
         }
         trace.record("yt-dlp startup retry");
     }
@@ -385,7 +385,7 @@ async fn extract(
             .await
             .map_err(|_| Error::Proxy)?;
     }
-    output(job, trace, cookies.is_some()).await
+    output(job, trace, cookies.is_some(), standby.is_some()).await
 }
 
 fn cold(
@@ -422,12 +422,94 @@ fn cold(
     })
 }
 
-async fn output(mut job: Waiting, trace: &Trace, signed: bool) -> Result<Vec<u8>, Error> {
+// Read only this extractor's direct children. A worker thread can launch QuickJS.
+fn running_js(pid: u32) -> std::io::Result<bool> {
+    use std::{fs, io::ErrorKind};
+    let mut supported = false;
+    for thread in fs::read_dir(format!("/proc/{pid}/task"))? {
+        let path = thread?.path().join("children");
+        let children = match fs::read_to_string(path) {
+            Ok(children) => children,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        supported = true;
+        for child in children
+            .split_ascii_whitespace()
+            .filter_map(|s| s.parse::<u32>().ok())
+        {
+            match fs::read_to_string(format!("/proc/{child}/comm")) {
+                Ok(name) if name.trim_end() == "qjs" => return Ok(true),
+                Ok(_) => (),
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if supported {
+        Ok(false)
+    } else {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+// Count wall time once even when several JS invocations overlap. No detached tasks.
+async fn timed<T>(read: impl Future<Output = T>, pid: u32, trace: &Trace, opening: bool) -> T {
+    let start = std::time::Instant::now();
+    let mut last = start;
+    let mut active = false;
+    let mut elapsed = Duration::ZERO;
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(read);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut read => {
+                if active { elapsed += last.elapsed(); }
+                trace.lookup(opening, start.elapsed(), Some(elapsed));
+                return result;
+            }
+            _ = tick.tick() => {
+                if !trace.enabled() {
+                    return read.await;
+                }
+                let Ok(current) = running_js(pid) else {
+                    let result = read.await;
+                    trace.lookup(opening, start.elapsed(), None);
+                    return result;
+                };
+                let now = std::time::Instant::now();
+                if active { elapsed += now.duration_since(last); }
+                last = now;
+                active = current;
+            }
+        }
+    }
+}
+
+async fn output(
+    mut job: Waiting,
+    trace: &Trace,
+    signed: bool,
+    opening: bool,
+) -> Result<Vec<u8>, Error> {
     let child = &mut job.child;
-    let (json, errors) = tokio::try_join!(
-        read_bounded(child.stdout.take().ok_or(Error::Player)?, MAX_JSON),
-        read_bounded(child.stderr.take().ok_or(Error::Player)?, 256 * 1024),
-    )?;
+    let stdout = child.stdout.take().ok_or(Error::Player)?;
+    let stderr = child.stderr.take().ok_or(Error::Player)?;
+    let read = async {
+        tokio::try_join!(
+            read_bounded(stdout, MAX_JSON),
+            read_bounded(stderr, 256 * 1024),
+        )
+    };
+    let (json, errors) = if job.diagnostic
+        && let Some(pid) = child.id()
+    {
+        timed(read, pid, trace, opening).await
+    } else {
+        read.await
+    }?;
     let status = child.wait().await.map_err(|_| Error::Player)?;
     job.group.0 = None;
     if errors.windows(8).any(|s| s == b"WARNING:") {
@@ -615,6 +697,53 @@ printf 'ready'
         assert_eq!(result, b"ready");
         assert!(!scratch.exists());
         assert!(standby.take(720, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn debug_report_measures_only_the_extractors_own_quickjs_process() {
+        use crate::diagnostics::Diagnostics;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("yt-dlp");
+        let js = dir.path().join("qjs");
+        fs::write(&js, "#!/bin/sh\nsleep 0.4\nexit 0\n").unwrap();
+        fs::set_permissions(&js, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+sleep 0.3
+"$(dirname "$0")/qjs"
+printf 'fixture'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let trace = Trace::default();
+        let mut log = Diagnostics::default();
+        log.enable(true);
+        log.youtube(&trace);
+        let standby = Standby::default();
+        let bytes = extract(dir.path(), &request(), 720, None, &trace, Some(&standby))
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"fixture");
+        log.youtube(&trace);
+        let report = fs::read_to_string(log.export(dir.path()).unwrap()).unwrap();
+        assert!(report.contains("yt-dlp opening  total "));
+        assert!(!report.contains("fixture") && !report.contains("abcdefghijk"));
+        if running_js(std::process::id()).is_err() {
+            assert!(report.contains("timing unavailable"));
+            return;
+        }
+        let value = report.split_once("QuickJS-NG ~").unwrap().1;
+        let ms = value
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((200..600).contains(&ms), "{ms}");
     }
 
     #[test]
