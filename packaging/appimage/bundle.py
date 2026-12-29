@@ -50,7 +50,7 @@ def install_binary(log, usr):
             shared[repository, license_id] = files
         elif not files and "Apache-2.0" not in license_id:
             missing[key] = (repository, license_id)
-        for directory in ("quickjs", "aws-lc", "third_party/fiat"):
+        for directory in ("aws-lc", "third_party/fiat"):
             nested = manifest.parent / directory / "LICENSE"
             if nested.is_file():
                 dest = notices / key / directory / "LICENSE"

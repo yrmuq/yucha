@@ -1,12 +1,12 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
+use crate::youtube::Chapter;
 use crate::{chrome, motion, palette::Palette};
 use egui::{
     Align2, Color32 as C, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
 use yucha_core::player::clock;
-use yucha_youtube::Chapter;
 
 pub const HEIGHT: f32 = 57.0;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]

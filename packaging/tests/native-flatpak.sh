@@ -31,6 +31,7 @@ case "$channel" in
 esac
 export X11_TITLE EXACT_TITLE=true
 test "$(flatpak run --user "$app" --version)" = "$X11_TITLE $(cat VERSION)"
+timeout 30s flatpak run --user "$app" --yt-dlp-version
 timeout 30s flatpak run --user --env=XDG_CONFIG_HOME=/tmp/config --env=XDG_RUNTIME_DIR=/tmp/run "$app" --self-test
 dbus-run-session -- sh shared-ci/desktop/gui.sh flatpak wayland "$app"
 dbus-run-session -- xvfb-run -a sh shared-ci/desktop/gui.sh flatpak x11 "$app"

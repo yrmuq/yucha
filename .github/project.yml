@@ -21,6 +21,7 @@ inputs:
   - packaging/tests/profile.sh
   - tests/test_appimage.py
   - packaging/appimage/build.sh
+  - packaging/appimage/yt-dlp.sh
   - packaging/flatpak/build.sh
   - packaging/flatpak/org.yqhome.yucha.json
   - packaging/check.sh

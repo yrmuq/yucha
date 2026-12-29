@@ -17,3 +17,7 @@ come from Ubuntu packages. The file ubuntu-packages.txt lists the package
 versions and corresponding Ubuntu source packages. Their copyright and
 license notices are in the adjacent directories under usr/share/doc.
 Source packages are available at https://launchpad.net/ubuntu.
+
+YouTube playback uses the official yt-dlp 2026.12.12 Linux executable
+with its embedded Python runtime and Node.js 24.24.0. Licenses for both
+distributions and their components are in the yt-dlp directory.

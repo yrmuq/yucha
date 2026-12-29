@@ -21,6 +21,9 @@ printf '%s\n' '{"appearance":{"language":"English","materialYou":true}}' > "$hom
 cp "$home/baseline" "$XDG_CONFIG_HOME/$other/config.json"
 unset DISPLAY WAYLAND_DISPLAY
 test "$(timeout 15s "$binary" --version)" = "$label $version"
+if [ "$(basename "$binary")" = AppRun ]; then
+    timeout 30s "$binary" --yt-dlp-version
+fi
 timeout 30s "$binary" --self-test
 test -d "$XDG_CONFIG_HOME/$profile"
 test -d "$XDG_RUNTIME_DIR/$profile"

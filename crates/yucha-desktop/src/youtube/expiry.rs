@@ -2,15 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Read the lifetimes supplied with the media, leaving every URL intact.
-use crate::segments::Timeline;
-use serde_json::Value;
+use super::segments::Timeline;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
-
-pub(super) fn lifetime(data: &Value) -> Option<u64> {
-    let v = data.get("expiresInSeconds")?;
-    v.as_u64().or_else(|| v.as_str()?.parse().ok())
-}
 
 fn expires(url: &Url) -> Option<u64> {
     let query = url

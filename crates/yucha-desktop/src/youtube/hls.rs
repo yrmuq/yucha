@@ -3,7 +3,7 @@
 
 //! Clear HLS variants and finite media playlists. Never forward a remote manifest to mpv.
 
-use crate::segments::{Resource, Segment, Timeline, media_url, playlist_url};
+use super::segments::{Resource, Segment, Timeline, media_url, playlist_url};
 use std::collections::HashMap;
 use url::Url;
 

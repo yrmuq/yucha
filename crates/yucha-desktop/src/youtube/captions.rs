@@ -30,6 +30,7 @@ pub struct Caption {
     pub automatic: bool,
     url: Url,
     format: Format,
+    pub(super) headers: reqwest::header::HeaderMap,
 }
 
 impl Caption {
@@ -58,7 +59,9 @@ impl Caption {
         let mut signed_format = false;
         for (k, v) in url.query_pairs() {
             match k.as_ref() {
-                "tlang" => return None,
+                "tlang" if !automatic || !(key == v || key.starts_with(&format!("{v}-"))) => {
+                    return None;
+                }
                 "fmt" if format.is_some() => return None,
                 "fmt" => {
                     format = Some(match v.as_ref() {
@@ -86,6 +89,7 @@ impl Caption {
             automatic,
             url,
             format: format.unwrap_or(Format::Vtt),
+            headers: Default::default(),
         })
     }
 
@@ -96,6 +100,7 @@ impl Caption {
     async fn fetch(&self, http: &Client) -> Result<Vec<u8>, Error> {
         let mut response = http
             .get(self.url.clone())
+            .headers(self.headers.clone())
             .timeout(Duration::from_secs(10))
             .send()
             .await

@@ -344,6 +344,7 @@ impl App {
         } else {
             Mode::Play
         };
+        self.diagnostics.record("YouTube lookup started", None);
         if let Err(e) = self
             .video
             .resolver
@@ -526,6 +527,7 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(100));
         match self.video.resolver.poll() {
             Some(Ok(stream)) => {
+                self.diagnostics.record("YouTube tracks ready", None);
                 let Some(item) = self.queue.current() else {
                     return;
                 };

@@ -15,34 +15,52 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
-use yucha_youtube::{ClientError, YoutubeClient};
+mod signin;
 
-pub(super) fn guest(proxy: Option<&Url>) -> Result<YoutubeClient, Error> {
-    YoutubeClient::guest(super::client(proxy)?).map_err(|_| Error::Unavailable)
-}
-
-pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<YoutubeClient, Error> {
-    let builder = super::client(proxy)?;
-    YoutubeClient::verify(builder, cookies(session).await?)
+// Import is the only explicit sign-in check. yt-dlp handles playback itself.
+pub(super) async fn verify(proxy: Option<&Url>, session: &Session) -> Result<String, Error> {
+    use reqwest::{
+        StatusCode,
+        header::{COOKIE, HeaderValue},
+    };
+    let header = cookies(session).await?;
+    let mut value = HeaderValue::from_str(&header).map_err(|_| Error::Cookies)?;
+    value.set_sensitive(true);
+    let client = super::client(proxy)?
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| Error::Unavailable)?;
+    let mut response = client
+        .get("https://www.youtube.com/")
+        .header(COOKIE, value)
+        .send()
         .await
-        .map_err(login_error)
-}
-
-pub(super) async fn saved(proxy: Option<&Url>, session: &Session) -> Result<YoutubeClient, Error> {
-    let builder = super::client(proxy)?;
-    YoutubeClient::saved(builder, cookies(session).await?).map_err(login_error)
-}
-
-fn login_error(error: ClientError) -> Error {
-    match error {
-        ClientError::InvalidSession | ClientError::LoginRequired => Error::Cookies,
-        ClientError::Timeout => Error::Timeout,
-        ClientError::TryLater => Error::TryLater,
-        _ => Error::Unavailable,
+        .map_err(|_| Error::Network)?;
+    match response.status() {
+        StatusCode::OK => (),
+        StatusCode::TOO_MANY_REQUESTS => return Err(Error::TryLater),
+        s if s.is_server_error() => return Err(Error::Network),
+        _ => return Err(Error::Cookies),
     }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+        if chunk.len() > signin::MAX_PAGE - body.len() {
+            return Err(Error::Cookies);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let signed = tokio::task::spawn_blocking(move || {
+        std::str::from_utf8(&body).ok().and_then(signin::signed_in)
+    })
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    if signed != Some(true) {
+        return Err(Error::Cookies);
+    }
+    Ok(header)
 }
 
-async fn cookies(session: &Session) -> Result<String, Error> {
+pub(super) async fn cookies(session: &Session) -> Result<String, Error> {
     let header = match session {
         Session::Imported(path) => {
             let path = path.clone();
@@ -249,8 +267,8 @@ mod tests {
             assert!(connect.starts_with("CONNECT www.youtube.com:443 "));
             assert!(!connect.contains("fixture"));
         });
-        let result = client(Some(&route), &Session::Imported(path)).await;
-        assert!(matches!(result, Err(Error::Unavailable)));
+        let result = verify(Some(&route), &Session::Imported(path)).await;
+        assert!(matches!(result, Err(Error::Network)));
         tokio::time::timeout(Duration::from_secs(2), reject)
             .await
             .unwrap()

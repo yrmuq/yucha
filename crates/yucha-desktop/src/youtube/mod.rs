@@ -6,8 +6,13 @@
 mod auth;
 pub(crate) mod browser;
 mod captions;
+mod expiry;
 mod formats;
+mod hls;
 mod relay;
+mod segments;
+mod ytdlp;
+pub(crate) use ytdlp::show_tool_versions;
 
 pub use captions::{Caption, CaptionFile, CaptionJob};
 use formats::Formats;
@@ -22,7 +27,11 @@ use syncplay_client::{Proxy, ProxyKind};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle, time::timeout};
 use url::Url;
 use yucha_core::playlist::video_url;
-use yucha_youtube::YoutubeClient;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chapter {
+    pub start_ms: u64,
+    pub title: String,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -52,7 +61,7 @@ pub struct Language {
 #[derive(Clone)]
 pub struct Stream {
     pub video_id: String,
-    pub chapters: Vec<yucha_youtube::Chapter>,
+    pub chapters: Vec<Chapter>,
     pub duration: Option<Duration>,
     pub title: String,
     pub height: u16,
@@ -177,7 +186,7 @@ impl Cached {
     }
 }
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(65);
 const MAX_CACHED: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -185,7 +194,7 @@ const LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub struct Verified {
     pub session: browser::Session,
     proxy: Option<Url>,
-    extractor: YoutubeClient,
+    cookies: String,
 }
 
 impl Verified {
@@ -194,14 +203,9 @@ impl Verified {
         Self {
             session,
             proxy: None,
-            extractor: auth::guest(None).unwrap(),
+            cookies: String::new(),
         }
     }
-}
-
-struct Guest {
-    proxy: Option<Url>,
-    extractor: YoutubeClient,
 }
 
 struct MediaConnection {
@@ -213,7 +217,6 @@ struct MediaConnection {
 struct Cache {
     media: Arc<Mutex<Option<MediaConnection>>>,
     entries: Arc<Mutex<VecDeque<Cached>>>,
-    guest: Arc<Mutex<Option<Guest>>>,
 }
 
 impl Cache {
@@ -235,22 +238,6 @@ impl Cache {
             client: client.clone(),
         });
         Ok(client)
-    }
-
-    // Reuse the anonymous client and connection pool across videos on the same route.
-    fn guest(&self, proxy: &Option<Url>) -> Result<YoutubeClient, Error> {
-        let mut current = self.guest.lock().map_err(|_| Error::Network)?;
-        if let Some(guest) = current.as_ref()
-            && guest.proxy == *proxy
-        {
-            return Ok(guest.extractor.clone());
-        }
-        let extractor = auth::guest(proxy.as_ref())?;
-        *current = Some(Guest {
-            proxy: proxy.clone(),
-            extractor: extractor.clone(),
-        });
-        Ok(extractor)
     }
 
     fn get(&self, request: &Request) -> Option<Arc<Formats>> {
@@ -315,7 +302,7 @@ pub enum Mode {
     Switch,
     Prepare,
     Recover(relay::Recovery),
-    AfterLogin(YoutubeClient),
+    AfterLogin(String),
 }
 
 type Progress = Option<Result<String, Error>>;
@@ -444,8 +431,8 @@ impl Resolver {
         self.runtime()?.spawn(async move {
             tokio::select! {
                 _ = sender.closed() => (),
-                result = timeout(Duration::from_secs(30), auth::client(proxy.as_ref(), &session)) => {
-                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|extractor| Verified { session, proxy, extractor }));
+                result = timeout(Duration::from_secs(30), auth::verify(proxy.as_ref(), &session)) => {
+                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|cookies| Verified { session, proxy, cookies }));
                     ctx.request_repaint();
                 }
             }
@@ -562,7 +549,7 @@ impl Resolver {
             session: Some(verified.session),
         };
         self.cancel();
-        self.start(request, height, audio, Mode::AfterLogin(verified.extractor))
+        self.start(request, height, audio, Mode::AfterLogin(verified.cookies))
     }
 
     fn start(
@@ -694,6 +681,8 @@ async fn fetch_source(
     };
     if !matches!(mode, Mode::AfterLogin(_))
         && let Some(formats) = cache.get(&source)
+        // Re-select defaults at the new cap. An explicit switch already names the exact track.
+        && (matches!(mode, Mode::Switch) || formats.requested_height == height)
     {
         notify(&formats);
         match formats.open(media, height, audio, mode).await {
@@ -703,12 +692,16 @@ async fn fetch_source(
         cache.remove_if_current(&source, &formats);
     }
     let stamp = source.stamp().ok_or(Error::Profile)?;
-    let extractor = match (&source.session, mode) {
-        (Some(_), Mode::AfterLogin(extractor)) => extractor.clone(),
-        (Some(session), _) => auth::saved(source.proxy.as_ref(), session).await?,
-        (None, _) => cache.guest(&source.proxy)?,
+    let saved;
+    let cookies = match (&source.session, mode) {
+        (Some(_), Mode::AfterLogin(header)) => Some(header.as_str()),
+        (Some(session), _) => {
+            saved = auth::cookies(session).await?;
+            Some(saved.as_str())
+        }
+        (None, _) => None,
     };
-    let formats = Arc::new(formats::native(&source, &extractor).await?);
+    let formats = Arc::new(ytdlp::resolve(&source, height, cookies).await?);
     if source.stamp() != Some(stamp) {
         return Err(Error::Profile);
     }
@@ -1086,40 +1079,34 @@ mod tests {
 
     #[tokio::test]
     async fn missing_saved_profile_keeps_the_public_fallback_on_the_same_proxy() {
-        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = proxy.local_addr().unwrap();
-        let reject = tokio::spawn(async move {
-            if let Ok((socket, _)) = proxy.accept().await {
-                drop(socket);
-            }
-        });
         let temp = tempfile::tempdir().unwrap();
-        let request = Request {
-            watch: "https://www.youtube.com/watch?v=abcdefghijk".into(),
-            proxy: Some(Url::parse(&format!("http://{addr}")).unwrap()),
-            session: Some(browser::Session::Browser {
-                key: "firefox",
-                path: temp.path().join("missing"),
-            }),
-        };
-        let result = resolve(request, 720, None, Cache::default(), Mode::Play, None).await;
-        assert!(matches!(result, Err(Error::Profile)));
-        timeout(Duration::from_secs(2), reject)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut req = request(42);
+        req.session = Some(browser::Session::Browser {
+            key: "firefox",
+            path: temp.path().join("missing"),
+        });
+        req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
+        let public = open_source(&req, &Mode::Play, async |source| {
+            if let Some(session) = &source.session {
+                auth::cookies(session).await?;
+            }
+            Ok(source)
+        })
+        .await
+        .unwrap();
+        assert!(public.session.is_none());
+        assert_eq!(public.proxy, req.proxy);
+        assert_eq!(public.watch, req.watch);
     }
 
     #[tokio::test]
-    async fn recovery_discards_stale_sources_and_uses_the_same_proxy() {
-        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn recovery_discards_stale_sources_before_requesting_new_formats() {
         let mut req = request(42);
-        req.proxy = Some(Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap());
+        // Reject locally, even if a real yt-dlp is installed next to the test.
+        req.watch = "invalid".into();
+        req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
         let cache = Cache::default();
         seed(&cache, req.clone());
-        let reject = tokio::spawn(async move {
-            let _ = proxy.accept().await.unwrap();
-        });
         let result = resolve(
             req.clone(),
             720,
@@ -1129,21 +1116,17 @@ mod tests {
             None,
         )
         .await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Error::InvalidUrl)));
         assert!(cache.get(&req).is_none());
-        timeout(Duration::from_secs(2), reject)
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     #[test]
     fn guest_connections_are_isolated_by_proxy_and_never_used_for_changed_logins() {
         let cache = Cache::default();
-        cache.guest(&None).unwrap();
+        cache.media(&None).unwrap();
         let other = Some(Url::parse("http://127.0.0.1:8080").unwrap());
-        cache.guest(&other).unwrap();
-        assert_eq!(cache.guest.lock().unwrap().as_ref().unwrap().proxy, other);
+        cache.media(&other).unwrap();
+        assert_eq!(cache.media.lock().unwrap().as_ref().unwrap().proxy, other);
         let mut resolver = Resolver::new(&egui::Context::default());
         let mut login = Verified::fixture(browser::Session::Imported("fixture".into()));
         login.proxy = other;

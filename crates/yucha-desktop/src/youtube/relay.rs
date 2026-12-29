@@ -52,11 +52,11 @@ pub(super) struct Track {
 }
 
 fn media_url(url: &Url) -> bool {
-    yucha_youtube::segments::is_media_url(url)
+    crate::youtube::segments::is_media_url(url)
 }
 
 fn allowed_redirect(previous: &[Url], target: &Url) -> bool {
-    use yucha_youtube::segments::is_hls_url;
+    use crate::youtube::segments::is_hls_url;
 
     (1..=4).contains(&previous.len())
         && ((media_url(target) && previous.iter().all(media_url))

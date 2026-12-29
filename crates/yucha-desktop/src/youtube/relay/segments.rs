@@ -4,9 +4,10 @@
 //! Serve a new VOD playlist containing only local names for the selected media.
 
 use super::{DOWNLOADS, Encoding, Error, Relay, bounds, response_span, write};
+use crate::youtube::segments::{Resource, Timeline};
 use reqwest::{
     Client, StatusCode,
-    header::{ACCEPT_ENCODING, RANGE, USER_AGENT},
+    header::{ACCEPT_ENCODING, HeaderMap, RANGE},
 };
 use std::{
     collections::VecDeque,
@@ -21,7 +22,6 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
-use yucha_youtube::segments::{Resource, Timeline};
 
 const MAX_PART: usize = 32 * 1024 * 1024;
 type Bytes = Arc<Vec<u8>>;
@@ -207,6 +207,7 @@ fn playlist(timeline: &Timeline, kind: Kind) -> Result<Bytes, Error> {
 
 struct Pool {
     http: Client,
+    headers: HeaderMap,
     slots: Semaphore,
 }
 
@@ -234,14 +235,14 @@ impl Pool {
     }
 
     async fn read(&self, file: &Resource, kind: Kind) -> Result<Bytes, Error> {
-        if !yucha_youtube::segments::is_media_url(&file.url) {
+        if !crate::youtube::segments::is_media_url(&file.url) {
             return Err(Error::Playback);
         }
         let mut request = self
             .http
             .get(file.url.clone())
             .timeout(Duration::from_secs(10))
-            .header(USER_AGENT, yucha_youtube::USER_AGENT)
+            .headers(self.headers.clone())
             .header(ACCEPT_ENCODING, "identity");
         if let Some((lo, hi)) = file.range {
             if lo > hi || hi - lo >= MAX_PART as u64 {
@@ -525,12 +526,14 @@ impl Origin {
 
 pub(in crate::youtube) async fn start(
     client: &Client,
+    headers: &HeaderMap,
     video: Timeline,
     audio: Option<Timeline>,
     check_next: bool,
 ) -> Result<Arc<Relay>, Error> {
     let pool = Arc::new(Pool {
         http: client.clone(),
+        headers: headers.clone(),
         slots: Semaphore::new(4),
     });
     let mut video = Media::new(pool.clone(), video)?;
@@ -588,7 +591,7 @@ pub(in crate::youtube) async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yucha_youtube::segments::Segment;
+    use crate::youtube::segments::Segment;
 
     fn example() -> Timeline {
         let file = Resource {
@@ -684,6 +687,7 @@ mod tests {
     #[tokio::test]
     async fn prime_selects_packed_or_transport_audio_before_prefetch() {
         let pool = Arc::new(Pool {
+            headers: HeaderMap::new(),
             http: Client::builder().no_proxy().build().unwrap(),
             slots: Semaphore::new(0),
         });
@@ -715,6 +719,7 @@ mod tests {
     #[tokio::test]
     async fn a_throttled_pool_never_starts_another_download() {
         let pool = Arc::new(Pool {
+            headers: HeaderMap::new(),
             http: Client::builder().no_proxy().build().unwrap(),
             slots: Semaphore::new(0),
         });

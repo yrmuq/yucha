@@ -10,7 +10,7 @@ description = "Native egui desktop player for yucha"
 stable = []
 
 [dependencies]
-yucha-youtube = { path = "../yucha-youtube" }
+rustix = { version = "=1.1.7", features = ["process"] }
 winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
 raw-window-handle = "=0.6.2"

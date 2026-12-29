@@ -4,14 +4,14 @@
 //! Select one finite rendition. Remote playlists never reach the decoder.
 
 use super::{Client, Direct, Error, Formats, Language, Mode, Stream, relay};
-use reqwest::{StatusCode, header::USER_AGENT};
-use std::{cmp::Reverse, sync::Arc, time::Duration};
-use tokio::sync::OnceCell;
-use url::Url;
-use yucha_youtube::{
+use crate::youtube::{
     hls::{self, Playlist},
     segments::{Timeline, Variant},
 };
+use reqwest::{StatusCode, header::HeaderMap};
+use std::{cmp::Reverse, sync::Arc, time::Duration};
+use tokio::sync::OnceCell;
+use url::Url;
 
 const MAX_LIST: usize = 8 * 1024 * 1024;
 
@@ -19,7 +19,8 @@ const MAX_LIST: usize = 8 * 1024 * 1024;
 pub(super) struct Sources {
     hls: Option<Url>,
     choices: OnceCell<Vec<Choice>>,
-    dash: Vec<Choice>,
+    ready: Vec<Choice>,
+    headers: HeaderMap,
 }
 
 enum Source {
@@ -66,20 +67,26 @@ impl Sources {
         Self {
             hls,
             choices: OnceCell::new(),
-            dash,
+            ready: dash,
+            headers: HeaderMap::new(),
         }
     }
 
+    pub(super) fn configure(&mut self, headers: HeaderMap, variants: Vec<hls::Variant>) {
+        self.headers = headers;
+        self.ready.extend(choices(Playlist::Master(variants)));
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.hls.is_none() && self.dash.is_empty()
+        self.hls.is_none() && self.ready.is_empty()
     }
 
     pub(super) fn expanded(&self) -> bool {
-        !self.dash.is_empty() || self.choices.get().is_some()
+        !self.ready.is_empty() || self.choices.get().is_some()
     }
 
     fn known(&self) -> impl Iterator<Item = &Choice> {
-        self.dash
+        self.ready
             .iter()
             .chain(self.choices.get().into_iter().flatten())
     }
@@ -94,7 +101,7 @@ impl Sources {
         let Some(url) = &self.hls else { return Ok(&[]) };
         self.choices
             .get_or_try_init(|| async {
-                let playlist = load(client, url).await?;
+                let playlist = load(client, url, &self.headers).await?;
                 Ok(choices(playlist))
             })
             .await
@@ -128,13 +135,13 @@ fn choices(playlist: Playlist) -> Vec<Choice> {
     }
 }
 
-async fn load(client: &Client, url: &Url) -> Result<Playlist, Error> {
-    if !yucha_youtube::segments::is_hls_url(url) {
+async fn load(client: &Client, url: &Url, headers: &HeaderMap) -> Result<Playlist, Error> {
+    if !crate::youtube::segments::is_hls_url(url) {
         return Err(Error::Unavailable);
     }
     let mut res = client
         .get(url.clone())
-        .header(USER_AGENT, yucha_youtube::USER_AGENT)
+        .headers(headers.clone())
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -150,7 +157,7 @@ async fn load(client: &Client, url: &Url) -> Result<Playlist, Error> {
     }
     // Relative rendition and segment paths refer to the playlist after redirects.
     let base = res.url().clone();
-    if !yucha_youtube::segments::is_hls_url(&base)
+    if !crate::youtube::segments::is_hls_url(&base)
         || res.content_length().is_some_and(|s| s > MAX_LIST as u64)
     {
         return Err(Error::Unavailable);
@@ -169,10 +176,10 @@ async fn load(client: &Client, url: &Url) -> Result<Playlist, Error> {
 }
 
 impl Source {
-    async fn timeline(&self, client: &Client) -> Result<Timeline, Error> {
+    async fn timeline(&self, client: &Client, headers: &HeaderMap) -> Result<Timeline, Error> {
         match self {
             Self::Ready(t) => Ok(t.as_ref().clone()),
-            Self::Playlist(url) => match load(client, url).await? {
+            Self::Playlist(url) => match load(client, url, headers).await? {
                 Playlist::Media(t) => Ok(t),
                 Playlist::Master(_) => Err(Error::Unavailable),
             },
@@ -203,12 +210,13 @@ impl Choice {
         &self,
         client: &Client,
         selected: usize,
+        headers: &HeaderMap,
     ) -> Result<(Timeline, Option<Timeline>), Error> {
-        let video = self.video.timeline(client);
+        let video = self.video.timeline(client, headers);
         let audio = async {
             match self.audio.get(selected) {
                 None => Ok(None),
-                Some((_, track)) => track.timeline(client).await.map(Some),
+                Some((_, track)) => track.timeline(client, headers).await.map(Some),
             }
         };
         let (video, audio) = tokio::try_join!(video, audio)?;
@@ -285,7 +293,7 @@ impl Formats {
             if error == Error::TryLater {
                 return Err(error);
             }
-            if self.adaptive.dash.is_empty() && (direct.is_none() || fast) {
+            if self.adaptive.ready.is_empty() && (direct.is_none() || fast) {
                 return Err(if failure == Error::Unavailable {
                     error
                 } else {
@@ -320,7 +328,7 @@ impl Formats {
         let count = candidates.len().min(4);
         for (i, (v, selected)) in candidates.into_iter().take(count).enumerate() {
             let start = async {
-                let (video, sound) = v.tracks(client, selected).await?;
+                let (video, sound) = v.tracks(client, selected, &self.adaptive.headers).await?;
                 let duration =
                     Duration::from_millis(video.segments.iter().map(|s| s.duration_ms).sum());
                 if self.duration.is_some_and(|d| duration < d / 2) {
@@ -328,6 +336,7 @@ impl Formats {
                 }
                 let relay = relay::segments::start(
                     client,
+                    &self.adaptive.headers,
                     video,
                     sound,
                     matches!(mode, Mode::Prepare | Mode::Recover(_)),

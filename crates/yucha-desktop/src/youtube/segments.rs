@@ -1,7 +1,7 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Unencrypted, finite media supplied by the verified player response.
+//! Unencrypted, finite media supplied by yt-dlp.
 
 use std::sync::Arc;
 use url::Url;
@@ -99,18 +99,6 @@ pub fn is_hls_url(url: &Url) -> bool {
                 .and_then(|path| path.split('/').next()),
             Some("hls_playlist" | "hls_variant" | "hls")
         )
-}
-
-pub(crate) fn manifest_url(raw: &str, dash: bool) -> Option<Url> {
-    let url = crate::tracks::https(raw)?;
-    if dash {
-        (valid_origin(&url)
-            && (url.path() == "/api/manifest/dash"
-                || url.path().starts_with("/api/manifest/dash/")))
-        .then_some(url)
-    } else {
-        playlist_url(&url, raw)
-    }
 }
 
 #[cfg(test)]
