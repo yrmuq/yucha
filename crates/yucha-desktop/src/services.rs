@@ -75,12 +75,13 @@ impl Services {
         self.dialog = Some(Dialog::Youtube(Box::new(YouTube::new(ctx))));
     }
 
-    pub fn prompt_login(&mut self, ctx: &Context, watch: &str) -> bool {
+    pub fn prompt_login(&mut self, ctx: &Context, watch: &str, reason: youtube::Error) -> bool {
         if self.dialog.is_some() {
             return false;
         }
         let mut form = YouTube::new(ctx);
         form.retry = Some(watch.to_owned());
+        form.media_denied = reason == youtube::Error::MediaDenied;
         self.error = None;
         self.dialog = Some(Dialog::Youtube(Box::new(form)));
         ctx.request_repaint();

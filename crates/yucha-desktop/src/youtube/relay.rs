@@ -13,10 +13,7 @@ use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
     pin::Pin,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     task::Poll,
     time::Duration,
 };
@@ -43,15 +40,23 @@ fn budget(total: u64, audio: bool) -> (usize, usize) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Encoding(u32, Option<u64>);
+
 #[derive(Clone)]
 pub(super) struct Track {
+    itag: u32,
     url: Url,
     headers: HeaderMap,
     length: Option<u64>,
 }
 
 impl Track {
-    pub fn new(url: &str, headers: HeaderMap, length: Option<u64>) -> Option<Self> {
+    pub fn encoding(&self) -> Encoding {
+        Encoding(self.itag, self.length)
+    }
+
+    pub fn new(url: &str, headers: HeaderMap, length: Option<u64>, itag: u32) -> Option<Self> {
         let url = Url::parse(url).ok()?;
         (url.scheme() == "https"
             && url.host_str()?.ends_with(".googlevideo.com")
@@ -60,6 +65,7 @@ impl Track {
             && url.port().is_none()
             && url.path() == "/videoplayback")
             .then_some(Self {
+                itag,
                 url,
                 headers,
                 length: length.filter(|&n| n > 0),
@@ -78,7 +84,13 @@ impl Track {
             end = end.min(total - 1);
         }
         let mut offset = start + data.borrow().bytes.len() as u64;
-        for delay in RETRIES_MS {
+        let mut failures = 0;
+        // A successful short range is progress. Limit fragmentation separately from retries.
+        for _ in 0..32 {
+            let Some(&delay) = RETRIES_MS.get(failures) else {
+                break;
+            };
+            failures += 1;
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
@@ -95,35 +107,39 @@ impl Track {
             if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
                 continue;
             }
-            if status != StatusCode::PARTIAL_CONTENT {
-                return Err(Error::Playback);
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(Error::TryLater);
             }
-            let range = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(Error::Playback)?;
-            let total = range
-                .rsplit_once('/')
-                .and_then(|(_, n)| n.parse::<u64>().ok())
-                .ok_or(Error::Playback)?;
-            if total <= offset || *size.get_or_init(|| total) != total {
+            if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+                return Err(Error::MediaDenied);
+            }
+            let (first, last, total) = response_span(&response)?;
+            if first != offset
+                || last < first
+                || last > end
+                || last >= total
+                || response
+                    .content_length()
+                    .is_some_and(|n| n != last - first + 1)
+                || *size.get_or_init(|| total) != total
+            {
                 return Err(Error::Playback);
             }
             end = end.min(total - 1);
-            if range != format!("bytes {offset}-{end}/{total}") {
-                return Err(Error::Playback);
-            }
             data.send_modify(|p| p.bytes.reserve_exact((end - offset + 1) as usize));
             let mut checkpoint = (Instant::now(), offset);
             while let Ok(Ok(Some(bytes))) = timeout(STALL, response.chunk()).await {
-                if bytes.len() as u64 > end - offset + 1 {
+                if bytes.len() as u64 > last - offset + 1 {
                     return Err(Error::Playback);
                 }
                 data.send_modify(|progress| progress.bytes.extend_from_slice(&bytes));
                 offset += bytes.len() as u64;
                 if offset > end {
                     return Ok(());
+                }
+                if offset > last {
+                    failures -= 1;
+                    break;
                 }
                 let elapsed = checkpoint.0.elapsed();
                 if elapsed >= STALL {
@@ -159,6 +175,8 @@ impl Track {
             shared.prime(last_block(total));
         }
         let media = Media {
+            failure: Arc::default(),
+            encoding: self.encoding(),
             worker: tokio::spawn(shared.clone().run(self.clone(), client.clone(), audio)),
             shared,
         };
@@ -184,6 +202,31 @@ impl Track {
         }
         Ok(media)
     }
+}
+
+fn response_span(response: &reqwest::Response) -> Result<(u64, u64, u64), Error> {
+    if response.status() == StatusCode::OK && !response.headers().contains_key(CONTENT_RANGE) {
+        let total = response
+            .content_length()
+            .filter(|&n| n > 0)
+            .ok_or(Error::Playback)?;
+        return Ok((0, total - 1, total));
+    }
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(Error::Playback);
+    }
+    let range = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Error::Playback)?;
+    let (span, total) = range
+        .strip_prefix("bytes ")
+        .and_then(|r| r.split_once('/'))
+        .ok_or(Error::Playback)?;
+    let (first, last) = span.split_once('-').ok_or(Error::Playback)?;
+    let number = |s: &str| s.parse::<u64>().map_err(|_| Error::Playback);
+    Ok((number(first)?, number(last)?, number(total)?))
 }
 
 #[derive(Default)]
@@ -391,6 +434,8 @@ impl Drop for Reader<'_> {
 }
 
 struct Media {
+    failure: Arc<OnceLock<Error>>,
+    encoding: Encoding,
     shared: Arc<Scheduler>,
     worker: JoinHandle<()>,
 }
@@ -407,7 +452,6 @@ impl Media {
         socket: &mut tokio::net::tcp::WriteHalf<'_>,
         mut offset: u64,
         end: u64,
-        failed: &AtomicBool,
     ) -> Result<(), Error> {
         let mut block = self.shared.window(offset, end);
         loop {
@@ -417,8 +461,8 @@ impl Media {
                 let bytes = {
                     let state = available(&mut block.progress, from)
                         .await
-                        .inspect_err(|_| {
-                            failed.store(true, Ordering::Release);
+                        .inspect_err(|&err| {
+                            let _ = self.failure.set(err);
                         })?;
                     let stop = state
                         .bytes
@@ -442,10 +486,58 @@ async fn write(socket: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> Resul
     socket.write_all(bytes).await.map_err(|_| Error::Playback)
 }
 
+#[derive(Clone, Default)]
+pub struct Recovery {
+    video: Option<Encoding>,
+    audio: Option<Encoding>,
+    limited: bool,
+}
+
+impl Recovery {
+    pub(super) fn limited(&self) -> bool {
+        self.limited
+    }
+
+    pub(super) fn avoid(&self, track: &Track, audio: bool) -> bool {
+        let failed = if audio { self.audio } else { self.video };
+        failed == Some(track.encoding())
+    }
+}
+
 pub(super) struct Relay {
     pub source: String,
-    pub failed: Arc<AtomicBool>,
+    video: (Encoding, Arc<OnceLock<Error>>),
+    audio: Option<(Encoding, Arc<OnceLock<Error>>)>,
     handle: JoinHandle<()>,
+}
+
+impl Relay {
+    pub fn failure(&self) -> Option<Error> {
+        let errors = [
+            self.video.1.get(),
+            self.audio.as_ref().and_then(|a| a.1.get()),
+        ];
+        if errors.contains(&Some(&Error::TryLater)) {
+            return Some(Error::TryLater);
+        }
+        errors.into_iter().flatten().copied().next()
+    }
+
+    pub fn recovery(&self) -> Recovery {
+        let video = self.video.1.get();
+        let audio = self.audio.as_ref().and_then(|a| a.1.get());
+        // When mpv stalls without an upstream error, either track may be responsible.
+        let stalled = video.is_none() && audio.is_none();
+        Recovery {
+            video: (stalled || video.is_some()).then_some(self.video.0),
+            audio: self
+                .audio
+                .as_ref()
+                .filter(|_| stalled || audio.is_some())
+                .map(|a| a.0),
+            limited: self.failure() == Some(Error::TryLater),
+        }
+    }
 }
 
 impl Drop for Relay {
@@ -454,40 +546,89 @@ impl Drop for Relay {
     }
 }
 
-pub(super) async fn start(
+#[cfg(test)]
+async fn start(client: &Client, video: &Track, audio: &[Track]) -> Result<Arc<Relay>, Error> {
+    start_candidates(client, &[video], &audio.iter().collect::<Vec<_>>(), false)
+        .await
+        .map(|p| p.0)
+}
+
+#[cfg(test)]
+async fn start_checked(
     client: &Client,
     video: &Track,
     audio: &[Track],
 ) -> Result<Arc<Relay>, Error> {
-    serve(client, video, audio, false).await
+    start_candidates(client, &[video], &audio.iter().collect::<Vec<_>>(), true)
+        .await
+        .map(|p| p.0)
 }
 
-pub(super) async fn start_checked(
+async fn first_available(
     client: &Client,
-    video: &Track,
-    audio: &[Track],
-) -> Result<Arc<Relay>, Error> {
-    serve(client, video, audio, true).await
-}
-
-async fn serve(
-    client: &Client,
-    video: &Track,
-    audio: &[Track],
+    tracks: &[&Track],
+    audio: bool,
     check_next: bool,
-) -> Result<Arc<Relay>, Error> {
-    let (video, audio) = tokio::try_join!(video.prepare(client, false, check_next), async {
-        if audio.is_empty() {
-            return Ok(None);
-        }
-        // Keep the video download alive if one encoding of the selected audio is unavailable.
-        for track in audio.iter().take(3) {
-            if let Ok(media) = track.prepare(client, true, check_next).await {
-                return Ok(Some(media));
+) -> Result<(usize, Media), Error> {
+    let mut failure = Error::Playback;
+    for (index, track) in tracks.iter().enumerate() {
+        let prepare = async {
+            let media = track.prepare(client, audio, check_next).await?;
+            // Catch early denials already in flight without waiting for a full block.
+            if !check_next
+                && tracks.len() > 1
+                && media.shared.size.get().is_some_and(|&n| n > BLOCK)
+            {
+                let mut second = media
+                    .shared
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .block(BLOCK)
+                    .data
+                    .subscribe();
+                if let Ok(result) =
+                    timeout(Duration::from_millis(250), available(&mut second, 0)).await
+                {
+                    drop(result?);
+                }
             }
+            Ok(media)
+        };
+        let result = if index + 1 < tracks.len() {
+            timeout(Duration::from_secs(4), prepare)
+                .await
+                .unwrap_or(Err(Error::Timeout))
+        } else {
+            prepare.await
+        };
+        match result {
+            Ok(media) => return Ok((index, media)),
+            Err(Error::MediaDenied) => failure = Error::MediaDenied,
+            Err(Error::Playback | Error::Timeout) => continue,
+            Err(error) => return Err(error),
         }
-        Err(Error::Playback)
-    })?;
+    }
+    Err(failure)
+}
+
+pub(super) async fn start_candidates(
+    client: &Client,
+    videos: &[&Track],
+    audio: &[&Track],
+    check_next: bool,
+) -> Result<(Arc<Relay>, usize), Error> {
+    // Switching a failed encoding must not discard the other track's buffered data.
+    let ((selected, video), audio) =
+        tokio::try_join!(first_available(client, videos, false, check_next), async {
+            if audio.is_empty() {
+                Ok(None)
+            } else {
+                first_available(client, audio, true, check_next)
+                    .await
+                    .map(|(_, media)| Some(media))
+            }
+        })?;
     let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| Error::Playback)?;
@@ -502,13 +643,10 @@ async fn serve(
     } else {
         format!("{base}video")
     };
-    let failed = Arc::new(AtomicBool::new(false));
-    let origin = Arc::new(Origin {
-        failed: failed.clone(),
-        path,
-        video,
-        audio,
-    });
+    let state = |media: &Media| (media.encoding, media.failure.clone());
+    let video_state = state(&video);
+    let audio_state = audio.as_ref().map(state);
+    let origin = Arc::new(Origin { path, video, audio });
     let handle = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -524,15 +662,18 @@ async fn serve(
             }
         }
     });
-    Ok(Arc::new(Relay {
-        source,
-        handle,
-        failed,
-    }))
+    Ok((
+        Arc::new(Relay {
+            source,
+            handle,
+            video: video_state,
+            audio: audio_state,
+        }),
+        selected,
+    ))
 }
 
 struct Origin {
-    failed: Arc<AtomicBool>,
     path: String,
     video: Media,
     audio: Option<Media>,
@@ -613,10 +754,10 @@ impl Origin {
         let result = tokio::select! {
             biased;
             _ = reader.read_u8() => return Ok(()),
-            result = media.send(&mut writer, start, end, &self.failed) => result,
+            result = media.send(&mut writer, start, end) => result,
         };
         if let Err(err) = result {
-            if self.failed.load(Ordering::Acquire) {
+            if media.failure.get().is_some() {
                 // Hold the connection until the player replaces the source, to avoid a false EOF.
                 let _ = timeout(Duration::from_secs(75), socket.read_u8()).await;
             }
@@ -635,6 +776,7 @@ mod tests {
     async fn origin() -> (Track, TcpListener, Client) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let track = Track {
+            itag: 1,
             url: format!("http://{}/videoplayback", server.local_addr().unwrap())
                 .parse()
                 .unwrap(),
@@ -677,6 +819,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_fallback_keeps_the_ready_audio_and_checks_the_next_range() {
+        let (first, failed, client) = origin().await;
+        let (second, video, _) = origin().await;
+        let (sound, audio, _) = origin().await;
+        let answer = async |server: &TcpListener| {
+            reply(&mut request(server, "0-1048575").await, "0-7/8", 8, HEADER).await;
+        };
+        let reject = async {
+            let mut socket = request(&failed, "0-1048575").await;
+            reply(&mut socket, "0-1048575/2097152", 1048576, HEADER).await;
+            request(&failed, "1048576-2097151")
+                .await
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let videos = [&first, &second];
+        let tracks = [&sound];
+        let (result, _, _, _) = tokio::join!(
+            start_candidates(&client, &videos, &tracks, false),
+            reject,
+            answer(&video),
+            answer(&audio)
+        );
+        let (relay, selected) = result.unwrap();
+        assert_eq!(selected, 1);
+        assert!(relay.source.contains("audio"));
+        assert!(relay.failure().is_none());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_stops_fallback() {
+        let (track, server, client) = origin().await;
+        let (other, unused, _) = origin().await;
+        let tracks = [&track, &other];
+        let reject = async {
+            request(&server, "0-1048575")
+                .await
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(start_candidates(&client, &tracks, &[], false), reject);
+        assert!(matches!(result, Err(Error::TryLater)));
+        assert!(
+            timeout(Duration::from_millis(20), unused.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn short_ranges_are_contiguous_and_do_not_spend_the_retry_budget() {
+        let (track, server, client) = origin().await;
+        let answer = async {
+            for i in 0..8 {
+                let mut socket = request(&server, &format!("{i}-7")).await;
+                reply(&mut socket, &format!("{i}-{i}/8"), 1, &HEADER[i..=i]).await;
+            }
+        };
+        let (tx, rx) = watch::channel(Progress::default());
+        let size = OnceLock::new();
+        let (result, _) = tokio::join!(track.download(&client, &size, 0, 7, &tx), answer);
+        result.unwrap();
+        assert_eq!(rx.borrow().bytes, HEADER);
+    }
+
+    #[tokio::test]
+    async fn a_complete_response_only_fits_a_request_for_the_whole_track() {
+        for (start, end, ok) in [(0, 7, true), (1, 7, false), (0, 6, false)] {
+            let (track, server, client) = origin().await;
+            let (tx, rx) = watch::channel(Progress::default());
+            let size = OnceLock::new();
+            let answer = async {
+                let mut socket = request(&server, &format!("{start}-{end}")).await;
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n12345678")
+                    .await
+                    .unwrap();
+            };
+            let (result, _) = tokio::join!(track.download(&client, &size, start, end, &tx), answer);
+            assert_eq!(result.is_ok(), ok);
+            assert_eq!(rx.borrow().bytes.len(), if ok { 8 } else { 0 });
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_subranges_are_not_forwarded() {
+        for range in ["1-7/8", "0-8/9", "0-7/7", "0-6/8"] {
+            let (track, server, client) = origin().await;
+            let (tx, rx) = watch::channel(Progress::default());
+            let size = OnceLock::new();
+            let answer = async {
+                reply(&mut request(&server, "0-7").await, range, 8, HEADER).await;
+            };
+            let (result, _) = tokio::join!(track.download(&client, &size, 0, 7, &tx), answer);
+            assert_eq!(result, Err(Error::Playback));
+            assert!(rx.borrow().bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn unavailable_audio_encoding_does_not_restart_the_video() {
         let (video, video_server, client) = origin().await;
         let (first, failed_server, _) = origin().await;
@@ -701,7 +945,7 @@ mod tests {
         );
         let relay = relay.unwrap();
         assert!(relay.source.contains("audio"));
-        assert!(!relay.failed.load(Ordering::Acquire));
+        assert!(relay.failure().is_none());
     }
 
     #[tokio::test]
@@ -740,7 +984,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repeat.bytes().await.unwrap().as_ref(), b"eadta");
-        assert!(!relay.failed.load(Ordering::Acquire));
+        assert!(relay.failure().is_none());
     }
 
     #[tokio::test]
@@ -811,7 +1055,7 @@ mod tests {
         });
         let relay = start(&client, &track, &[]).await.unwrap();
         upstream.await.unwrap();
-        assert!(!relay.failed.load(Ordering::Acquire));
+        assert!(relay.failure().is_none());
         let mut response = client
             .get(&relay.source)
             .header(RANGE, "bytes=1048576-")
@@ -819,7 +1063,7 @@ mod tests {
             .await
             .unwrap();
         timeout(Duration::from_secs(2), async {
-            while !relay.failed.load(Ordering::Acquire) {
+            while relay.failure().is_none() {
                 tokio::task::yield_now().await;
             }
         })
@@ -830,6 +1074,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(relay.failure(), Some(Error::MediaDenied));
+        let recovery = relay.recovery();
+        assert!(recovery.avoid(&track, false));
+        assert!(!recovery.avoid(&track, true));
+        let mut alternative = track.clone();
+        alternative.itag += 1;
+        assert!(!recovery.avoid(&alternative, false));
         drop(relay);
         assert!(
             timeout(Duration::from_secs(2), response.chunk())
@@ -894,7 +1145,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         drop((a, b));
-        assert!(!relay.failed.load(Ordering::Acquire));
+        assert!(relay.failure().is_none());
     }
 
     #[tokio::test]
@@ -923,7 +1174,7 @@ mod tests {
             resumed.bytes().await.unwrap().as_ref(),
             b"\x1aE\xdf\xa3headtail"
         );
-        assert!(!relay.failed.load(Ordering::Acquire));
+        assert!(relay.failure().is_none());
     }
 
     #[tokio::test]
@@ -966,7 +1217,7 @@ mod tests {
         });
         assert!(matches!(
             start_checked(&client, &track, &[]).await,
-            Err(Error::Playback)
+            Err(Error::MediaDenied)
         ));
         upstream.await.unwrap();
     }
@@ -990,7 +1241,7 @@ mod tests {
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
-        assert!(matches!(relay.await.unwrap(), Err(Error::Playback)));
+        assert!(matches!(relay.await.unwrap(), Err(Error::MediaDenied)));
     }
 
     #[tokio::test]
@@ -1036,7 +1287,7 @@ mod tests {
             "http://media.googlevideo.com/videoplayback",
             "file:///local",
         ] {
-            assert!(Track::new(url, HeaderMap::new(), None).is_none());
+            assert!(Track::new(url, HeaderMap::new(), None, 1).is_none());
         }
     }
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{
-    Error, Request, Stream,
+    Error, Mode, Request, Stream,
     relay::{self, Track},
 };
 use reqwest::{
@@ -60,49 +60,96 @@ impl Formats {
         });
     }
 
-    fn pick(&self, height: u16) -> Result<&Video, Error> {
+    fn videos(&self) -> impl Iterator<Item = &Video> {
         self.video
             .iter()
             .filter(|v| v.muxed || !self.audio.is_empty())
-            .max_by_key(|v| {
-                let below = v.height <= height;
-                (
-                    below,
-                    if below { v.height } else { u16::MAX - v.height },
-                    v.fps,
-                    v.codec,
-                )
-            })
+    }
+
+    fn ranked(&self, height: u16, mode: &Mode) -> Vec<&Video> {
+        let mut videos: Vec<_> = self.videos().collect();
+        videos.reverse();
+        videos.sort_by_key(|v| {
+            let below = v.height <= height;
+            let avoid = matches!(mode, Mode::Recover(r) if r.avoid(&v.track, false));
+            (
+                !below,
+                v.height.abs_diff(height),
+                avoid,
+                std::cmp::Reverse((v.fps, v.codec)),
+            )
+        });
+        videos
+    }
+
+    #[cfg(test)]
+    fn pick(&self, height: u16) -> Result<&Video, Error> {
+        self.ranked(height, &Mode::Play)
+            .first()
+            .copied()
             .ok_or(Error::Unavailable)
     }
 
-    pub async fn open(&self, client: &Client, height: u16, prepare: bool) -> Result<Stream, Error> {
-        let video = self.pick(height)?;
-        let mut qualities: Vec<_> = self
-            .video
-            .iter()
-            .filter(|v| v.muxed || !self.audio.is_empty())
-            .map(|v| v.height)
-            .collect();
+    pub async fn open(&self, client: &Client, height: u16, mode: &Mode) -> Result<Stream, Error> {
+        let mut videos = self.ranked(height, mode);
+        let best = videos.first().ok_or(Error::Unavailable)?.height;
+        let mut qualities: Vec<_> = videos.iter().map(|v| v.height).collect();
         qualities.sort_unstable_by(|a, b| b.cmp(a));
         qualities.dedup();
-        let audio = if video.muxed {
-            &[][..]
-        } else {
-            self.audio.as_slice()
-        };
-        let relay = if prepare {
-            relay::start_checked(client, &video.track, audio).await?
-        } else {
-            relay::start(client, &video.track, audio).await?
-        };
-        Ok(Stream {
-            title: self.title.clone(),
-            height: video.height,
-            fps: video.fps,
-            qualities,
-            relay,
-        })
+        let fixed = matches!(mode, Mode::Switch | Mode::Recover(_));
+        if fixed && best != height {
+            return Err(Error::Unavailable);
+        }
+        // Only a new video may fall back to a lower resolution.
+        videos.retain(|v| v.height == best || (!fixed && v.height < best));
+        let tracks = &self.audio;
+        let mut sound: Vec<_> = tracks.iter().collect();
+        if let Mode::Recover(recovery) = mode {
+            sound.sort_by_key(|track| recovery.avoid(track, true));
+        }
+        sound.truncate(3);
+        let preferred = videos.first().ok_or(Error::Unavailable)?.muxed;
+        let mut failure = Error::Playback;
+        for muxed in [preferred, !preferred] {
+            let mut candidates: Vec<_> = videos
+                .iter()
+                .copied()
+                .filter(|v| v.muxed == muxed && v.height == best)
+                .take(3)
+                .collect();
+            if let Some(lower) = videos.iter().find(|v| v.muxed == muxed && v.height < best) {
+                candidates.push(lower);
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            let tracks: Vec<_> = candidates.iter().map(|v| &v.track).collect();
+            let audio = if muxed { &[][..] } else { sound.as_slice() };
+            let (relay, index) = match relay::start_candidates(
+                client,
+                &tracks,
+                audio,
+                matches!(mode, Mode::Prepare),
+            )
+            .await
+            {
+                Err(Error::MediaDenied) => {
+                    failure = Error::MediaDenied;
+                    continue;
+                }
+                Err(Error::Playback) => continue,
+                result => result?,
+            };
+            let video = candidates[index];
+            return Ok(Stream {
+                title: self.title.clone(),
+                height: video.height,
+                fps: video.fps,
+                qualities,
+                relay,
+            });
+        }
+        Err(failure)
     }
 }
 
@@ -175,7 +222,7 @@ fn from_player(mut player: VideoPlayer, agent: &str) -> Result<Formats, Error> {
             if video.drm_track_type.is_some() || !video.drm_systems.is_empty() {
                 continue;
             }
-            if let Some(track) = Track::new(&video.url, headers.clone(), video.size) {
+            if let Some(track) = Track::new(&video.url, headers.clone(), video.size, video.itag) {
                 formats.video(
                     track,
                     video.height as u16,
@@ -195,7 +242,7 @@ fn from_player(mut player: VideoPlayer, agent: &str) -> Result<Formats, Error> {
         if audio.drm_track_type.is_some() || !audio.drm_systems.is_empty() {
             continue;
         }
-        if let Some(track) = Track::new(&audio.url, headers.clone(), Some(audio.size)) {
+        if let Some(track) = Track::new(&audio.url, headers.clone(), Some(audio.size), audio.itag) {
             let id = audio.track.map(|t| t.id);
             if selected.get_or_insert_with(|| id.clone()) == &id {
                 formats.audio.push(track);

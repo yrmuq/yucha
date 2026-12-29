@@ -3,7 +3,7 @@
 
 use super::{
     App, video_url,
-    youtube::{Error, Resolver, browser::Session},
+    youtube::{Error, Mode, Resolver, browser::Session},
 };
 use egui::Context;
 use std::time::{Duration, Instant};
@@ -109,10 +109,20 @@ impl App {
         } else {
             Session::current()
         };
-        if let Err(e) =
-            self.video
-                .resolver
-                .request(&item.path, height, route, session, self.video.recovering)
+        let mode = if self.video.recovering {
+            let Some(stream) = self.player.youtube_source() else {
+                return;
+            };
+            stream.recovery()
+        } else if switching {
+            Mode::Switch
+        } else {
+            Mode::Play
+        };
+        if let Err(e) = self
+            .video
+            .resolver
+            .request(&item.path, height, route, session, mode)
         {
             self.video_error(e);
         }
@@ -154,6 +164,7 @@ impl App {
             Error::Profile => 133,
             Error::Cookies => 9304,
             Error::Playback => 9305,
+            Error::MediaDenied => 9357,
             Error::Timeout => 9306,
         };
         self.diagnostics.record("video error", Some(id));
@@ -210,9 +221,8 @@ impl App {
                 if !self.video.recovering {
                     self.video.recovering = true;
                     self.request_video(stream.height, self.player.paused, true);
-                } else if stream.failed() {
-                    self.video.recovering = true;
-                    self.video_error(Error::Playback);
+                } else if let Some(error) = stream.failure() {
+                    self.video_error(error);
                 }
             }
             return;
@@ -242,17 +252,23 @@ impl App {
                 }
                 self.session.say("", status, "play");
             }
-            Some(Err(Error::LoginRequired))
+            Some(Err(error @ (Error::LoginRequired | Error::MediaDenied)))
                 if !self.player.loaded
                     && !self.dialog.visible()
                     && !self.video.switching
                     && !self.video.recovering
                     && let Some(item) = self.queue.current()
                     && !item.guest_only
-                    && self.services.prompt_login(ctx, &item.path) =>
+                    && (error != Error::MediaDenied || Session::current().is_none())
+                    && self.services.prompt_login(ctx, &item.path, error) =>
             {
                 self.queue.load_failed();
-                self.diagnostics.record("video error", Some(9348));
+                let id = if error == Error::MediaDenied {
+                    9357
+                } else {
+                    9348
+                };
+                self.diagnostics.record("video error", Some(id));
             }
             Some(Err(e)) => self.video_error(e),
             None => (),

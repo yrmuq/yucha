@@ -14,7 +14,7 @@ use reqwest::{Client, ClientBuilder};
 use rustypipe::client::RustyPipe;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use syncplay_client::{Proxy, ProxyKind};
@@ -36,6 +36,7 @@ pub enum Error {
     Profile,
     Cookies,
     Playback,
+    MediaDenied,
     Timeout,
 }
 
@@ -50,7 +51,15 @@ pub struct Stream {
 
 impl Stream {
     pub fn failed(&self) -> bool {
-        self.relay.failed.load(Ordering::Acquire)
+        self.failure().is_some()
+    }
+
+    pub fn failure(&self) -> Option<Error> {
+        self.relay.failure()
+    }
+
+    pub fn recovery(&self) -> Mode {
+        Mode::Recover(self.relay.recovery())
     }
 
     pub(crate) fn source(&self) -> &str {
@@ -191,10 +200,11 @@ impl Cache {
     }
 }
 
-enum Mode {
+pub enum Mode {
     Play,
+    Switch,
     Prepare,
-    Recover,
+    Recover(relay::Recovery),
     AfterLogin(RustyPipe),
 }
 
@@ -346,7 +356,7 @@ impl Resolver {
         height: u16,
         proxy: Option<Proxy>,
         session: Option<browser::Session>,
-        recover: bool,
+        mode: Mode,
     ) -> Result<(), Error> {
         self.cancel();
         let request = Request {
@@ -354,7 +364,6 @@ impl Resolver {
             proxy: proxy.map(route).transpose()?,
             session,
         };
-        let mode = if recover { Mode::Recover } else { Mode::Play };
         self.start(request, height, mode)
     }
 
@@ -458,15 +467,19 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         session: None,
         ..request.clone()
     };
-    let recover = matches!(mode, Mode::Recover);
+    if matches!(&mode, Mode::Recover(r) if r.limited()) {
+        return Err(Error::TryLater);
+    }
+    let recover = matches!(mode, Mode::Recover(_));
     if recover {
         cache.remove(&public);
         cache.remove(&request);
     }
     let attempt = async |source: &Request| {
         if let Some(formats) = cache.get(source) {
-            if let Ok(stream) = formats.open(&media, height, prepare).await {
-                return Ok(stream);
+            match formats.open(&media, height, &mode).await {
+                Err(Error::Playback | Error::MediaDenied | Error::Unavailable) => (),
+                result => return result,
             }
             cache.remove(source);
         }
@@ -480,10 +493,7 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
             .catch_unwind()
             .await
             .map_err(|_| Error::Network)??;
-        let stream = formats.open(&media, height, prepare).await?;
-        if recover && stream.height != height {
-            return Err(Error::Unavailable);
-        }
+        let stream = formats.open(&media, height, &mode).await?;
         cache.insert(source.clone(), formats);
         Ok::<_, Error>(stream)
     };
@@ -505,15 +515,18 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
     if recover && request.session.is_some() {
         return match attempt(&request).await {
             Ok(stream) => Ok(stream),
+            Err(Error::TryLater) => Err(Error::TryLater),
             Err(error) => guest().await.unwrap_or(Err(Error::Timeout)).or(Err(error)),
         };
     }
     match guest().await.unwrap_or(Err(Error::Timeout)) {
-        Err(Error::LoginRequired | Error::Playback | Error::Unavailable | Error::Player)
-            if request.session.is_some() =>
-        {
-            attempt(&request).await
-        }
+        Err(
+            Error::LoginRequired
+            | Error::Playback
+            | Error::MediaDenied
+            | Error::Unavailable
+            | Error::Player,
+        ) if request.session.is_some() => attempt(&request).await,
         result => result,
     }
 }
@@ -648,7 +661,13 @@ mod tests {
         let reject = tokio::spawn(async move {
             let _ = proxy.accept().await.unwrap();
         });
-        let result = resolve(req.clone(), 720, cache.clone(), Mode::Recover).await;
+        let result = resolve(
+            req.clone(),
+            720,
+            cache.clone(),
+            Mode::Recover(Default::default()),
+        )
+        .await;
         assert!(result.is_err());
         assert!(cache.get(&req).is_none());
         timeout(Duration::from_secs(2), reject)
@@ -694,11 +713,11 @@ mod tests {
         ));
         assert!(resolver.runtime.is_none());
         assert_eq!(
-            resolver.request(video, 720, Some(proxy.clone()), None, false),
+            resolver.request(video, 720, Some(proxy.clone()), None, Mode::Play),
             Err(Error::Proxy)
         );
         assert_eq!(
-            resolver.request("https://example.com/", 720, None, None, false),
+            resolver.request("https://example.com/", 720, None, None, Mode::Play),
             Err(Error::InvalidUrl)
         );
         assert!(!resolver.pending());

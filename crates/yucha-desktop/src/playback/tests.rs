@@ -133,7 +133,9 @@ fn online() {
     assert!(player.available());
     for (quality, position) in [(720, 5.), (1080, 0.)] {
         let start = Instant::now();
-        resolver.request(&url, quality, None, None, false).unwrap();
+        resolver
+            .request(&url, quality, None, None, crate::youtube::Mode::Play)
+            .unwrap();
         let stream = loop {
             if let Some(result) = resolver.poll() {
                 break result.unwrap();

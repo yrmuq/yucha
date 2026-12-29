@@ -15,7 +15,8 @@
 - Verify YouTube sign-in online through the playback proxy before saving a reference to the selected browser profile or Netscape `cookies.txt` file. Keep account data out of room messages and media requests. Read older selections and imported sessions. Clearing access removes the reference and any legacy copy held by Yucha while preserving the original profile and user-selected file.
 - Stream YouTube data as it arrives and resume at the first missing byte after a short interruption so a slow request cannot hold back already downloaded data.
 - Give seeks priority over speculative downloads to avoid waiting on abandoned ranges. Prepare only the next playlist item when playback has enough data, without opening a browser session. Keep cached sources separate by proxy and profile.
-- Recover a failed YouTube source once at the current quality, position and pause state to avoid restarting the video or advancing the room playlist.
+- Try alternate YouTube encodings independently. Only a new video may fall back to a lower resolution. Keep the chosen language and stop retries on a rate limit.
+- Recover a failed YouTube source once at the current quality, position and pause state. Prefer a different encoding for the failed track to avoid repeating the same interruption.
 - Apply system proxy settings only to YouTube and update checks when the app proxy is off. Keep the local media connection on loopback.
 - If an enabled proxy fails, block YouTube and update requests to avoid silently switching to a direct connection. Apply this to Syncplay only when room traffic is routed through that proxy.
 - Send private attention alerts only when the server and recipient both advertise support. Clicking other users must leave the panel open and remain inert on standard Syncplay servers.

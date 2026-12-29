@@ -33,7 +33,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
 - Yucha prioritizes the new position after a seek. Once playback has enough data, it prepares the next YouTube video without signing in. Yucha can reuse recently resolved links for up to 30 minutes.
 - The player uses hardware decoding when supported and switches to software if needed.
-- RustyPipe opens YouTube videos anonymously first. If an audio stream is unavailable at startup, Yucha tries another encoding in the same language. You can enable signed-in retries for videos you choose. Neither package requires Python. If playback stalls, Yucha tries to recover once at the current quality, position and pause state.
+- RustyPipe opens YouTube videos anonymously first. If the first stream fails, Yucha tries other video formats and audio tracks in the same language. When opening a new video, it can also try a lower resolution. You can enable signed-in retries for videos you choose. Neither package requires Python. If playback stalls, Yucha tries to recover once at the current quality, position and pause state.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.

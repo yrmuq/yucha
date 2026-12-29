@@ -31,6 +31,7 @@ pub(super) struct YouTube {
     file: Option<Session>,
     pub checking: Option<Check>,
     pub retry: Option<String>,
+    pub media_denied: bool,
     found: Discovery,
     browser: usize,
     profile: usize,
@@ -167,7 +168,8 @@ impl YouTube {
             }
         }
         if let Some(watch) = &self.retry {
-            ui.label(RichText::new(tr(9355)).color(view.p.text));
+            let message = if self.media_denied { 9358 } else { 9355 };
+            ui.label(RichText::new(tr(message)).color(view.p.text));
             ui.hyperlink_to(tr(9356).as_ref(), watch);
         }
         self.poll_picker(error);
