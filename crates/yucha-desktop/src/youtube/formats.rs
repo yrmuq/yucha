@@ -19,6 +19,7 @@ struct Video {
     fps: u16,
     codec: u8,
     muxed: bool,
+    damaged: bool,
 }
 
 pub(super) struct Formats {
@@ -58,7 +59,14 @@ impl Formats {
         );
     }
 
-    fn video(&mut self, track: Track, height: u16, fps: u16, codec: &str, muxed: bool, hdr: bool) {
+    fn video(&mut self, track: Track, video: &yucha_youtube::Video, incomplete_audio: bool) {
+        let (height, fps, codec, muxed, hdr) = (
+            video.height,
+            video.fps,
+            video.mime.as_str(),
+            video.combined,
+            video.hdr,
+        );
         if height == 0 {
             return;
         }
@@ -75,6 +83,7 @@ impl Formats {
             fps,
             codec: codec + 4 * u8::from(!hdr),
             muxed,
+            damaged: video.track.damaged || (!muxed && incomplete_audio),
         });
     }
 
@@ -90,6 +99,10 @@ impl Formats {
             .videos()
             .filter(|v| v.height <= height && (!fixed || v.height == height))
             .collect();
+        // Avoid truncated sources, but preserve explicit quality requests with only one option.
+        if videos.iter().any(|v| !v.damaged) {
+            videos.retain(|v| !v.damaged);
+        }
         // bestvideo[height<=H]+bestaudio/best[height<=H] from the stable player.
         videos.sort_by_key(|v| {
             let avoid = matches!(mode, Mode::Recover(r) if r.avoid(&v.track, false));
@@ -203,7 +216,7 @@ pub(super) async fn native(request: &Request, client: &YoutubeClient) -> Result<
         return Err(Error::Cookies);
     }
     let info = client
-        .video(id)
+        .playback(id)
         .await
         .map_err(|e| player_error(e, client.signed_in()))?;
     direct::adapt(info, client.user_agent())
@@ -310,6 +323,24 @@ mod tests {
         );
         let formats = formats(&data).unwrap();
         assert_eq!(formats.audio.len(), 2);
+    }
+
+    #[test]
+    fn prefer_complete_playback_over_part_of_a_high_quality_track() {
+        let mut high = video(1080, 60, "avc1");
+        high["approxDurationMs"] = json!("3000");
+        let data = player(vec![], vec![high, video(720, 30, "vp9"), audio()]);
+        let choices = formats(&data).unwrap();
+        assert_eq!(choices.pick(1080).unwrap().height, 720);
+        let mut short = audio();
+        short["approxDurationMs"] = json!("3000");
+        let data = player(
+            vec![video(720, 30, "avc1")],
+            vec![video(480, 30, "vp9"), short],
+        );
+        let choices = formats(&data).unwrap();
+        assert!(choices.pick(720).unwrap().muxed);
+        assert_eq!(choices.pick(480).unwrap().height, 480);
     }
 
     #[test]

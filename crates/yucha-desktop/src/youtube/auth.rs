@@ -23,6 +23,26 @@ pub(super) fn guest(proxy: Option<&Url>) -> Result<YoutubeClient, Error> {
 
 pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<YoutubeClient, Error> {
     let builder = super::client(proxy)?;
+    YoutubeClient::verify(builder, cookies(session).await?)
+        .await
+        .map_err(login_error)
+}
+
+pub(super) async fn saved(proxy: Option<&Url>, session: &Session) -> Result<YoutubeClient, Error> {
+    let builder = super::client(proxy)?;
+    YoutubeClient::saved(builder, cookies(session).await?).map_err(login_error)
+}
+
+fn login_error(error: ClientError) -> Error {
+    match error {
+        ClientError::InvalidSession | ClientError::LoginRequired => Error::Cookies,
+        ClientError::Timeout => Error::Timeout,
+        ClientError::TryLater => Error::TryLater,
+        _ => Error::Unavailable,
+    }
+}
+
+async fn cookies(session: &Session) -> Result<String, Error> {
     let header = match session {
         Session::Imported(path) => {
             let path = path.clone();
@@ -50,13 +70,7 @@ pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<You
     if header.is_empty() || header.len() > 32768 {
         return Err(Error::Cookies);
     }
-    YoutubeClient::verify(builder, header)
-        .await
-        .map_err(|error| match error {
-            ClientError::InvalidSession | ClientError::LoginRequired => Error::Cookies,
-            ClientError::Timeout => Error::Timeout,
-            _ => Error::Unavailable,
-        })
+    Ok(header)
 }
 
 fn profile(key: &str, path: &Path) -> Result<GetCookiesOptions, Error> {

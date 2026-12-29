@@ -184,13 +184,18 @@ impl Track {
             shared.prime(last_block(total));
         }
         let media = Media {
-            failure: Arc::default(),
+            failure: shared.failure.clone(),
             encoding: self.encoding(),
             worker: tokio::spawn(shared.clone().run(self.clone(), client.clone())),
             shared,
         };
         {
-            let header = available(&mut progress, 7).await?;
+            // A parallel range can be rejected while the first bytes are still in flight.
+            let header = tokio::select! {
+                biased;
+                error = media.shared.rejected() => return Err(error),
+                result = available(&mut progress, 7) => result?,
+            };
             if !header.bytes.starts_with(b"\x1aE\xdf\xa3")
                 && header.bytes.get(4..8) != Some(b"ftyp")
             {
@@ -340,11 +345,38 @@ struct Scheduler {
     size: OnceLock<u64>,
     cache: Mutex<Cache>,
     changed: Notify,
+    failure: Arc<OnceLock<Error>>,
+    failed: Notify,
 }
 
 type Download<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 impl Scheduler {
+    async fn rejected(&self) -> Error {
+        if let Some(&error) = self.failure.get() {
+            return error;
+        }
+        self.failed.notified().await;
+        *self.failure.get().unwrap()
+    }
+
+    fn reject_startup(&self, start: u64, error: Error) {
+        if start > BLOCK {
+            return;
+        }
+        // Only report failures on the startup path. A seek may abandon a speculative range.
+        let cache = self.cache.lock().unwrap();
+        if (start < cache.warm
+            || cache
+                .readers
+                .iter()
+                .any(|&(first, last)| first <= start && start <= last))
+            && self.failure.set(error).is_ok()
+        {
+            self.failed.notify_one();
+        }
+    }
+
     async fn run(self: Arc<Self>, track: Track, client: Client) {
         let mut active: Vec<(watch::Sender<Progress>, Download<'_>)> = Vec::new();
         loop {
@@ -359,14 +391,15 @@ impl Scheduler {
                 {
                     continue;
                 }
-                let (track, client, size) = (&track, &client, &self.size);
+                let (track, client, shared) = (&track, &client, self.as_ref());
                 active.push((
                     block.data.clone(),
                     Box::pin(async move {
                         if let Err(e) = track
-                            .download(client, size, block.start, end, &block.data)
+                            .download(client, &shared.size, block.start, end, &block.data)
                             .await
                         {
+                            shared.reject_startup(block.start, e);
                             block.data.send_modify(|p| p.failed = Some(e));
                         }
                     }),
@@ -573,33 +606,20 @@ async fn start_checked(
         .map(|p| p.0)
 }
 
+type Selected = (usize, Media);
+
 async fn first_available(
     client: &Client,
     tracks: &[&Track],
-    audio: bool,
     check_next: bool,
-) -> Result<(usize, Media), Error> {
-    let mut failure = Error::Playback;
-    for (index, track) in tracks.iter().enumerate() {
-        let prepare = async {
-            let media = track.prepare(client, check_next).await?;
-            // A playable header can be followed by a denial on the very next audio range.
-            if !check_next
-                && (audio || tracks.len() > 1)
-                && media.shared.size.get().is_some_and(|&n| n > BLOCK)
-            {
-                let mut second = media
-                    .shared
-                    .cache
-                    .lock()
-                    .unwrap()
-                    .block(BLOCK)
-                    .data
-                    .subscribe();
-                drop(available(&mut second, 0).await?);
-            }
-            Ok(media)
-        };
+    start: usize,
+    mut failure: Error,
+) -> Result<Selected, Error> {
+    if failure == Error::TryLater {
+        return Err(failure);
+    }
+    for (index, track) in tracks.iter().enumerate().skip(start) {
+        let prepare = track.prepare(client, check_next);
         let result = if index + 1 < tracks.len() {
             timeout(Duration::from_secs(4), prepare)
                 .await
@@ -617,26 +637,66 @@ async fn first_available(
     Err(failure)
 }
 
+// Keep a ready track warm while its counterpart opens. A rejection during that time
+// advances only the affected track. Once both headers are valid, hand off immediately.
+async fn choose(
+    client: &Client,
+    videos: &[&Track],
+    audio: &[&Track],
+    check_next: bool,
+) -> Result<(Selected, Option<Media>), Error> {
+    async fn rejected(selected: &Option<Selected>) -> (usize, Error) {
+        let Some((index, media)) = selected else {
+            return std::future::pending().await;
+        };
+        (index + 1, media.shared.rejected().await)
+    }
+    let mut video = None;
+    let mut sound = None;
+    let mut open_video = std::pin::pin!(first_available(
+        client,
+        videos,
+        check_next,
+        0,
+        Error::Playback
+    ));
+    let mut open_audio = std::pin::pin!(first_available(
+        client,
+        audio,
+        check_next,
+        0,
+        Error::Playback
+    ));
+    loop {
+        tokio::select! {
+            biased;
+            (next, error) = rejected(&video) => {
+                video = None;
+                open_video.set(first_available(client, videos, check_next, next, error));
+            }
+            (next, error) = rejected(&sound) => {
+                sound = None;
+                open_audio.set(first_available(client, audio, check_next, next, error));
+            }
+            result = &mut open_video, if video.is_none() => video = Some(result?),
+            result = &mut open_audio, if !audio.is_empty() && sound.is_none() => sound = Some(result?),
+            _ = std::future::ready(()), if video.is_some() && (audio.is_empty() || sound.is_some()) => {
+                return Ok((video.unwrap(),sound.map(|(_, media)| media)));
+            }
+        }
+    }
+}
+
 pub(super) async fn start_candidates(
     client: &Client,
     videos: &[&Track],
     audio: &[&Track],
     check_next: bool,
 ) -> Result<(Arc<Relay>, usize), Error> {
-    // Switching a failed encoding must not discard the other track's buffered data.
-    let ((selected, video), audio) =
-        tokio::try_join!(first_available(client, videos, false, check_next), async {
-            if audio.is_empty() {
-                Ok(None)
-            } else {
-                first_available(client, audio, true, check_next)
-                    .await
-                    .map(|(_, media)| Some(media))
-            }
-        })?;
     let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| Error::Playback)?;
+    let ((selected, video), audio) = choose(client, videos, audio, check_next).await?;
     let address = socket.local_addr().map_err(|_| Error::Playback)?;
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::Playback)?;
@@ -824,7 +884,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn video_fallback_keeps_the_ready_audio_and_checks_the_next_range() {
+    async fn video_fallback_keeps_the_ready_audio_when_the_first_range_is_rejected() {
         let (first, failed, client) = origin().await;
         let (second, video, _) = origin().await;
         let (sound, audio, _) = origin().await;
@@ -832,9 +892,7 @@ mod tests {
             reply(&mut request(server, "0-1048575").await, "0-7/8", 8, HEADER).await;
         };
         let reject = async {
-            let mut socket = request(&failed, "0-1048575").await;
-            reply(&mut socket, "0-1048575/2097152", 1048576, HEADER).await;
-            request(&failed, "1048576-2097151")
+            request(&failed, "0-1048575")
                 .await
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .await
@@ -855,56 +913,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dont_publish_audio_before_the_second_range_arrives() {
-        let (track, server, client) = origin().await;
-        let tracks = [&track];
-        let pending = first_available(&client, &tracks, true, false);
-        tokio::pin!(pending);
-        let upstream = async {
-            let mut first = request(&server, "0-1048575").await;
-            reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
-            let second = request(&server, "1048576-2097151").await;
-            (first, second)
-        };
-        let (_first, mut second) = tokio::select! {
-            result = upstream => result,
-            _ = &mut pending => panic!("published the audio header alone"),
-        };
-        assert!(
-            timeout(Duration::from_millis(310), &mut pending)
-                .await
-                .is_err()
-        );
+    async fn delayed_second_audio_range_does_not_gate_playback_and_can_signal_recovery() {
+        let (video, video_server, client) = origin().await;
+        let (audio, audio_server, _) = origin().await;
+        let serving = client.clone();
+        let tracks = [audio.clone()];
+        let task = tokio::spawn(async move { start(&serving, &video, &tracks).await });
+        reply(
+            &mut request(&video_server, "0-1048575").await,
+            "0-7/8",
+            8,
+            HEADER,
+        )
+        .await;
+        let mut first = request(&audio_server, "0-1048575").await;
+        reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
+        let mut second = request(&audio_server, "1048576-2097151").await;
+        let relay = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(relay.failure().is_none());
         second
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
-        assert!(matches!(pending.await, Err(Error::MediaDenied)));
+        timeout(Duration::from_secs(2), async {
+            while relay.failure().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(relay.failure(), Some(Error::MediaDenied));
+        assert!(relay.recovery().avoid(&audio, true));
+        assert!(!relay.recovery().avoid(&audio, false));
     }
 
     #[tokio::test]
-    async fn a_delayed_audio_denial_uses_the_next_track_without_waiting_for_full_blocks() {
-        let (bad, rejected, client) = origin().await;
-        let (good, ready, _) = origin().await;
-        let tracks = [&bad, &good];
-        let upstream = async {
-            let mut first = request(&rejected, "0-1048575").await;
-            reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
-            let mut second = request(&rejected, "1048576-2097151").await;
-            tokio::time::sleep(Duration::from_millis(310)).await;
-            second
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            let mut ok = request(&ready, "0-1048575").await;
-            reply(&mut ok, "0-1048575/2097152", 1048576, HEADER).await;
-            let mut next = request(&ready, "1048576-2097151").await;
-            reply(&mut next, "1048576-2097151/2097152", 1048576, b"x").await;
-            (ok, next)
+    async fn a_rejected_audio_range_while_waiting_for_video_selects_the_next_encoding() {
+        let (video, video_server, client) = origin().await;
+        let (bad, rejected, _) = origin().await;
+        let (mut good, ready, _) = origin().await;
+        good.itag = 2;
+        let task = tokio::spawn(async move { start(&client, &video, &[bad, good]).await });
+        let mut v = request(&video_server, "0-1048575").await;
+        let mut first = request(&rejected, "0-1048575").await;
+        reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
+        let mut second = request(&rejected, "1048576-2097151").await;
+        second
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        reply(&mut request(&ready, "0-1048575").await, "0-7/8", 8, HEADER).await;
+        reply(&mut v, "0-7/8", 8, HEADER).await;
+        let relay = task.await.unwrap().unwrap();
+        assert_eq!(relay.audio.as_ref().unwrap().0.0, 2);
+        assert!(relay.failure().is_none());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_on_the_parallel_block_stops_a_pending_header() {
+        let (mut track, server, client) = origin().await;
+        track.length = Some(2 * BLOCK);
+        let task = tokio::spawn(async move { start(&client, &track, &[]).await });
+        let a = incoming(&server).await;
+        let b = incoming(&server).await;
+        let (_first, mut second) = if a.1 == "0-1048575" {
+            (a.0, b.0)
+        } else {
+            (b.0, a.0)
         };
-        let (result, _servers) =
-            tokio::join!(first_available(&client, &tracks, true, false), upstream);
-        assert_eq!(result.unwrap().0, 1);
+        second
+            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(Error::TryLater)
+        ));
+    }
+
+    #[test]
+    fn unrelated_speculative_errors_do_not_invalidate_a_seek() {
+        let scheduler = Scheduler::default();
+        scheduler.prime(BLOCK);
+        let _seek = scheduler.window(12 * BLOCK, 13 * BLOCK - 1);
+        scheduler.reject_startup(BLOCK, Error::MediaDenied);
+        scheduler.reject_startup(15 * BLOCK, Error::Playback);
+        assert!(scheduler.failure.get().is_none());
     }
 
     #[tokio::test]
@@ -1102,22 +1203,22 @@ mod tests {
     #[tokio::test]
     async fn denial_after_start_signals_recovery_without_finishing_playback() {
         let (track, server, client) = origin().await;
-        let upstream = tokio::spawn(async move {
-            let mut first = request(&server, "0-1048575").await;
-            reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
-            request(&server, "1048576-2097151")
-                .await
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-        });
-        let relay = start(&client, &track, &[]).await.unwrap();
-        upstream.await.unwrap();
+        let serving = client.clone();
+        let copy = track.clone();
+        let task = tokio::spawn(async move { start(&serving, &copy, &[]).await });
+        let mut first = request(&server, "0-1048575").await;
+        reply(&mut first, "0-1048575/2097152", 1048576, HEADER).await;
+        let mut second = request(&server, "1048576-2097151").await;
+        let relay = task.await.unwrap().unwrap();
         assert!(relay.failure().is_none());
         let mut response = client
             .get(&relay.source)
             .header(RANGE, "bytes=1048576-")
             .send()
+            .await
+            .unwrap();
+        second
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
         timeout(Duration::from_secs(2), async {

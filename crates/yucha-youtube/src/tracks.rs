@@ -102,6 +102,7 @@ impl Track {
                 .or_else(|| number(&item["bitrate"]))
                 .unwrap_or_default(),
             damaged: number(&item["approxDurationMs"])
+                .filter(|ms| *ms != 0)
                 .zip(duration)
                 .is_some_and(|(ms, s)| ms < s.saturating_mul(500)),
         })
@@ -148,7 +149,6 @@ impl Streams {
             .and_then(number);
         let mut video = Vec::new();
         let mut audio = Vec::new();
-        let mut seen = HashSet::new();
         for (field, combined) in [("adaptiveFormats", false), ("formats", true)] {
             let Some(items) = player["streamingData"][field].as_array() else {
                 continue;
@@ -189,9 +189,6 @@ impl Streams {
                     let key = info["id"].as_str().unwrap_or_default();
                     let name = info["displayName"].as_str().unwrap_or_default();
                     let drc = item["isDrc"] == true;
-                    if !seen.insert((track.itag, key, drc)) {
-                        continue;
-                    }
                     let lower = name.to_ascii_lowercase();
                     let descriptive = lower.contains("descriptive");
                     let mut language = key.split('.').next().unwrap_or_default().to_owned();
@@ -218,17 +215,40 @@ impl Streams {
         }
         audio.sort_by_key(|a| {
             Reverse((
+                !a.track.damaged,
                 !a.descriptive,
                 a.original,
                 a.default,
-                !a.track.damaged,
                 a.track.bitrate,
                 a.channels,
                 a.sample_rate,
                 !a.drc,
             ))
         });
+        // Rank before deduplication so a truncated copy cannot hide the full encoding.
+        let mut languages = HashSet::new();
+        let mut audio_formats = HashSet::new();
+        audio.retain(|a| {
+            if !a.track.damaged {
+                languages.insert(a.language.clone());
+            } else if languages.contains(&a.language) {
+                return false;
+            }
+            audio_formats.insert((a.track.itag, a.id.clone(), a.drc))
+        });
         video.sort_by_key(|v| Reverse((!v.track.damaged, v.height, v.fps, v.track.bitrate)));
+        // The player applies its quality cap before deciding whether it needs a short fallback.
+        let mut video_formats = HashSet::new();
+        video.retain(|v| {
+            video_formats.insert((
+                v.track.itag,
+                v.height,
+                v.fps,
+                v.combined,
+                v.hdr,
+                v.mime.clone(),
+            ))
+        });
         let mut captions = Vec::new();
         if let Some(items) = player
             .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
@@ -286,9 +306,79 @@ mod tests {
     #[test]
     fn prefer_complete_original_audio_and_drop_duplicates() {
         let result = Streams::parse(&stream(), ID).unwrap();
-        assert_eq!(result.audio.len(), 3);
+        assert_eq!(result.audio.len(), 2);
         assert_eq!(result.audio[0].track.itag, 139);
+        assert_eq!(result.audio[1].language, "en");
+    }
+
+    #[test]
+    fn a_bad_duplicate_does_not_hide_good_audio_or_remove_an_unrelated_language() {
+        let mut data = stream();
+        let items = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        items.truncate(3);
+        let result = Streams::parse(&data, ID).unwrap();
+        assert_eq!(result.audio[0].language, "en");
+        assert_eq!(result.audio[1].language, "ru");
         assert!(result.audio[1].track.damaged);
+        let items = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        let mut good = items[2].clone();
+        good["approxDurationMs"] = json!("100000");
+        items.push(good);
+        let result = Streams::parse(&data, ID).unwrap();
+        assert_eq!(result.audio.len(), 2);
+        assert_eq!(result.audio[0].language, "ru");
+        assert!(!result.audio[0].track.damaged);
+    }
+
+    #[test]
+    fn prefer_intact_video_and_preserve_distinct_codecs_with_unknown_duration() {
+        let mut data = stream();
+        let items = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        items[0]["approxDurationMs"] = json!(20000);
+        let mut lower = items[0].clone();
+        lower["approxDurationMs"] = json!("0");
+        lower["height"] = json!(720);
+        lower["itag"] = json!(136);
+        items.push(lower.clone());
+        items.push(lower.clone());
+        lower["itag"] = json!(247);
+        lower["mimeType"] = json!("video/webm");
+        items.push(lower);
+        let result = Streams::parse(&data, ID).unwrap();
+        assert_eq!(result.video.len(), 3);
+        assert!(
+            result.video[..2]
+                .iter()
+                .all(|v| v.height == 720 && !v.track.damaged)
+        );
+        assert_ne!(result.video[0].track.itag, result.video[1].track.itag);
+        assert!(result.video[2].track.damaged);
+    }
+
+    #[test]
+    fn preserve_only_pair_and_keep_combined_fallback() {
+        let mut data = stream();
+        let items = data["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        items.remove(1);
+        items.truncate(2);
+        let result = Streams::parse(&data, ID).unwrap();
+        assert!(result.audio[0].track.damaged);
+        assert_eq!(result.video.len(), 1);
+        data["streamingData"]["formats"] = json!([{
+            "url":"https://cdn.googlevideo.com/videoplayback",
+            "itag":18,"height":360,"mimeType":"video/mp4"
+        }]);
+        let result = Streams::parse(&data, ID).unwrap();
+        assert_eq!(result.video.len(), 2);
+        assert!(result.video.iter().any(|v| v.combined));
     }
     #[test]
     fn stable_subtitle_preferences_and_origin_checks() {

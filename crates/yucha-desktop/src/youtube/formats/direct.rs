@@ -12,9 +12,10 @@ pub(super) fn adapt(info: VideoInfo, agent: &str) -> Result<Formats, Error> {
         Track::new(item.url.as_str(), headers.clone(), item.length, item.itag)
     };
     let mut formats = Formats::new(info.details.title);
+    let incomplete_audio = info.streams.audio.first().is_some_and(|a| a.track.damaged);
     for v in info.streams.video {
         if let Some(t) = track(&v.track) {
-            formats.video(t, v.height, v.fps, &v.mime, v.combined, v.hdr);
+            formats.video(t, &v, incomplete_audio);
         }
     }
     formats.add_soundtracks(&info.streams.audio, &info.streams.captions, track);

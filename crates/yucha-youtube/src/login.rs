@@ -12,17 +12,13 @@ pub(super) fn response_state(data: &Value) -> Option<bool> {
 }
 
 #[derive(Default)]
-struct State {
-    login: Option<bool>,
-    version: Option<String>,
+pub(super) struct State {
+    pub(super) login: Option<bool>,
+    pub(super) version: Option<String>,
 }
 
 pub(super) fn signed_in(page: &str) -> Option<bool> {
     parse(page)?.login
-}
-
-pub(super) fn web_version(page: &str) -> Option<String> {
-    parse(page)?.version
 }
 
 fn version(data: &Value) -> Option<String> {
@@ -41,7 +37,7 @@ fn version(data: &Value) -> Option<String> {
     .map(str::to_owned)
 }
 
-fn parse(page: &str) -> Option<State> {
+pub(super) fn parse(page: &str) -> Option<State> {
     if page.len() > super::MAX_PAGE {
         return None;
     }
@@ -149,13 +145,16 @@ mod tests {
     fn only_a_bounded_web_version_from_config_is_used() {
         let html =
             r#"<script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"2.20261229.00.00"});</script>"#;
-        assert_eq!(web_version(html).as_deref(), Some("2.20261229.00.00"));
+        assert_eq!(
+            parse(html).unwrap().version.as_deref(),
+            Some("2.20261229.00.00")
+        );
         let nested = r#"<script>ytcfg.set({"INNERTUBE_CONTEXT":{"client":{"clientVersion":"2.1"}}});</script>"#;
-        assert_eq!(web_version(nested).as_deref(), Some("2.1"));
+        assert_eq!(parse(nested).unwrap().version.as_deref(), Some("2.1"));
         for bad in ["", "2..3", "1a", "1/2", "3.4?test", &"9".repeat(65)] {
             let html =
                 format!(r#"<script>ytcfg.set({{"INNERTUBE_CLIENT_VERSION":"{bad}"}});</script>"#);
-            assert_eq!(web_version(&html), None);
+            assert_eq!(parse(&html).unwrap().version, None);
         }
     }
 

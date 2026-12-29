@@ -110,13 +110,20 @@ impl YoutubeClient {
         })
     }
 
-    /// Keep a checked session only in memory. A successful HTTP status alone is insufficient.
-    pub async fn verify(builder: ClientBuilder, cookies: String) -> Result<Self, ClientError> {
-        Self::guest(builder)?.with_session(cookies).await
+    /// Reopen an imported session. Validate it on the requested watch page.
+    pub fn saved(builder: ClientBuilder, cookies: String) -> Result<Self, ClientError> {
+        let session = session_header(cookies)?;
+        let mut client = Self::guest(builder)?;
+        client.session = Some(session);
+        Ok(client)
     }
 
-    async fn with_session(mut self, cookies: String) -> Result<Self, ClientError> {
-        self.session = Some(session_header(cookies)?);
+    /// An explicit import needs a positive sign-in check before saving the reference.
+    pub async fn verify(builder: ClientBuilder, cookies: String) -> Result<Self, ClientError> {
+        Self::saved(builder, cookies)?.check_sign_in().await
+    }
+
+    async fn check_sign_in(self) -> Result<Self, ClientError> {
         let page = self.fetch(self.http.get(HOME).build()?, MAX_PAGE).await?;
         let verified = tokio::task::spawn_blocking(move || login::signed_in(&page) == Some(true))
             .await
@@ -127,6 +134,7 @@ impl YoutubeClient {
         Ok(self)
     }
 
+    /// Whether this client sends account credentials. Each response still needs verification.
     pub fn signed_in(&self) -> bool {
         self.session.is_some()
     }
@@ -205,6 +213,15 @@ impl YoutubeClient {
     }
 
     pub async fn video(&self, id: &str) -> Result<VideoInfo, ClientError> {
+        self.load_video(id, true).await
+    }
+
+    /// Skip optional watch-page metadata such as chapter panels when opening tracks.
+    pub async fn playback(&self, id: &str) -> Result<VideoInfo, ClientError> {
+        self.load_video(id, false).await
+    }
+
+    async fn load_video(&self, id: &str, with_metadata: bool) -> Result<VideoInfo, ClientError> {
         let url = page_url(id)?;
         if !self.signed_in() {
             match self.player(id, None).await {
@@ -216,17 +233,37 @@ impl YoutubeClient {
         let signed = self.signed_in();
         let video_id = id.to_owned();
         let (info, version) = tokio::task::spawn_blocking(move || {
-            if signed && login::signed_in(&page) != Some(true) {
+            let version = if signed {
+                match login::parse(&page) {
+                    Some(state) if state.login == Some(true) => state.version,
+                    _ => return (Err(ClientError::InvalidSession), None),
+                }
+            } else {
+                None
+            };
+            let response = crate::player_response(&page);
+            // A wrapped player response can contain its own logout marker.
+            if signed
+                && response
+                    .as_ref()
+                    .is_ok_and(|p| login::response_state(p) == Some(false))
+            {
                 return (Err(ClientError::InvalidSession), None);
             }
-            let info = VideoInfo::from_page(&page, &video_id);
-            let version =
-                if signed && matches!(info, Err(Error::InvalidData | Error::NoDirectStreams)) {
-                    login::web_version(&page)
+            let info = response.and_then(|player| {
+                let data = if with_metadata {
+                    crate::initial_data(&page).ok()
                 } else {
                     None
                 };
-            (info.map_err(ClientError::Parse), version)
+                VideoInfo::from_player(&player, &video_id, data.as_ref())
+            });
+            match info {
+                Err(Error::InvalidData | Error::NoDirectStreams) => {
+                    (info.map_err(ClientError::Parse), version)
+                }
+                _ => (info.map_err(ClientError::Parse), None),
+            }
         })
         .await
         .map_err(|_| ClientError::Unavailable)?;
@@ -274,6 +311,23 @@ mod tests {
     }
 
     fn mock(pages: impl IntoIterator<Item = String>) -> (YoutubeClient, Arc<Mutex<Script>>) {
+        scripted(
+            YoutubeClient::guest(Client::builder().no_proxy()).unwrap(),
+            pages,
+        )
+    }
+
+    fn saved(pages: impl IntoIterator<Item = String>) -> (YoutubeClient, Arc<Mutex<Script>>) {
+        scripted(
+            YoutubeClient::saved(Client::builder().no_proxy(), COOKIE_FIXTURE.into()).unwrap(),
+            pages,
+        )
+    }
+
+    fn scripted(
+        mut client: YoutubeClient,
+        pages: impl IntoIterator<Item = String>,
+    ) -> (YoutubeClient, Arc<Mutex<Script>>) {
         let script = Arc::new(Mutex::new(Script {
             replies: pages
                 .into_iter()
@@ -281,7 +335,6 @@ mod tests {
                 .collect(),
             requests: vec![],
         }));
-        let mut client = YoutubeClient::guest(Client::builder().no_proxy()).unwrap();
         client.responses = Some(script.clone());
         (client, script)
     }
@@ -309,8 +362,10 @@ mod tests {
                 Some(ClientError::Parse(Error::WrongVideo))
             );
         }
-        let info = client.video(ID).await.unwrap();
+        let info = client.playback(ID).await.unwrap();
         assert_eq!(info.details.id, ID);
+        assert_eq!(info.details.title, "Title");
+        assert_eq!(info.streams.video[0].track.itag, 18);
         let script = script.lock().unwrap();
         assert_eq!(script.requests.len(), 1);
         let r = &script.requests[0];
@@ -353,12 +408,10 @@ mod tests {
 
     #[tokio::test]
     async fn verify_and_play_are_isolated_from_the_anonymous_pool() {
-        let (guest, script) = mock([LOGIN.into(), watch(LOGIN, sample()), sample().to_string()]);
-        let client = guest
-            .clone()
-            .with_session(COOKIE_FIXTURE.into())
-            .await
-            .unwrap();
+        let (client, script) = saved([LOGIN.into(), watch(LOGIN, sample()), sample().to_string()]);
+        let mut guest = YoutubeClient::guest(Client::builder().no_proxy()).unwrap();
+        guest.responses = Some(script.clone());
+        let client = client.check_sign_in().await.unwrap();
         assert!(client.signed_in());
         assert!(client.video(ID).await.is_ok());
         let external = client
@@ -383,22 +436,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_session_confirms_login_and_opens_tracks_in_one_watch_request() {
+        let (client, script) = saved([watch(LOGIN, sample())]);
+        let info = client.playback(ID).await.unwrap();
+        assert_eq!(info.details.id, ID);
+        assert_eq!(info.details.title, "Title");
+        assert_eq!(info.streams.video[0].track.itag, 18);
+        let script = script.lock().unwrap();
+        assert_eq!(script.requests.len(), 1);
+        let request = &script.requests[0];
+        assert_eq!(request.url().as_str(), page_url(ID).unwrap());
+        assert!(request.headers()[COOKIE].is_sensitive());
+    }
+
+    #[tokio::test]
+    async fn saved_login_needs_positive_confirmation_before_using_any_tracks() {
+        let mut player = sample();
+        player.as_object_mut().unwrap().remove("responseContext");
+        for marker in [GUEST, ""] {
+            let (client, script) = saved([watch(marker, player.clone())]);
+            assert_eq!(
+                client.playback(ID).await.err(),
+                Some(ClientError::InvalidSession)
+            );
+            assert_eq!(script.lock().unwrap().requests.len(), 1);
+        }
+        let mut blocked = sample();
+        blocked["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
+        let (client, _) = saved([watch(LOGIN, blocked)]);
+        assert_eq!(
+            client.playback(ID).await.err(),
+            Some(ClientError::Parse(Error::SignIn))
+        );
+    }
+
+    #[tokio::test]
+    async fn wrapped_player_logout_contradicts_the_page_login() {
+        let mut player = sample();
+        player["responseContext"]["mainAppWebResponseContext"]["loggedOut"] = Value::Bool(true);
+        let wrapped = serde_json::to_string(&player.to_string()).unwrap();
+        let html =
+            format!("{LOGIN}<script>var ytInitialPlayerResponse = JSON.parse({wrapped});</script>");
+        let (client, _) = saved([html]);
+        assert_eq!(
+            client.playback(ID).await.err(),
+            Some(ClientError::InvalidSession)
+        );
+    }
+
+    #[tokio::test]
     async fn web_player_requires_a_verified_response_and_uses_the_same_session() {
         for out in [false, true] {
             let mut initial = sample();
             initial["streamingData"] = json!({});
             let mut data = sample();
             data["responseContext"]["mainAppWebResponseContext"]["loggedOut"] = Value::Bool(out);
-            let (client, script) = mock([LOGIN.into(), watch(LOGIN, initial), data.to_string()]);
-            let signed = client.with_session(COOKIE_FIXTURE.into()).await.unwrap();
-            let result = signed.video(ID).await;
+            let (client, script) = saved([watch(LOGIN, initial), data.to_string()]);
+            let result = client.playback(ID).await;
             if out {
                 assert_eq!(result.err(), Some(ClientError::InvalidSession));
             } else {
                 assert!(result.is_ok());
             }
             let script = script.lock().unwrap();
-            let req = &script.requests[2];
+            assert_eq!(script.requests.len(), 2);
+            assert_eq!(script.requests[0].url().as_str(), page_url(ID).unwrap());
+            let req = &script.requests[1];
             assert_eq!(req.url().as_str(), PLAYER);
             assert!(req.headers()[COOKIE].is_sensitive());
             let body: Value =
@@ -423,14 +526,14 @@ mod tests {
             assert!(session_header(text.to_owned()).is_err());
         }
         for page in [GUEST, "", "<html>no account status</html>"] {
-            let (client, _) = mock([page.into()]);
+            let (client, _) = saved([page.into()]);
             assert_eq!(
-                client.with_session(COOKIE_FIXTURE.into()).await.err(),
+                client.check_sign_in().await.err(),
                 Some(ClientError::InvalidSession)
             );
         }
-        let (client, _) = mock([LOGIN.into(), watch(GUEST, sample())]);
-        let signed = client.with_session(COOKIE_FIXTURE.into()).await.unwrap();
+        let (client, _) = saved([LOGIN.into(), watch(GUEST, sample())]);
+        let signed = client.check_sign_in().await.unwrap();
         assert_eq!(
             signed.video(ID).await.err(),
             Some(ClientError::InvalidSession)

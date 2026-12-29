@@ -149,13 +149,39 @@ struct Guest {
     extractor: YoutubeClient,
 }
 
+struct MediaConnection {
+    proxy: Option<Url>,
+    client: Client,
+}
+
 #[derive(Default, Clone)]
 struct Cache {
+    media: Arc<Mutex<Option<MediaConnection>>>,
     entries: Arc<Mutex<VecDeque<Cached>>>,
     guest: Arc<Mutex<Option<Guest>>>,
 }
 
 impl Cache {
+    // Reuse idle media connections on this route. Never store account headers here.
+    fn media(&self, proxy: &Option<Url>) -> Result<Client, Error> {
+        let mut current = self.media.lock().map_err(|_| Error::Network)?;
+        if let Some(media) = current.as_ref()
+            && media.proxy == *proxy
+        {
+            return Ok(media.client.clone());
+        }
+        let client = client(proxy.as_ref())?
+            .referer(false)
+            .redirect(relay::media_redirects())
+            .build()
+            .map_err(|_| Error::Unavailable)?;
+        *current = Some(MediaConnection {
+            proxy: proxy.clone(),
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
     // Reuse the anonymous client and connection pool across videos on the same route.
     fn guest(&self, proxy: &Option<Url>) -> Result<YoutubeClient, Error> {
         let mut current = self.guest.lock().map_err(|_| Error::Network)?;
@@ -215,11 +241,30 @@ struct Preparation {
     request: Request,
     height: u16,
     started: Instant,
-    title: mpsc::Receiver<String>,
+    title: mpsc::Receiver<Result<String, Error>>,
+    retry_at: Option<Instant>,
+    retries: usize,
     task: JoinHandle<Result<Stream, Error>>,
 }
 
 impl Preparation {
+    fn matches(&self, request: &Request, height: u16) -> bool {
+        self.request == *request && self.height == height && self.started.elapsed() < LIFETIME
+    }
+
+    fn poll_title(&mut self, now: Instant) -> Option<String> {
+        match self.title.try_recv().ok()? {
+            Ok(title) => Some(title),
+            Err(Error::Network | Error::Timeout | Error::Playback | Error::Player) => {
+                if let Some(delay) = [10, 30].get(self.retries) {
+                    self.retry_at = Some(now + Duration::from_secs(*delay));
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     async fn take_ready(mut self) -> Option<Stream> {
         // A manual selection must not inherit the entire background timeout.
         timeout(Duration::from_millis(750), &mut self.task)
@@ -302,32 +347,40 @@ impl Resolver {
     ) -> Result<Option<String>, Error> {
         let watch = video_url(watch).ok_or(Error::InvalidUrl)?;
         let proxy = proxy.map(route).transpose()?;
-        if let Some(next) = &self.next
-            && next.request.watch == watch
-            && next.request.proxy == proxy
-            && next.height == height
-            && next.started.elapsed() < LIFETIME
-        {
-            return Ok(next.title.try_recv().ok());
-        }
-        self.next = None;
         let request = Request {
             watch,
             proxy,
             session: None,
         };
+        let mut retries = 0;
+        if let Some(next) = self.next.as_mut()
+            && next.matches(&request, height)
+        {
+            let now = Instant::now();
+            let title = next.poll_title(now);
+            if next.retry_at.is_none_or(|when| now < when) {
+                return Ok(title);
+            }
+            retries = next.retries + 1;
+        }
+        self.next = None;
         let background = request.clone();
         let cache = self.cache.clone();
         let (sender, title) = mpsc::channel();
         let task = self.runtime()?.spawn(async move {
-            let stream = timeout(
+            let result = timeout(
                 RESOLVE_TIMEOUT,
                 resolve(background, height, cache, Mode::Prepare),
             )
             .await
-            .map_err(|_| Error::Timeout)??;
-            let _ = sender.send(stream.title.clone());
-            Ok(stream)
+            .unwrap_or(Err(Error::Timeout));
+            let _ = sender.send(
+                result
+                    .as_ref()
+                    .map(|stream| stream.title.clone())
+                    .map_err(|e| *e),
+            );
+            result
         });
         self.next = Some(Preparation {
             request,
@@ -335,6 +388,8 @@ impl Resolver {
             started: Instant::now(),
             task,
             title,
+            retry_at: None,
+            retries,
         });
         Ok(None)
     }
@@ -391,14 +446,10 @@ impl Resolver {
     }
 
     fn start(&mut self, request: Request, height: u16, mode: Mode) -> Result<(), Error> {
-        let prepared = self.next.take().filter(|next| {
-            matches!(mode, Mode::Play)
-                && next.request.watch == request.watch
-                && next.request.proxy == request.proxy
-                && next.request.session.is_none()
-                && next.height == height
-                && next.started.elapsed() < LIFETIME
-        });
+        let prepared = self
+            .next
+            .take()
+            .filter(|next| matches!(mode, Mode::Play) && next.matches(&request, height));
         let (sender, receiver) = mpsc::sync_channel(1);
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
@@ -463,81 +514,87 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
     if prepare && request.session.is_some() {
         return Err(Error::Unavailable);
     }
-    let media = client(request.proxy.as_ref())?
-        .referer(false)
-        .redirect(relay::media_redirects())
-        .build()
-        .map_err(|_| Error::Unavailable)?;
-    let public = Request {
-        session: None,
-        ..request.clone()
-    };
+    let media = cache.media(&request.proxy)?;
     if matches!(&mode, Mode::Recover(r) if r.limited()) {
         return Err(Error::TryLater);
     }
     let recover = matches!(mode, Mode::Recover(_));
     if recover {
-        cache.remove(&public);
+        cache.remove(&Request {
+            session: None,
+            ..request.clone()
+        });
         cache.remove(&request);
     }
-    let attempt = async |source: &Request| {
-        if let Some(formats) = cache.get(source) {
-            match formats.open(&media, height, &mode).await {
-                Err(Error::Playback | Error::MediaDenied | Error::Unavailable) => (),
-                result => return result,
-            }
-            cache.remove(source);
+    let attempt = |source| fetch_source(source, height, &cache, &mode, &media);
+    open_source(&request, &mode, attempt).await
+}
+
+async fn fetch_source(
+    source: Request,
+    height: u16,
+    cache: &Cache,
+    mode: &Mode,
+    media: &Client,
+) -> Result<Stream, Error> {
+    if !matches!(mode, Mode::AfterLogin(_))
+        && let Some(formats) = cache.get(&source)
+    {
+        match formats.open(media, height, mode).await {
+            Err(Error::Playback | Error::MediaDenied | Error::Unavailable) => (),
+            result => return result,
         }
-        let extractor = match (&source.session, &mode) {
-            (Some(_), Mode::AfterLogin(extractor)) => extractor.clone(),
-            (Some(session), _) => auth::client(source.proxy.as_ref(), session).await?,
-            (None, _) => cache.guest(&source.proxy)?,
-        };
-        let formats = formats::native(source, &extractor).await?;
-        let stream = formats.open(&media, height, &mode).await?;
-        cache.insert(source.clone(), formats);
-        Ok::<_, Error>(stream)
+        cache.remove(&source);
+    }
+    let extractor = match (&source.session, mode) {
+        (Some(_), Mode::AfterLogin(extractor)) => extractor.clone(),
+        (Some(session), _) => auth::saved(source.proxy.as_ref(), session).await?,
+        (None, _) => cache.guest(&source.proxy)?,
     };
-    // Two retries for transient extraction failures. Never retry a site restriction.
-    let guest = || {
-        timeout(RESOLVE_TIMEOUT, async {
+    let formats = formats::native(&source, &extractor).await?;
+    let stream = formats.open(media, height, mode).await?;
+    cache.insert(source, formats);
+    Ok::<_, Error>(stream)
+}
+
+async fn open_source<T, F: Future<Output = Result<T, Error>>>(
+    request: &Request,
+    mode: &Mode,
+    attempt: impl Fn(Request) -> F,
+) -> Result<T, Error> {
+    let open = async |source: &Request| {
+        if !matches!(mode, Mode::Prepare) {
             for delay in [350, 700] {
-                match attempt(&public).await {
-                    Err(Error::Network | Error::Timeout) if !prepare => {
+                match attempt(source.clone()).await {
+                    Err(Error::Network | Error::Timeout) => {
                         tokio::time::sleep(Duration::from_millis(delay)).await
                     }
                     result => return result,
                 }
             }
-            attempt(&public).await
-        })
-    };
-    if matches!(mode, Mode::AfterLogin(_)) || (recover && request.session.is_some()) {
-        return match attempt(&request).await {
-            Err(signed) if signed == Error::Player || (recover && signed != Error::TryLater) => {
-                guest()
-                    .await
-                    .unwrap_or(Err(Error::Timeout))
-                    .map_err(|public| retry_error(public, signed))
-            }
-            result => result,
-        };
-    }
-    match guest().await.unwrap_or(Err(Error::Timeout)) {
-        Err(
-            first @ (Error::LoginRequired
-            | Error::Playback
-            | Error::MediaDenied
-            | Error::Unavailable
-            | Error::Player),
-        ) if request.session.is_some() => {
-            attempt(&request).await.map_err(|e| retry_error(first, e))
         }
-        result => result,
-    }
+        attempt(source.clone()).await
+    };
+    // A saved session belongs only to an explicitly selected item. Do not retry access refusals.
+    let signed = match open(request).await {
+        Err(err @ (Error::Player | Error::Profile | Error::Cookies))
+            if request.session.is_some()
+                && (err == Error::Player || !matches!(mode, Mode::AfterLogin(_))) =>
+        {
+            err
+        }
+        result => return result,
+    };
+    let public = Request {
+        session: None,
+        ..request.clone()
+    };
+    open(&public)
+        .await
+        .map_err(|error| retry_error(error, signed))
 }
 
-// A failed account lookup must not hide a known delivery error for the same video.
+// Keep a known media error when the signed-in format was unreadable.
 fn retry_error(public: Error, signed: Error) -> Error {
     match (public, signed) {
         (Error::TryLater, _) => Error::TryLater,
@@ -571,6 +628,86 @@ mod tests {
             watch: format!("https://www.youtube.com/watch?v={index:011}"),
             proxy: None,
             session: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_session_is_first_and_only_when_available() {
+        let mut req = request(0);
+        req.session = Some(browser::Session::Imported("fixture".into()));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let signed = open_source(&req, &Mode::Play, async |source| {
+            calls.borrow_mut().push(source.session.is_some());
+            Ok(source.session.is_some())
+        })
+        .await
+        .unwrap();
+        assert!(signed);
+        assert_eq!(*calls.borrow(), [true]);
+        for error in [
+            Error::TryLater,
+            Error::Blocked,
+            Error::Verification,
+            Error::MediaDenied,
+        ] {
+            let result = open_source(&req, &Mode::Play, async |source| {
+                assert!(source.session.is_some());
+                Err::<(), _>(error)
+            })
+            .await;
+            assert_eq!(result, Err(error));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_profile_uses_public_playback_without_repeating_the_signed_request() {
+        let mut req = request(0);
+        req.session = Some(browser::Session::Imported("fixture".into()));
+        req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
+        for cause in [Error::Profile, Error::Cookies, Error::Player] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            open_source(&req, &Mode::Switch, async |source| {
+                assert_eq!(source.proxy, req.proxy);
+                calls.borrow_mut().push(source.session.is_some());
+                if source.session.is_some() {
+                    Err(cause)
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(*calls.borrow(), [true, false]);
+        }
+    }
+
+    #[tokio::test]
+    async fn preparation_retries_only_transient_failures_and_never_replaces_a_signed_request() {
+        let now = Instant::now();
+        for (error, retries, delay) in [
+            (Error::Timeout, 0, Some(10)),
+            (Error::Network, 1, Some(30)),
+            (Error::Playback, 2, None),
+            (Error::TryLater, 0, None),
+            (Error::MediaDenied, 0, None),
+        ] {
+            let (sender, title) = mpsc::channel();
+            let mut prep = Preparation {
+                request: request(1),
+                height: 720,
+                started: now,
+                title,
+                retry_at: None,
+                retries,
+                task: tokio::spawn(async move { Err(error) }),
+            };
+            sender.send(Err(error)).unwrap();
+            assert!(prep.poll_title(now).is_none());
+            assert_eq!(prep.retry_at, delay.map(|n| now + Duration::from_secs(n)));
+            let mut signed = request(1);
+            assert!(prep.matches(&signed, 720));
+            signed.session = Some(browser::Session::Imported("fixture".into()));
+            assert!(!prep.matches(&signed, 720));
         }
     }
 
@@ -622,6 +759,8 @@ mod tests {
             height: 720,
             started: Instant::now(),
             title,
+            retry_at: None,
+            retries: 0,
             task,
         };
         timeout(Duration::from_secs(3), async {
@@ -644,9 +783,11 @@ mod tests {
             height: 720,
             started: Instant::now(),
             title,
+            retry_at: None,
+            retries: 0,
             task,
         });
-        sender.send("ready".to_owned()).unwrap();
+        sender.send(Ok("ready".to_owned())).unwrap();
         let title = resolver.prepare_next(&req.watch, 720, None).unwrap();
         assert_eq!(title.as_deref(), Some("ready"));
         assert!(!resolver.pending());
@@ -657,7 +798,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_connection_does_not_read_a_profile_or_bypass_the_proxy() {
+    async fn missing_saved_profile_keeps_the_public_fallback_on_the_same_proxy() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = proxy.local_addr().unwrap();
         let reject = tokio::spawn(async move {
@@ -675,7 +816,7 @@ mod tests {
             }),
         };
         let result = resolve(request, 720, Cache::default(), Mode::Play).await;
-        assert!(matches!(result, Err(Error::Network)));
+        assert!(matches!(result, Err(Error::Profile)));
         timeout(Duration::from_secs(2), reject)
             .await
             .unwrap()
