@@ -434,7 +434,6 @@ impl App {
             }
             Action::TogglePause if self.video_busy() && !self.player.loaded => {}
             Action::TogglePause if !self.player.loaded && !self.eof && self.is_youtube() => {
-                self.queue.allow_current_session();
                 self.resolve_video(self.store.data().appearance.youtube_quality, false)
             }
             Action::TogglePause if !self.player.loaded && !self.eof => self.choose(ctx, false),
@@ -521,6 +520,10 @@ impl App {
                     self.apply(action);
                 }
             }
+        }
+        if self.video.waiting_for_frame && self.player.loaded && self.player.frame().is_some() {
+            self.video.waiting_for_frame = false;
+            self.diagnostics.record("YouTube first frame", None);
         }
         if self.fit_on_load
             && self.player.loaded

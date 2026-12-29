@@ -3,10 +3,11 @@
 
 use crate::{
     App,
-    chrome::text,
+    chrome::{line_label, text},
     icons, motion,
     palette::Palette,
     room::{FADE, NOTICE, READY},
+    sidebar::{bold, medium},
 };
 use egui::{Color32 as C, FontId, Rect, Ui, pos2, vec2};
 use std::time::{Duration, Instant};
@@ -31,6 +32,25 @@ pub fn person(c: Palette, name: &str, me: &str) -> C {
     } else {
         green
     }
+}
+
+pub(super) fn message_line(
+    msg: &crate::room::Message,
+    me: &str,
+    font: f32,
+    c: Palette,
+    color: C,
+) -> egui::text::LayoutJob {
+    let mut row = egui::text::LayoutJob::default();
+    if !msg.name.is_empty() {
+        row.append(
+            &format!("{}: ", msg.name),
+            0.,
+            egui::TextFormat::simple(bold(font), person(c, &msg.name, me)),
+        );
+    }
+    row.append(&msg.text, 0., egui::TextFormat::simple(medium(font), color));
+    row
 }
 
 pub fn connection_color(connected: bool, connecting: bool, dark: bool) -> C {
@@ -136,7 +156,7 @@ impl App {
             }
             let width = (ui
                 .painter()
-                .layout_no_wrap(value.to_owned(), FontId::proportional(size), c.text)
+                .layout_no_wrap(value.to_owned(), medium(size), c.text)
                 .size()
                 .x
                 + 62.)
@@ -207,9 +227,9 @@ impl App {
             readiness.truncate(slots.saturating_sub(files.len()));
         }
         let status_size = (size - 2.).max(13.);
-        let measure = |label: &str, size| {
+        let measure = |label: &str, font: FontId| {
             ui.painter()
-                .layout_no_wrap(label.to_owned(), FontId::proportional(size), c.text)
+                .layout_no_wrap(label.to_owned(), font, c.text)
                 .size()
                 .x
                 .ceil()
@@ -220,8 +240,9 @@ impl App {
         let mut name_width = 0f32;
         let mut label_width = 0f32;
         for (user, status, _) in files.iter().chain(&readiness) {
-            name_width = name_width.max(measure(&user.username, size));
-            label_width = label_width.max(measure(&self.lang.tr(status.label()), status_size));
+            name_width = name_width.max(measure(&user.username, bold(size)));
+            label_width =
+                label_width.max(measure(&self.lang.tr(status.label()), medium(status_size)));
         }
         let w = (name_width + label_width + MARK + 2. * PAD).min(left_width);
         let space = w - 2. * PAD - MARK;
@@ -243,12 +264,13 @@ impl App {
                     vec2(w - 2. * PAD, row_height),
                 );
                 let name = r.with_max_x(name_right);
-                text(
+                line_label(
                     ui,
                     name,
                     &user.username,
-                    size,
+                    bold(size),
                     person(c, &user.username, &s.name).gamma_multiply(opacity),
+                    false,
                 );
                 let mark = name.right_center() + vec2(MARK / 2., 0.);
                 let color = match status {
@@ -288,22 +310,7 @@ impl App {
         let mut lines = Vec::new();
         let mut height = 0.;
         for m in s.notices.iter().rev() {
-            let mut job = egui::text::LayoutJob::default();
-            let format = |color| egui::TextFormat {
-                font_id: FontId::proportional(size),
-                color,
-                ..Default::default()
-            };
-            if !m.name.is_empty() {
-                let mut name = format(person(c, &m.name, &s.name));
-                name.font_id = crate::sidebar::bold(size);
-                job.append(&m.name, 0., name);
-            }
-            job.append(
-                &m.text,
-                if m.name.is_empty() { 0. } else { 12. },
-                format(c.text),
-            );
+            let mut job = message_line(m, &s.name, size, c, c.text);
             let pad = if m.icon.is_empty() { 32. } else { 55. };
             job.wrap.max_width = (area.width() - pad).max(28.);
             job.wrap.max_rows = 4;

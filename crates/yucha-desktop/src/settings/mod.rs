@@ -13,7 +13,7 @@ mod pages;
 pub(crate) mod rooms;
 mod tabbar;
 pub(crate) use menus::{cache_families, dropdown};
-pub(crate) use tabbar::pills;
+pub(crate) use tabbar::{pills, pills_with_font};
 
 use crate::{CHANNEL, VERSION, motion, palette::Palette};
 pub(crate) use controls::{Look, View, toggle};
@@ -544,8 +544,8 @@ impl View<'_> {
             ui.add_space(12.);
         });
         self.section(ui, 9007, |ui| {
-            self.toggle(ui, 77, &mut a.dev_tab);
             components::show(self, ui);
+            self.toggle(ui, 77, &mut a.dev_tab);
         });
         check
     }

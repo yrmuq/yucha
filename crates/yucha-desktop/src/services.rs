@@ -186,6 +186,9 @@ impl App {
         self.dialog.visible() || self.services.dialog.is_some() || self.services.closing.is_some()
     }
     pub fn add_link(&mut self) {
+        self.video
+            .resolver
+            .warm_link(self.store.data().appearance.youtube_quality);
         self.popup = super::bar::Control::None;
         self.quick = false;
         self.services.error = None;

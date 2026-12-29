@@ -289,3 +289,40 @@ fn switching_youtube_videos_with_two_viewers() {
     });
     assert!(matches!(first, Event::Player(PlayerAction::Seek(12.))));
 }
+
+#[test]
+#[ignore = "runs a separately installed Syncplay or yucha server on loopback"]
+fn late_joiner_only_opens_a_new_share() {
+    let (_server, mut login) = server();
+    let (alice, _) = connect(&login);
+    let url = "https://www.youtube.com/watch?v=abcdefghijk";
+    let mut media = Media::new(url, 0, 60.);
+    media.youtube = Some(Youtube {
+        title: "Example".into(),
+        height: 720,
+    });
+    alice.send(Command::Media(Some(media))).unwrap();
+    alice.send(Command::Share(url.into())).unwrap();
+    wait(
+        &alice,
+        |event| matches!(event, Event::Playlist { files, .. } if files == &[url]),
+    );
+
+    login.username = "Bob".into();
+    let (bob, _) = connect(&login);
+    alice.send(Command::Chat("joined".into())).unwrap();
+    wait(&bob, |event| {
+        assert!(
+            !matches!(event, Event::Shared { .. }),
+            "Replayed history at join"
+        );
+        matches!(event,Event::Chat { text, .. } if text == "joined")
+    });
+    for _ in 0..2 {
+        alice.send(Command::Share(url.into())).unwrap();
+        wait(
+            &bob,
+            |event| matches!(event,Event::Shared{user,url:link} if user=="Alice" && link==url),
+        );
+    }
+}

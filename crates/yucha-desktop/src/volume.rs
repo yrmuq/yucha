@@ -7,7 +7,7 @@ use crate::{
     chrome, motion,
     palette::Palette,
 };
-use egui::{Align2, Context, FontId, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, vec2};
+use egui::{Align2, Context, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, vec2};
 use std::time::{Duration, Instant};
 use yucha_core::player::Action;
 
@@ -40,7 +40,7 @@ impl App {
         self.motion.flash = Some(Instant::now());
     }
 
-    pub(crate) fn volume_panel(&mut self, ctx: &Context, c: Palette, anchor: Pos2) {
+    pub(crate) fn volume_panel(&mut self, ctx: &Context, c: Palette, anchor: Pos2, opened: bool) {
         let recent = self
             .motion
             .flash
@@ -127,7 +127,7 @@ impl App {
                     digits,
                     Align2::CENTER_CENTER,
                     format!("{:.0}", changed.unwrap_or(level)),
-                    FontId::proportional(14.),
+                    crate::sidebar::medium(14.),
                     c.text,
                 );
                 if let Some(value) = changed {
@@ -135,6 +135,12 @@ impl App {
                 }
             })
             .response;
+        if !opened && ctx.input(|i| i.pointer.primary_clicked()) && response.clicked_elsewhere() {
+            self.popup = Control::None;
+            self.motion.flash = None;
+            ctx.request_repaint();
+            return;
+        }
         if response.contains_pointer() {
             if self.popup != Control::Volume {
                 self.motion.flash = Some(Instant::now());
@@ -164,7 +170,18 @@ fn slider_input(ui: &mut Ui, area: Rect, vertical: bool, volume: f64, maximum: f
     if vertical {
         slider = slider.vertical();
     }
-    ui.place(area, slider).changed().then_some(value)
+    // egui aligns a vertical slider at the left of the supplied rectangle.
+    let thickness = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
+    let bounds = if vertical {
+        vec2(thickness, area.height())
+    } else {
+        vec2(area.width(), thickness)
+    };
+    ui.place(Rect::from_center_size(area.center(), bounds), slider)
+        .changed()
+        .then_some(value)
 }
 
 #[cfg(test)]

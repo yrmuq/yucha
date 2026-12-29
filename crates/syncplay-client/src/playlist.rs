@@ -123,6 +123,8 @@ pub(crate) struct Queue {
     pub index: Option<usize>,
     pub previous: Option<Vec<String>>,
     pub had_index: bool,
+    pub received_playlist: bool,
+    pub last_share: Option<u64>,
     pub restore: bool,
     pub awaiting_echo: bool,
     // Apply automatic removal only after the server echoes the requested advance.

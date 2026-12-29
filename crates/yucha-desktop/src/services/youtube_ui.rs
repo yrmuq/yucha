@@ -68,9 +68,7 @@ impl YouTube {
 
     pub fn retry_target(&self, current: Option<&yucha_core::playlist::Entry>) -> Option<&str> {
         let item = current?;
-        self.retry
-            .as_deref()
-            .filter(|watch| !item.guest_only && *watch == item.path)
+        self.retry.as_deref().filter(|watch| *watch == item.path)
     }
 
     fn browser_link(&self, watch: &str) -> String {
@@ -317,8 +315,6 @@ mod tests {
         let mut form = YouTube::default();
         assert!(form.retry_target(queue.current()).is_none());
         form.retry = Some(queue.current().unwrap().path.clone());
-        assert!(form.retry_target(queue.current()).is_none());
-        queue.select(0);
         let watch = form.retry_target(queue.current()).unwrap().to_owned();
         assert_eq!(form.browser_link(&watch), watch);
         form.position = 86.9;

@@ -11,8 +11,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -114,14 +116,7 @@ pub(super) fn languages() -> String {
     subtitle_languages(&locale())
 }
 
-fn command(
-    dir: &Path,
-    request: &Request,
-    height: u16,
-    languages: &str,
-    jar: Option<&Path>,
-    diagnostic: bool,
-) -> Command {
+fn lookup(dir: &Path, height: u16, languages: &str, diagnostic: bool) -> Command {
     let mut cmd = cli(dir, diagnostic);
     // Keep these options in sync with v0.18.1 yucha/youtube.py::_extract.
     cmd.args([
@@ -150,7 +145,23 @@ fn command(
     ]);
     let mut runtime = std::ffi::OsString::from("quickjs:");
     runtime.push(dir.join("qjs"));
-    cmd.arg(runtime);
+    cmd.arg(runtime)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    cmd
+}
+
+fn command(
+    dir: &Path,
+    request: &Request,
+    height: u16,
+    languages: &str,
+    jar: Option<&Path>,
+    diagnostic: bool,
+) -> Command {
+    let mut cmd = lookup(dir, height, languages, diagnostic);
     if request.proxy.is_some() {
         // Keep proxy credentials out of the process list.
         cmd.args(["--config-locations", "-"]).stdin(Stdio::piped());
@@ -160,12 +171,7 @@ fn command(
     if let Some(path) = jar {
         cmd.arg("--cookies").arg(path);
     }
-    cmd.arg("--")
-        .arg(&request.watch)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+    cmd.arg("--").arg(&request.watch);
     cmd
 }
 
@@ -234,31 +240,123 @@ fn failure(stderr: &[u8], signed: bool) -> Error {
     }
 }
 
+fn scratch() -> Result<TempDir, Error> {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| Error::Unavailable)
+}
+
+struct Waiting {
+    group: ProcessGroup,
+    child: tokio::process::Child,
+    scratch: TempDir,
+    height: u16,
+    diagnostic: bool,
+}
+
+impl Waiting {
+    // Bootstrap the executable without a URL, route or cookies. One extraction consumes it.
+    fn launch(dir: &Path, height: u16, diagnostic: bool) -> Result<Self, Error> {
+        let scratch = scratch()?;
+        let child = lookup(dir, height, &languages(), diagnostic)
+            .args(["--config-locations", "-"])
+            .stdin(Stdio::piped())
+            .current_dir(scratch.path())
+            .env("TMPDIR", scratch.path())
+            .spawn()
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            group: ProcessGroup(child.id().and_then(|id| Pid::from_raw(id as i32))),
+            child,
+            scratch,
+            height,
+            diagnostic,
+        })
+    }
+
+    async fn submit(
+        &mut self,
+        request: &Request,
+        jar: Option<&NamedTempFile>,
+    ) -> Result<(), Error> {
+        let mut options = match &request.proxy {
+            Some(proxy) => format!("--proxy \"{proxy}\"\n"),
+            None => "--proxy \"\"\n--force-ipv4\n".to_owned(),
+        };
+        if let Some(file) = jar {
+            // The temporary file lives in this child's private working directory.
+            let name = file
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(Error::Profile)?;
+            options.push_str(&format!("--cookies {name}\n"));
+        }
+        // Only canonical watch URLs reach this function. Do not terminate global CLI parsing.
+        options.push_str(&request.watch);
+        options.push('\n');
+        let mut input = self.child.stdin.take().ok_or(Error::Unavailable)?;
+        input
+            .write_all(options.as_bytes())
+            .await
+            .map_err(|_| Error::Unavailable)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Standby(Arc<Mutex<Option<Waiting>>>);
+
+impl Standby {
+    pub fn warm(&self, rt: &tokio::runtime::Runtime, height: u16, diagnostic: bool) {
+        let slot = Arc::downgrade(&self.0);
+        rt.spawn(async move {
+            let Some(state) = slot.upgrade() else { return };
+            let pid = {
+                let Ok(mut entry) = state.lock() else { return };
+                if entry.is_some() {
+                    return;
+                }
+                let Ok(waiting) = bin().and_then(|dir| Waiting::launch(&dir, height, diagnostic))
+                else {
+                    return;
+                };
+                let pid = waiting.child.id();
+                *entry = Some(waiting);
+                pid
+            };
+            drop(state);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let Some(state) = slot.upgrade()
+                && let Ok(mut entry) = state.lock()
+                && entry.as_ref().is_some_and(|w| w.child.id() == pid)
+            {
+                entry.take();
+            }
+        });
+    }
+
+    fn take(&self, height: u16, diagnostic: bool) -> Option<Waiting> {
+        let mut waiting = self.0.lock().ok()?.take()?;
+        (waiting.height == height
+            && waiting.diagnostic == diagnostic
+            && waiting.child.try_wait().ok()?.is_none())
+        .then_some(waiting)
+    }
+}
+
 async fn extract(
     dir: &Path,
     request: &Request,
     height: u16,
     cookies: Option<&str>,
     trace: &Trace,
+    standby: Option<&Standby>,
 ) -> Result<Vec<u8>, Error> {
+    trace.record("yt-dlp requested");
     let _slot = WORKERS.acquire().await.map_err(|_| Error::Unavailable)?;
-    // yt-dlp passes scripts to QuickJS in temporary files. Isolate each lookup.
-    let scratch = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(|_| Error::Unavailable)?;
-    let jar = cookies
-        .map(|header| session_file(scratch.path(), header))
-        .transpose()?;
-    let mut cmd = command(
-        dir,
-        request,
-        height,
-        &languages(),
-        jar.as_ref().map(|f| f.path()),
-        trace.enabled(),
-    );
-    cmd.env("TMPDIR", scratch.path());
+    let diagnostic = trace.enabled();
+    let warm = standby.and_then(|s| s.take(height, diagnostic));
     trace.record(if request.proxy.is_some() {
         "yt-dlp via proxy"
     } else {
@@ -269,27 +367,75 @@ async fn extract(
     } else {
         "yt-dlp guest"
     });
-    let mut child = cmd.spawn().map_err(|_| Error::Unavailable)?;
-    let mut group = ProcessGroup(child.id().and_then(|id| Pid::from_raw(id as i32)));
+    if let Some(mut waiting) = warm {
+        let jar = cookies
+            .map(|s| session_file(waiting.scratch.path(), s))
+            .transpose()?;
+        if waiting.submit(request, jar.as_ref()).await.is_ok() {
+            trace.record("yt-dlp ready process");
+            return output(waiting, trace, cookies.is_some()).await;
+        }
+        trace.record("yt-dlp startup retry");
+    }
+    let mut job = cold(dir, request, height, cookies, diagnostic)?;
     if let Some(proxy) = &request.proxy {
-        let mut input = child.stdin.take().ok_or(Error::Proxy)?;
+        let mut input = job.child.stdin.take().ok_or(Error::Proxy)?;
         input
             .write_all(format!("--proxy \"{proxy}\"\n").as_bytes())
             .await
             .map_err(|_| Error::Proxy)?;
     }
+    output(job, trace, cookies.is_some()).await
+}
+
+fn cold(
+    dir: &Path,
+    request: &Request,
+    height: u16,
+    cookies: Option<&str>,
+    diagnostic: bool,
+) -> Result<Waiting, Error> {
+    let scratch = scratch()?;
+    let jar = cookies
+        .map(|header| session_file(scratch.path(), header))
+        .transpose()?;
+    let mut cmd = command(
+        dir,
+        request,
+        height,
+        &languages(),
+        jar.as_ref().map(|f| f.path()),
+        diagnostic,
+    );
+    cmd.env("TMPDIR", scratch.path());
+    let child = cmd.spawn().map_err(|_| Error::Unavailable)?;
+    if let Some(jar) = jar {
+        // TempDir removes the file when the process finishes or is cancelled.
+        jar.keep().map_err(|_| Error::Profile)?;
+    }
+    Ok(Waiting {
+        group: ProcessGroup(child.id().and_then(|id| Pid::from_raw(id as i32))),
+        child,
+        scratch,
+        height,
+        diagnostic,
+    })
+}
+
+async fn output(mut job: Waiting, trace: &Trace, signed: bool) -> Result<Vec<u8>, Error> {
+    let child = &mut job.child;
     let (json, errors) = tokio::try_join!(
         read_bounded(child.stdout.take().ok_or(Error::Player)?, MAX_JSON),
         read_bounded(child.stderr.take().ok_or(Error::Player)?, 256 * 1024),
     )?;
     let status = child.wait().await.map_err(|_| Error::Player)?;
-    group.0 = None;
+    job.group.0 = None;
     if errors.windows(8).any(|s| s == b"WARNING:") {
         trace.record("yt-dlp warning");
     }
     if !status.success() {
         trace.record("yt-dlp failed");
-        return Err(failure(&errors, cookies.is_some()));
+        return Err(failure(&errors, signed));
     }
     trace.record("yt-dlp metadata received");
     Ok(json)
@@ -300,6 +446,7 @@ pub(super) async fn resolve(
     height: u16,
     cookies: Option<&str>,
     trace: &Trace,
+    standby: Option<&Standby>,
 ) -> Result<Formats, Error> {
     if request.session.is_some() != cookies.is_some() {
         return Err(Error::Cookies);
@@ -315,7 +462,7 @@ pub(super) async fn resolve(
         })
         .ok_or(Error::InvalidUrl)?
         .to_owned();
-    let data = extract(&bin()?, request, height, cookies, trace).await?;
+    let data = extract(&bin()?, request, height, cookies, trace, standby).await?;
     let mut formats = tokio::task::spawn_blocking(move || Formats::from_info(&data, &id))
         .await
         .map_err(|_| Error::Player)??;
@@ -327,6 +474,9 @@ pub(super) async fn resolve(
 mod tests {
     use super::*;
     use std::fs;
+
+    const JAR: &str =
+        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture_cookie\n";
 
     fn request() -> Request {
         Request {
@@ -415,13 +565,56 @@ printf '%s' "$2"
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let mut req = request();
         req.proxy = Some("http://fixture:password@127.0.0.1:8123/".parse().unwrap());
-        let out = extract(tmp.path(), &req, 720, Some("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture_cookie\n"),&Trace::default())
+        let out = extract(tmp.path(), &req, 720, Some(JAR), &Trace::default(), None)
             .await
             .unwrap();
         let jar = PathBuf::from(String::from_utf8(out).unwrap());
         assert!(!jar.as_os_str().is_empty() && !jar.exists());
         assert!(!jar.parent().unwrap().exists());
         assert!(session_file(tmp.path(), "SID=x\nbad").is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_lookup_uses_the_confirmed_route_and_private_copy_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("yt-dlp");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+case "$*" in *fixture*|*youtube.com*|*--cookies*|*--force-ipv4*) exit 1 ;; esac
+IFS= read -r proxy
+IFS= read -r cookie
+IFS= read -r watch
+test "$proxy" = '--proxy "http://fixture:password@127.0.0.1:8123/"'
+test "$watch" = "https://www.youtube.com/watch?v=abcdefghijk"
+test "$PWD" = "$TMPDIR"
+grep -q 'fixture_cookie' "${cookie#--cookies }"
+printf 'ready'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut req = request();
+        req.proxy = Some("http://fixture:password@127.0.0.1:8123/".parse().unwrap());
+        let standby = Standby::default();
+        let waiting = Waiting::launch(tmp.path(), 720, false).unwrap();
+        let scratch = waiting.scratch.path().to_owned();
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        *standby.0.lock().unwrap() = Some(waiting);
+        let result = extract(
+            tmp.path(),
+            &req,
+            720,
+            Some(JAR),
+            &Trace::default(),
+            Some(&standby),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, b"ready");
+        assert!(!scratch.exists());
+        assert!(standby.take(720, false).is_none());
     }
 
     #[test]

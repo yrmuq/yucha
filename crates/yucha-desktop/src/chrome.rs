@@ -130,7 +130,7 @@ pub(crate) fn line_top(text: &egui::Galley, middle: f32) -> f32 {
 }
 
 pub fn text(ui: &Ui, r: Rect, value: &str, size: f32, color: C) {
-    line_label(ui, r, value, FontId::proportional(size), color, false);
+    line_label(ui, r, value, crate::sidebar::medium(size), color, false);
 }
 
 pub(crate) fn line_label(
@@ -163,7 +163,7 @@ fn popup_width<'a>(ui: &Ui, labels: impl IntoIterator<Item = &'a str>, min: f32,
         .into_iter()
         .map(|s| {
             ui.painter()
-                .layout_no_wrap(s.to_owned(), FontId::proportional(14.), C::WHITE)
+                .layout_no_wrap(s.to_owned(), crate::sidebar::medium(14.), C::WHITE)
                 .size()
                 .x
                 .ceil()
@@ -182,6 +182,14 @@ fn menu_title(ui: &mut Ui, label: &str, color: C) {
 }
 
 pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
+    option_row(ui, p, label, selected, FontId::proportional(14.))
+}
+
+fn player_option(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
+    option_row(ui, p, label, selected, crate::sidebar::medium(14.))
+}
+
+fn option_row(ui: &mut Ui, p: &Palette, label: &str, selected: bool, font: FontId) -> Response {
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -200,14 +208,7 @@ pub(crate) fn menu_entry(ui: &mut Ui, p: &Palette, label: &str, selected: bool) 
         ui.painter()
             .rect_stroke(r, 8, Stroke::new(1., p.accent), StrokeKind::Inside);
     }
-    let short = line_label(
-        ui,
-        r.shrink2(vec2(7., 0.)),
-        label,
-        FontId::proportional(14.),
-        color,
-        true,
-    );
+    let short = line_label(ui, r.shrink2(vec2(7., 0.)), label, font, color, true);
     if short {
         hint(response, label)
     } else {
@@ -478,7 +479,7 @@ impl App {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 self.lang.tr(9204),
-                FontId::proportional(15.),
+                crate::sidebar::medium(15.),
                 c.text,
             );
         }
@@ -553,7 +554,7 @@ impl App {
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &caption)
             });
-            let font = FontId::proportional(17.);
+            let font = crate::sidebar::medium(17.);
             let width = painter
                 .layout_no_wrap(caption.to_string(), font.clone(), ink)
                 .size()
@@ -582,7 +583,7 @@ impl App {
                 open.center() + vec2(0., 95.),
                 Align2::CENTER_CENTER,
                 self.lang.tr(9106),
-                FontId::proportional(14.),
+                crate::sidebar::medium(14.),
                 c.muted,
             );
             ui.interact(
@@ -599,7 +600,7 @@ impl App {
             center,
             Align2::CENTER_CENTER,
             self.lang.tr(160),
-            FontId::proportional(18.),
+            crate::sidebar::medium(18.),
             c.text,
         );
         if ui
@@ -700,7 +701,7 @@ impl App {
                         }
                     }
                 }
-                self.volume_panel(&ctx, c, r.center_bottom() - vec2(0., 54.));
+                self.volume_panel(&ctx, c, r.center_bottom() - vec2(0., 54.), false);
                 resize_edges(ui, r);
             },
         );
@@ -786,14 +787,14 @@ impl App {
             pos2(line.left(), y),
             Align2::LEFT_CENTER,
             clock(pos),
-            FontId::proportional(12.),
+            crate::sidebar::medium(12.),
             c.text,
         );
         ui.painter().text(
             pos2(line.right(), y),
             Align2::RIGHT_CENTER,
             clock(duration),
-            FontId::proportional(12.),
+            crate::sidebar::medium(12.),
             c.text,
         );
         let x = track.left() + track.width() * (pos / duration.max(1.)) as f32;
@@ -886,7 +887,12 @@ impl App {
             self.popup = Control::None;
         }
         if !self.pip && !self.modal_open() {
-            self.volume_panel(ui.ctx(), c, response.volume_anchor);
+            self.volume_panel(
+                ui.ctx(),
+                c,
+                response.volume_anchor,
+                response.action == Control::Volume,
+            );
         }
         let menu_open = matches!(self.popup, Control::Tracks | Control::Quality);
         if menu_open && let Some(anchor) = response.popup_position {
@@ -945,7 +951,7 @@ impl App {
                                             1440 => "2K (1440p)".to_owned(),
                                             n => format!("{n}p"),
                                         };
-                                        if menu_entry(ui, &c, &label, selected).clicked() {
+                                        if player_option(ui, &c, &label, selected).clicked() {
                                             if !selected {
                                                 self.set_quality(quality);
                                             }
@@ -977,7 +983,7 @@ impl App {
                                             c.secondary,
                                         );
                                         if sub
-                                            && menu_entry(
+                                            && player_option(
                                                 ui,
                                                 &c,
                                                 &self.lang.tr(122),
@@ -995,7 +1001,8 @@ impl App {
                                             } else {
                                                 track.title.clone()
                                             };
-                                            if menu_entry(ui, &c, &label, track.selected).clicked()
+                                            if player_option(ui, &c, &label, track.selected)
+                                                .clicked()
                                             {
                                                 selected = Some((sub, Some(track.id)));
                                             }

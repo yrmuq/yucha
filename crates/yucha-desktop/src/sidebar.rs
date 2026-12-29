@@ -15,12 +15,12 @@ use egui::{
 use syncplay_client::Command;
 
 pub const MIN_WIDTH: f32 = 240.;
+const MEDIUM: &str = "Yucha medium";
 const BOLD: &str = "Yucha semibold";
 
 pub fn install_fonts(ctx: &egui::Context) {
     use fontique::{Attributes, Collection, FontWeight, GenericFamily, QueryFamily, SourceCache};
     let mut fonts = egui::FontDefinitions::default();
-    let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
     let mut system = Collection::default();
     crate::settings::cache_families(&mut system);
     let mut cache = SourceCache::default();
@@ -31,20 +31,26 @@ pub fn install_fonts(ctx: &egui::Context) {
         QueryFamily::Named("DejaVu Sans"),
         QueryFamily::Named("Liberation Sans"),
     ]);
-    query.set_attributes(Attributes {
-        weight: FontWeight::SEMI_BOLD,
-        ..Default::default()
-    });
-    if let Some(face) = query.first_available_font() {
-        let mut data = egui::FontData::from_blob(face.blob.into_raw_parts().0, face.index);
-        // Fedora also ships variable fonts, which need an explicit weight.
-        data.tweak.coords.push(b"wght", 630.);
-        fonts.font_data.insert(BOLD.into(), data.into());
-        family.insert(0, BOLD.into());
+    for (name, weight, axis) in [
+        (MEDIUM, FontWeight::MEDIUM, 510.),
+        (BOLD, FontWeight::SEMI_BOLD, 630.),
+    ] {
+        let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
+        query.set_attributes(Attributes {
+            weight,
+            ..Default::default()
+        });
+        if let Some(face) = query.first_available_font() {
+            let mut data = egui::FontData::from_blob(face.blob.into_raw_parts().0, face.index);
+            // Variable fonts also need an explicit weight.
+            data.tweak.coords.push(b"wght", axis);
+            fonts.font_data.insert(name.into(), data.into());
+            family.insert(0, name.into());
+        }
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), family);
     }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name(BOLD.into()), family);
     // Keep glyph origins on pixels without forcing thin stems to integer widths.
     for name in fonts.families.values().filter_map(|family| family.first()) {
         if let Some(data) = fonts.font_data.get_mut(name) {
@@ -54,6 +60,10 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(MEDIUM.into()))
 }
 
 pub fn bold(size: f32) -> FontId {
@@ -91,22 +101,13 @@ fn chat_history(
         .stick_to_bottom(true)
         .show(&mut log, |ui| {
             if session.chat.is_empty() {
-                ui.label(egui::RichText::new(empty).size(font).color(c.muted));
+                ui.label(egui::RichText::new(empty).font(medium(font)).color(c.muted));
             }
-            ui.spacing_mut().item_spacing.y = 2.;
-            for (i, msg) in session.chat.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(8.);
-                }
-                if !msg.name.is_empty() {
-                    let name = egui::RichText::new(&msg.name)
-                        .font(bold(font))
-                        .color(person(c, &msg.name, &session.name));
-                    ui.add(egui::Label::new(name).wrap());
-                }
+            ui.spacing_mut().item_spacing.y = 4.;
+            for msg in &session.chat {
                 let color = if msg.icon.is_empty() { c.text } else { c.muted };
-                let message = egui::RichText::new(&msg.text).size(font).color(color);
-                ui.add(egui::Label::new(message).wrap());
+                let row = crate::overlay::message_line(msg, &session.name, font, c, color);
+                ui.add(egui::Label::new(row).wrap());
             }
         });
 }
@@ -227,7 +228,7 @@ impl App {
         let label = Rect::from_min_max(pos2(x, y), pos2(end - 40., y + 48.));
         let width = ui
             .painter()
-            .layout_no_wrap(room.clone(), FontId::proportional(font + 5.), c.text)
+            .layout_no_wrap(room.clone(), medium(font + 5.), c.text)
             .size()
             .x;
         let title_rect = Rect::from_min_size(label.min, vec2(width.ceil().min(label.width()), 24.));
@@ -331,13 +332,14 @@ impl App {
                 (chat.as_ref(), "chat"),
             ];
             let row = Rect::from_min_size(pos2(x, top), vec2(inner.width(), 36.));
-            if let Some(selected) = crate::settings::pills(
+            if let Some(selected) = crate::settings::pills_with_font(
                 ui,
                 row,
                 &c,
                 ui.scope_id().with("compact"),
                 self.motion.compact_tab,
                 &items,
+                medium(13.),
             ) {
                 self.motion.compact_tab = selected;
             }
@@ -507,7 +509,7 @@ impl App {
                         center,
                         Align2::CENTER_CENTER,
                         u.username.chars().next().unwrap_or(' '),
-                        FontId::proportional(font - 2.),
+                        medium(font - 2.),
                         color,
                     );
                     let mut name = r;
@@ -526,7 +528,7 @@ impl App {
                         r.right_center() - vec2(35., 0.),
                         Align2::RIGHT_CENTER,
                         status,
-                        FontId::proportional(font - 2.),
+                        medium(font - 2.),
                         c.muted,
                     );
                     ui.painter().circle_filled(
@@ -617,7 +619,7 @@ impl App {
                             body.left_center() + vec2(16., 0.),
                             Align2::CENTER_CENTER,
                             format!("{:02}", index + 1),
-                            FontId::proportional(13.),
+                            medium(13.),
                             c.muted,
                         );
                     }
@@ -691,11 +693,12 @@ impl App {
         let response = ui.put(
             text,
             egui::TextEdit::singleline(&mut self.chat)
+                .font(medium(14.))
                 .id_salt("chat")
                 .min_size(text.size())
                 .align(Align2::LEFT_CENTER)
                 .char_limit(500)
-                .hint_text(self.lang.tr(4).into_owned())
+                .hint_text(egui::RichText::new(self.lang.tr(4)).font(medium(14.)))
                 .frame(egui::Frame::NONE),
         );
         let send = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -812,23 +815,23 @@ mod tests {
         let _ = render();
         let _ = render();
         let shapes = render();
-        for (word, family) in [
-            ("Лена", bold(15.).family),
-            ("Готово!", egui::FontFamily::Proportional),
-        ] {
-            let (clip, label) = shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text() == word => Some((s.clip_rect, t)),
-                    _ => None,
-                })
-                .expect("chat line missing");
-            assert_eq!(label.galley.job.sections[0].format.font_id.family, family);
-            let line = Rect::from_min_size(label.pos, label.galley.size());
-            assert!(
-                clip.expand(1.).contains_rect(line),
-                "{line:?} outside {clip:?}"
-            );
-        }
+        let (clip, label) = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Лена: Готово!" => {
+                    Some((s.clip_rect, t))
+                }
+                _ => None,
+            })
+            .expect("chat line missing");
+        assert_eq!(label.galley.rows.len(), 1);
+        let sections = &label.galley.job.sections;
+        assert_eq!(sections[0].format.font_id, bold(15.));
+        assert_eq!(sections[1].format.font_id, medium(15.));
+        let line = Rect::from_min_size(label.pos, label.galley.size());
+        assert!(
+            clip.expand(1.).contains_rect(line),
+            "{line:?} outside {clip:?}"
+        );
     }
 }

@@ -116,7 +116,7 @@ pub(crate) struct Session {
 
 impl Session {
     fn features(&self) -> Value {
-        json!({"yuchaNudge":true,"sharedPlaylists":self.options.shared_playlists,"chat":self.options.chat,
+        json!({"yuchaNudge":true, "yuchaShare":true, "sharedPlaylists":self.options.shared_playlists,"chat":self.options.chat,
             "uiMode":"GUI","featureList":true,"readiness":true,"managedRooms":true,
             "persistentRooms":true,"setOthersReadiness":true})
     }
@@ -146,6 +146,7 @@ impl Session {
         } else {
             self.queue.restore = !self.queue.files.is_empty() && self.can_control();
             self.queue.had_index = false;
+            self.queue.received_playlist = false;
             self.queue.awaiting_echo = false;
         }
     }
@@ -461,6 +462,7 @@ impl Session {
             }
             user.room = room.clone();
             if name == &self.username && self.room != room {
+                self.queue = Queue::default();
                 self.room = room;
                 self.events.push(Event::Room(self.room.clone()));
             }
@@ -478,6 +480,7 @@ impl Session {
         if let Some(room) = text(&set["room"]["name"])
             && room != self.room
         {
+            self.queue = Queue::default();
             self.room = room.clone();
             self.events.push(Event::Room(room));
         }
@@ -558,10 +561,25 @@ impl Session {
         }
         let change = &set["playlistChange"];
         if let Some(values) = change["files"].as_array() {
-            let Some(files) = values.iter().map(text).collect::<Option<Vec<_>>>() else {
+            let Some(mut files) = values.iter().map(text).collect::<Option<Vec<_>>>() else {
                 return;
             };
             let user = text(&change["user"]);
+            // Syncplay sends the saved playlist with its previous author's name on every join.
+            let live = std::mem::replace(&mut self.queue.received_playlist, true);
+            let share = files.last_mut().and_then(|last| {
+                let (url, token) = last.split_once("#yucha-share=")?;
+                let token = token.parse::<u64>().ok()?;
+                if video_url(url).as_deref() != Some(url) {
+                    return None;
+                }
+                last.truncate(url.len());
+                Some(token)
+            });
+            let repeated = share.is_some() && share == self.queue.last_share;
+            if share.is_some() {
+                self.queue.last_share = share;
+            }
             // An earlier change may echo after the next local edit but before its index command.
             if self.queue.awaiting_echo
                 && user.as_ref() == Some(&self.username)
@@ -578,15 +596,34 @@ impl Session {
             if files.len() > 250 || files.iter().map(String::len).sum::<usize>() > 40_000 {
                 return;
             }
-            if let Some(sender) = &user
+            if live
+                && !repeated
+                && let Some(sender) = &user
+                && !sender.is_empty()
                 && sender != &self.username
-                && files != self.queue.files
-                && let Some(url) = files.iter().rev().find_map(|s| video_url(s))
+                && let Some(url) = files.last().and_then(|s| video_url(s))
             {
-                self.events.push(Event::Shared {
-                    user: sender.clone(),
-                    url,
-                });
+                // Older clients send a single link or append their currently playing video.
+                let legacy = share.is_none()
+                    && files.last() == Some(&url)
+                    && (files.len() == 1 || files[..files.len() - 1] == self.queue.files)
+                    && !self.queue.files.contains(&url)
+                    && self.users.get(sender).is_some_and(|peer| {
+                        peer.room == self.room
+                            && peer.features["yuchaShare"] != true
+                            && peer.file.as_ref().is_some_and(|media| {
+                                media.name == url
+                                    && media.youtube.as_ref().is_some_and(|info| {
+                                        info.height > 0 || !info.title.is_empty()
+                                    })
+                            })
+                    });
+                if share.is_some() || legacy {
+                    self.events.push(Event::Shared {
+                        user: sender.clone(),
+                        url,
+                    });
+                }
             }
             self.queue.replace(files.clone());
             self.events.push(Event::Playlist { files, user });
@@ -624,10 +661,26 @@ impl Session {
                 .push(Event::error(307, "Invalid or oversized shared playlist"));
             return false;
         };
+        self.publish_playlist(files, index, false)
+    }
+
+    fn publish_playlist(
+        &mut self,
+        files: Vec<String>,
+        index: Option<usize>,
+        sharing: bool,
+    ) -> bool {
+        let mut wire = files.clone();
+        if sharing && let Some(last) = wire.last_mut() {
+            // A new click must work even when this URL is already last in the room snapshot.
+            let token = rand::random::<u64>();
+            last.push_str(&format!("#yucha-share={token}"));
+            self.queue.last_share = Some(token);
+        }
         self.queue.replace(files);
         self.queue.awaiting_echo = true;
         self.outgoing
-            .push(json!({"Set":{"playlistChange":{"files":self.queue.files}}}));
+            .push(json!({"Set":{"playlistChange":{"files":wire}}}));
         if let Some(index) = index
             .or(self.queue.index)
             .filter(|i| *i < self.queue.files.len())
@@ -780,7 +833,12 @@ impl Session {
             if files.last() != Some(&url) {
                 files.push(url.clone());
             }
-            self.send_queue(files, None)
+            if video_url(&url).is_some() {
+                playlist::checked(files)
+                    .is_some_and(|files| self.publish_playlist(files, None, true))
+            } else {
+                self.send_queue(files, None)
+            }
         } else if url.chars().count() <= self.server.max_chat_length {
             self.chat(url.clone())
         } else {

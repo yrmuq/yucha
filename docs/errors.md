@@ -70,7 +70,6 @@
 | YUCHA-9351 | YouTube rejected the connection or restricted access in the current region. |
 | YUCHA-9352 | YouTube temporarily limited requests or asked the player to try again later. |
 | YUCHA-9353 | Yucha could not read the YouTube player response or recover a usable direct stream for the selected video. |
-| YUCHA-9354 | An automatically opened room link requires sign-in. Select the item yourself to allow account access. |
 | YUCHA-9357 | YouTube refused the available video or audio streams. For a manually selected video, try a verified profile or open the link in your browser. |
 | YUCHA-9410 | Another saved profile already has the same server, port, username and room. |
 | YUCHA-9411 | The server did not confirm the new session or room switch within 20 seconds. |
@@ -80,4 +79,5 @@
 | Code | Meaning / Cause |
 | --- | --- |
 | YUCHA-9303 | Deprecated. An earlier version could not start a second lookup after the initial YouTube request failed. |
+| YUCHA-9354 | Deprecated. Earlier builds opened incoming room links as a guest even with a saved session. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

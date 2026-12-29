@@ -3,8 +3,7 @@
 use crate::youtube::Chapter;
 use crate::{chrome, motion, palette::Palette};
 use egui::{
-    Align2, Color32 as C, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    Align2, Color32 as C, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use yucha_core::player::clock;
 
@@ -149,7 +148,7 @@ fn icon(p: &Painter, c: Pos2, id: Control, state: &State<'_>, on: bool) {
                 c,
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(13.),
+                crate::sidebar::medium(13.),
                 state.colors.accent,
             );
         }
@@ -353,7 +352,7 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
                 at(x),
                 Align2::CENTER_CENTER,
                 clock(time as f64),
-                FontId::proportional(14.),
+                crate::sidebar::medium(14.),
                 state.colors.text,
             );
         }

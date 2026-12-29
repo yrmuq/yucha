@@ -86,6 +86,7 @@ impl Recovery {
 pub struct Video {
     pub(crate) resolver: Resolver,
     pub height: u16,
+    pub(crate) waiting_for_frame: bool,
     qualities: Vec<u16>,
     caption: Option<CaptionFile>,
     caption_job: Option<(String, CaptionJob)>,
@@ -102,6 +103,7 @@ impl Video {
         Self {
             resolver: Resolver::new(ctx),
             height: 0,
+            waiting_for_frame: false,
             qualities: vec![],
             caption: None,
             caption_job: None,
@@ -123,6 +125,7 @@ impl Video {
         self.caption = None;
         self.resolver.cancel();
         self.height = 0;
+        self.waiting_for_frame = false;
         self.qualities.clear();
         self.switching = false;
         self.recovery = Recovery::default();
@@ -371,11 +374,7 @@ impl App {
         self.video.login_audio = None;
         self.video.switching = switching;
         self.video.paused = paused;
-        let session = if item.guest_only {
-            None
-        } else {
-            Session::current()
-        };
+        let session = Session::current();
         let mode = if self.video.recovery.used {
             let Some(stream) = self.player.youtube_source() else {
                 return;
@@ -431,7 +430,6 @@ impl App {
             && self.video.login_position.is_none()
             && !self.dialog.visible()
             && let Some(item) = self.queue.current()
-            && !item.guest_only
             && self.services.prompt_login(ctx, &item.path, error, position)
         {
             if broken {
@@ -449,7 +447,7 @@ impl App {
                 self.video.height = height;
                 self.video.paused = paused;
             }
-            // Retry only once, and only if the dialog confirms this same local selection.
+            // Retry only once, and only if the dialog confirms this same video.
             self.video.login_position = Some(position);
             self.queue.load_failed();
             let id = if error == Error::MediaDenied {
@@ -477,9 +475,6 @@ impl App {
                 9318
             }
             Error::Unavailable => 9302,
-            Error::LoginRequired if self.queue.current().is_some_and(|item| item.guest_only) => {
-                9354
-            }
             Error::LoginRequired => 9348,
             Error::Verification => 9349,
             Error::Network => 9350,
@@ -523,7 +518,7 @@ impl App {
         };
         let height = self.store.data().appearance.youtube_quality;
         if let Some(next) = next {
-            let session = if next.guest_only {
+            let session = if next.queued_share {
                 None
             } else {
                 Session::current()
@@ -543,7 +538,7 @@ impl App {
                         .queue
                         .entries()
                         .iter()
-                        .any(|e| e.path == watch && !e.guest_only)
+                        .any(|e| e.path == watch && !e.queued_share)
             };
             if let Some((watch, title)) =
                 self.video
@@ -607,6 +602,7 @@ impl App {
                     return;
                 }
                 self.queue.rename_video(&item.path.clone(), &stream.title);
+                self.video.waiting_for_frame = !self.video.switching;
                 self.video.switching = false;
                 self.video.height = stream.height;
                 self.video.qualities = stream.qualities;

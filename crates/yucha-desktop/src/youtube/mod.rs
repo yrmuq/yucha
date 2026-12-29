@@ -245,6 +245,7 @@ struct MediaConnection {
 
 #[derive(Default, Clone)]
 struct Cache {
+    standby: ytdlp::Standby,
     trace: crate::diagnostics::Trace,
     media: Arc<Mutex<Option<MediaConnection>>>,
     entries: Arc<Mutex<VecDeque<Cached>>>,
@@ -482,6 +483,14 @@ impl Resolver {
         &self.cache.trace
     }
 
+    pub fn warm_link(&mut self, height: u16) {
+        let standby = self.cache.standby.clone();
+        let diagnostic = self.cache.trace.enabled();
+        if let Ok(runtime) = self.runtime() {
+            standby.warm(runtime, height, diagnostic);
+        }
+    }
+
     pub fn enqueue(&mut self, watch: &str) {
         if let Some(url) = video_url(watch)
             && !self.queued.contains(&url)
@@ -701,6 +710,14 @@ impl Resolver {
                     matches!(mode, Mode::Play) && audio.is_none() && p.matches(&request, height)
                 })
             });
+        // Keep a slot for the selected video even when both prefetch tasks are busy.
+        if prepared.is_none()
+            && self.next.as_ref().is_some_and(|p| !p.task.is_finished())
+            && self.extra.as_ref().is_some_and(|p| !p.task.is_finished())
+            && let Some(later) = self.extra.take()
+        {
+            self.queued.push_front(later.request.watch.clone());
+        }
         let stamp = request.stamp();
         let (sender, receiver) = mpsc::sync_channel(1);
         let ctx = self.ctx.clone();
@@ -877,7 +894,9 @@ async fn fetch_source(
         }
         (None, _) => None,
     };
-    let formats = Arc::new(ytdlp::resolve(&source, height, cookies, &cache.trace).await?);
+    let standby = matches!(mode, Mode::Play | Mode::AfterLogin(_)).then_some(&cache.standby);
+    let formats = Arc::new(ytdlp::resolve(&source, height, cookies, &cache.trace, standby).await?);
+    cache.trace.record("YouTube tracks parsed");
     if source.stamp() != Some(stamp) {
         return Err(Error::Profile);
     }

@@ -128,15 +128,25 @@ pub(crate) fn pills(
     active: usize,
     items: &[(&str, &str)],
 ) -> Option<usize> {
+    pills_with_font(ui, rect, p, id, active, items, FontId::proportional(13.))
+}
+
+pub(crate) fn pills_with_font(
+    ui: &Ui,
+    rect: Rect,
+    p: &crate::palette::Palette,
+    id: egui::Id,
+    active: usize,
+    items: &[(&str, &str)],
+    font: FontId,
+) -> Option<usize> {
     if items.is_empty() || !rect.is_positive() {
         return None;
     }
     let painter = ui.painter();
     let labels: Vec<_> = items
         .iter()
-        .map(|(name, _)| {
-            painter.layout_no_wrap((*name).to_owned(), FontId::proportional(13.), p.text)
-        })
+        .map(|(name, _)| painter.layout_no_wrap((*name).to_owned(), font.clone(), p.text))
         .collect();
     let n = items.len() as f32;
     let inset = if rect.height() >= 40. { 5. } else { 4. };

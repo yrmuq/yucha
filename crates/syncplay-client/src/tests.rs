@@ -436,3 +436,116 @@ fn youtube_opens_at_the_position_of_an_existing_viewer() {
     s.command(Command::Media(Some(Media::new(VIDEO, 0, 80.))));
     assert!(s.events.contains(&Event::Player(PlayerAction::Seek(37.))));
 }
+
+#[test]
+fn joining_rejoining_and_switching_rooms_never_open_the_saved_playlist() {
+    let mut guest = Session::default();
+    let video = "https://www.youtube.com/watch?v=abcdefghijk";
+    let login = Login::new("localhost", "A", "r");
+    let stored =
+        json!({"Set":{"playlistChange":{"user":"B","files":[format!("{video}#yucha-share=27")]}}});
+    for fresh in [true, false] {
+        guest.reset(fresh);
+        guest.hello(&login, false);
+        guest.receive(stored.clone()).unwrap();
+        guest
+            .receive(json!({"Hello":{"username":"A","room":{"name":"r"},"version":"1.7.7"}}))
+            .unwrap();
+        guest.receive(stored.clone()).unwrap();
+        assert!(
+            !guest
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Shared { .. }))
+        );
+        assert!(
+            guest
+                .events
+                .iter()
+                .any(|e| matches!(e,Event::Playlist{files,..} if files==&[video]))
+        );
+    }
+    guest.command(Command::Room("another".into()));
+    guest.receive(stored).unwrap();
+    guest
+        .receive(json!({"Set":{"playlistChange":{"user":"B","files":["episode",video]}}}))
+        .unwrap();
+    guest
+        .receive(json!({"Set":{"playlistChange":{"user":"B","files":[video,"episode"]}}}))
+        .unwrap();
+    assert!(
+        !guest
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Shared { .. }))
+    );
+}
+
+#[test]
+fn a_new_share_can_resend_the_current_video_without_replaying_old_clicks() {
+    let mut alice = joined("1.7.7", json!({}));
+    let mut bob = joined("1.7.7", json!({}));
+    let url = "https://www.youtube.com/watch?v=abcdefghijk";
+    bob.receive(json!({"Set":{"playlistChange":{"user":"B","files":[url]}}}))
+        .unwrap();
+    for _ in 0..2 {
+        alice.command(Command::Share(url.into()));
+        let mut packet = alice.outgoing.remove(0);
+        alice.outgoing.clear();
+        packet["Set"]["playlistChange"]["user"] = json!("B");
+        bob.events.clear();
+        bob.receive(packet.clone()).unwrap();
+        bob.receive(packet).unwrap();
+        assert_eq!(
+            bob.events
+                .iter()
+                .filter(|e| matches!(e, Event::Shared{user,url:link} if user=="B" && link==url))
+                .count(),
+            1
+        );
+    }
+    bob.receive(json!({"Set":{"playlistChange":{"user":"B","files":["https://example.com/not-youtube#yucha-share=1"]}}})).unwrap();
+    assert_eq!(
+        bob.events
+            .iter()
+            .filter(|e| matches!(e, Event::Shared { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn restored_playlists_from_current_clients_are_not_share_clicks() {
+    let url = "https://www.youtube.com/watch?v=abcdefghijk";
+    for (marker, has_details, expected) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let mut guest = joined("1.7.7", json!({}));
+        let info = if has_details {
+            json!({"title":"Sample","height":720})
+        } else {
+            json!({})
+        };
+        guest
+            .receive(json!({"List":{"r":{"B":{
+                "features":{"yuchaShare":marker},
+                "file":{"name":url, "yucha_youtube":info}
+            }}}}))
+            .unwrap();
+        guest
+            .receive(json!({"Set":{"playlistChange":{"user":null,"files":[]}}}))
+            .unwrap();
+        guest
+            .receive(json!({"Set":{"playlistChange":{"user":"B","files":[url]}}}))
+            .unwrap();
+        assert_eq!(
+            guest
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Shared { .. })),
+            expected
+        );
+    }
+}
