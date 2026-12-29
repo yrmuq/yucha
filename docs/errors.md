@@ -62,6 +62,13 @@
 | YUCHA-9344 | Yucha could not save or clear the profile or file reference, or remove an old session copy. Check write access to Yucha’s configuration folder. |
 | YUCHA-9346 | Yucha could not open the cookies file chooser. |
 | YUCHA-9347 | YouTube did not respond to the sign-in check. Check the connection and proxy settings. |
+| YUCHA-9348 | YouTube requires a signed-in viewer for this video or connection. Choose a profile under Room → YouTube. |
+| YUCHA-9349 | YouTube requires verification or rejected a signed-in request. Check the account in the browser. |
+| YUCHA-9350 | YouTube could not be reached or its service returned a server error. |
+| YUCHA-9351 | YouTube rejected the connection or restricted access in the current region. |
+| YUCHA-9352 | YouTube temporarily limited requests or asked the player to try again later. |
+| YUCHA-9353 | The YouTube player response is unsupported or could not be interpreted. |
+| YUCHA-9354 | An automatically opened room link requires sign-in. Select the item yourself to allow account access. |
 | YUCHA-9410 | Another saved profile already has the same server, port, username and room. |
 | YUCHA-9411 | The server did not confirm the new session or room switch within 20 seconds. |
 

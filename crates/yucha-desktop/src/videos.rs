@@ -118,6 +118,19 @@ impl App {
         }
     }
 
+    pub fn retry_after_login(&mut self, watch: &str, login: crate::youtube::Verified) {
+        if self.player.loaded {
+            return;
+        }
+        let height = self.quality();
+        let proxy = self.services.proxy(false).map_err(|_| Error::Proxy);
+        if let Err(e) =
+            proxy.and_then(|proxy| self.video.resolver.after_login(watch, height, proxy, login))
+        {
+            self.video_error(e);
+        }
+    }
+
     fn video_error(&mut self, error: Error) {
         if self.video.recovering && self.player.youtube_source().is_some_and(|s| s.failed()) {
             self.apply(yucha_core::player::Action::Stop);
@@ -129,6 +142,15 @@ impl App {
             Error::InvalidUrl => 9301,
             Error::Proxy => 9310,
             Error::Unavailable => 9302,
+            Error::LoginRequired if self.queue.current().is_some_and(|item| item.guest_only) => {
+                9354
+            }
+            Error::LoginRequired => 9348,
+            Error::Verification => 9349,
+            Error::Network => 9350,
+            Error::Blocked => 9351,
+            Error::TryLater => 9352,
+            Error::Player => 9353,
             Error::Profile => 133,
             Error::Cookies => 9304,
             Error::Playback => 9305,
@@ -219,6 +241,18 @@ impl App {
                     status.push_str(&format!("  ·  {} fps", stream.fps));
                 }
                 self.session.say("", status, "play");
+            }
+            Some(Err(Error::LoginRequired))
+                if !self.player.loaded
+                    && !self.dialog.visible()
+                    && !self.video.switching
+                    && !self.video.recovering
+                    && let Some(item) = self.queue.current()
+                    && !item.guest_only
+                    && self.services.prompt_login(ctx, &item.path) =>
+            {
+                self.queue.load_failed();
+                self.diagnostics.record("video error", Some(9348));
             }
             Some(Err(e)) => self.video_error(e),
             None => (),

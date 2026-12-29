@@ -4,14 +4,14 @@
 use crate::{
     settings::{Look, View, dropdown},
     youtube::{
-        Error,
+        Error, Verified,
         browser::{Discovery, Session},
     },
 };
 use egui::{Context, RichText, Ui, vec2};
 use std::sync::mpsc;
 
-type Check = tokio::sync::oneshot::Receiver<Result<(), Error>>;
+type Check = tokio::sync::oneshot::Receiver<Result<Verified, Error>>;
 
 pub(super) fn error_id(error: Error) -> u32 {
     match error {
@@ -29,7 +29,8 @@ pub(super) struct YouTube {
     scan: Option<mpsc::Receiver<Discovery>>,
     picker: Option<mpsc::Receiver<Option<Session>>>,
     file: Option<Session>,
-    pub checking: Option<(Session, Check)>,
+    pub checking: Option<Check>,
+    pub retry: Option<String>,
     found: Discovery,
     browser: usize,
     profile: usize,
@@ -63,6 +64,13 @@ impl YouTube {
         })
     }
 
+    pub fn retry_target(&self, current: Option<&yucha_core::playlist::Entry>) -> Option<&str> {
+        let item = current?;
+        self.retry
+            .as_deref()
+            .filter(|watch| !item.guest_only && *watch == item.path)
+    }
+
     pub fn candidate(&self) -> Option<&Session> {
         if self.scan.is_some() || self.picker.is_some() || self.checking.is_some() {
             return None;
@@ -70,16 +78,15 @@ impl YouTube {
         self.selection().filter(|s| s.supported())
     }
 
-    pub fn checked(&mut self) -> Option<Result<Session, u32>> {
+    pub fn checked(&mut self) -> Option<Result<Verified, u32>> {
         use tokio::sync::oneshot::error::TryRecvError;
-        let result = match self.checking.as_mut()?.1.try_recv() {
+        let result = match self.checking.as_mut()?.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Closed) => Err(133),
             Ok(result) => result.map_err(error_id),
         };
-        // Apply only the session sent to the resolver, never a later selection.
-        let (choice, _) = self.checking.take()?;
-        Some(result.map(|()| choice))
+        self.checking = None;
+        Some(result)
     }
 
     fn pick_file(ctx: Context, title: String) -> Option<mpsc::Receiver<Option<Session>>> {
@@ -158,6 +165,10 @@ impl YouTube {
                 self.browser = b;
                 self.profile = p;
             }
+        }
+        if let Some(watch) = &self.retry {
+            ui.label(RichText::new(tr(9355)).color(view.p.text));
+            ui.hyperlink_to(tr(9356).as_ref(), watch);
         }
         self.poll_picker(error);
         if self.checking.is_some() {
@@ -278,13 +289,29 @@ mod tests {
         assert!(form.candidate() == Some(&file));
         assert!(form.saved.is_none());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        form.checking = Some((file.clone(), rx));
+        form.checking = Some(rx);
         assert!(form.candidate().is_none());
         assert!(form.checked().is_none());
         form.file = None;
-        tx.send(Ok(())).unwrap();
-        assert!(form.checked() == Some(Ok(file)));
+        assert!(tx.send(Ok(Verified::fixture(file.clone()))).is_ok());
+        assert!(matches!(form.checked(), Some(Ok(login)) if login.session == file));
         assert!(form.checked().is_none());
+    }
+
+    #[test]
+    fn only_a_prompted_video_can_retry_after_sign_in() {
+        let mut queue = yucha_core::playlist::Playlist::default();
+        queue.add_shared("https://youtu.be/abcdefghijk");
+        let mut form = YouTube::default();
+        assert!(form.retry_target(queue.current()).is_none());
+        form.retry = Some(queue.current().unwrap().path.clone());
+        assert!(form.retry_target(queue.current()).is_none());
+        queue.select(0);
+        assert!(form.retry_target(queue.current()).is_some());
+        queue.add(["https://youtu.be/abcdefghijl"]);
+        queue.select(1);
+        assert!(form.retry_target(queue.current()).is_none());
+        assert!(form.retry_target(None).is_none());
     }
 
     #[test]
@@ -309,9 +336,9 @@ mod tests {
         form.poll_picker(&mut None);
         assert!(form.candidate() == Some(&profile));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        form.checking = Some((profile, rx));
-        tx.send(Err(Error::Proxy)).unwrap();
-        assert!(form.checked() == Some(Err(9310)));
+        form.checking = Some(rx);
+        assert!(tx.send(Err(Error::Proxy)).is_ok());
+        assert!(matches!(form.checked(), Some(Err(9310))));
         assert!(form.saved == Some(saved));
     }
 }

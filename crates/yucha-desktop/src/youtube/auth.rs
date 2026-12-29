@@ -17,54 +17,53 @@ use std::{
 };
 use url::Url;
 
-pub(super) async fn client(
-    proxy: Option<&Url>,
-    session: Option<&Session>,
-) -> Result<RustyPipe, Error> {
-    let pipe = RustyPipe::builder()
+pub(super) fn guest(proxy: Option<&Url>) -> Result<RustyPipe, Error> {
+    RustyPipe::builder()
         .no_storage()
         .no_reporter()
         .no_botguard()
         .n_http_retries(1)
         .timeout(Duration::from_secs(8))
         .build_with_client(super::client(proxy)?)
-        .map_err(|_| Error::Unavailable)?;
-    if let Some(session) = session {
-        let header = match session {
-            Session::Imported(path) => {
-                let path = path.clone();
-                tokio::task::spawn_blocking(move || export(&path))
-                    .await
-                    .map_err(|_| Error::Profile)??
-            }
-            Session::Browser { key, path } => {
-                let options = profile(key, path)?;
-                let mut result = cookie_scoop::get_cookies(options).await;
-                result.cookies.retain(|c| {
-                    allowed(
-                        c.domain.as_deref().unwrap_or_default(),
-                        c.path.as_deref().unwrap_or_default(),
-                        &c.name,
-                        &c.value,
-                    )
-                });
-                if result.cookies.is_empty() && !result.warnings.is_empty() {
-                    return Err(Error::Profile);
-                }
-                cookie_scoop::to_cookie_header(&result.cookies, &Default::default())
-            }
-        };
-        if header.is_empty() || header.len() > 32768 {
-            return Err(Error::Cookies);
+        .map_err(|_| Error::Unavailable)
+}
+
+pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<RustyPipe, Error> {
+    let pipe = guest(proxy)?;
+    let header = match session {
+        Session::Imported(path) => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || export(&path))
+                .await
+                .map_err(|_| Error::Profile)??
         }
-        // RustyPipe asks YouTube to validate the session before accepting it.
-        pipe.user_auth_set_cookie(header)
-            .await
-            .map_err(|error| match error {
-                rustypipe::error::Error::Auth(_) => Error::Cookies,
-                _ => Error::Unavailable,
-            })?;
+        Session::Browser { key, path } => {
+            let options = profile(key, path)?;
+            let mut result = cookie_scoop::get_cookies(options).await;
+            result.cookies.retain(|c| {
+                allowed(
+                    c.domain.as_deref().unwrap_or_default(),
+                    c.path.as_deref().unwrap_or_default(),
+                    &c.name,
+                    &c.value,
+                )
+            });
+            if result.cookies.is_empty() && !result.warnings.is_empty() {
+                return Err(Error::Profile);
+            }
+            cookie_scoop::to_cookie_header(&result.cookies, &Default::default())
+        }
+    };
+    if header.is_empty() || header.len() > 32768 {
+        return Err(Error::Cookies);
     }
+    // RustyPipe asks YouTube to validate the session before accepting it.
+    pipe.user_auth_set_cookie(header)
+        .await
+        .map_err(|error| match error {
+            rustypipe::error::Error::Auth(_) => Error::Cookies,
+            _ => Error::Unavailable,
+        })?;
     Ok(pipe)
 }
 
@@ -244,7 +243,7 @@ mod tests {
             assert!(connect.starts_with("CONNECT www.youtube.com:443 "));
             assert!(!connect.contains("fixture"));
         });
-        let result = client(Some(&route), Some(&Session::Imported(path))).await;
+        let result = client(Some(&route), &Session::Imported(path)).await;
         assert!(matches!(result, Err(Error::Unavailable)));
         tokio::time::timeout(Duration::from_secs(2), reject)
             .await

@@ -78,6 +78,8 @@ With the built-in proxy off, YouTube and update checks use the first available m
 
 **YouTube access**
 
+If YouTube asks you to sign in when you open a video, choose a profile or file and click `Import`. Yucha retries that same video once after verification. You can also choose `Open in browser` to view the link outside Yucha. Cancelling leaves the video in the playlist.
+
 Yucha can use your verified YouTube session if a video you add or select fails to open anonymously or needs recovery. Preparing the next video and automatically opening links from the room always happen anonymously. Select a shared video yourself in the playlist to allow a signed-in retry.
 
 - Choose an accessible Firefox, Chrome, Chromium, Brave or Edge profile. Yucha also looks for portable profiles beside browser AppImages without launching the browser. Chrome and related browsers may need access to the desktop keyring.

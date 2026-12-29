@@ -75,6 +75,18 @@ impl Services {
         self.dialog = Some(Dialog::Youtube(Box::new(YouTube::new(ctx))));
     }
 
+    pub fn prompt_login(&mut self, ctx: &Context, watch: &str) -> bool {
+        if self.dialog.is_some() {
+            return false;
+        }
+        let mut form = YouTube::new(ctx);
+        form.retry = Some(watch.to_owned());
+        self.error = None;
+        self.dialog = Some(Dialog::Youtube(Box::new(form)));
+        ctx.request_repaint();
+        true
+    }
+
     pub fn update(&mut self, ctx: &Context) {
         self.dialog = Some(Dialog::Updating);
         if !self.starting(false) {
@@ -428,9 +440,13 @@ impl App {
                 }
                 Dialog::Youtube(form) => {
                     if remove || imported.is_some() {
-                        if Session::apply(imported.as_ref()).is_ok() {
+                        if Session::apply(imported.as_ref().map(|login| &login.session)).is_ok() {
+                            let retry = form.retry_target(self.queue.current()).map(str::to_owned);
                             self.video.invalidate();
                             self.services.closing = Some(dialog);
+                            if let (Some(watch), Some(login)) = (retry, imported) {
+                                self.retry_after_login(&watch, login);
+                            }
                             ctx.request_repaint();
                             return;
                         }
@@ -443,10 +459,10 @@ impl App {
                                 .proxy(false)
                                 .map_err(|_| youtube::Error::Proxy)
                         };
-                        match proxy.and_then(|proxy| {
-                            self.video.resolver.check_profile(choice.clone(), proxy)
-                        }) {
-                            Ok(check) => form.checking = Some((choice, check)),
+                        match proxy
+                            .and_then(|proxy| self.video.resolver.check_profile(choice, proxy))
+                        {
+                            Ok(check) => form.checking = Some(check),
                             Err(error) => self.services.error = Some(youtube_ui::error_id(error)),
                         }
                         ctx.request_repaint();

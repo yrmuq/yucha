@@ -11,6 +11,7 @@ mod relay;
 use formats::Formats;
 use futures_util::FutureExt;
 use reqwest::{Client, ClientBuilder};
+use rustypipe::client::RustyPipe;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, atomic::Ordering, mpsc},
@@ -26,6 +27,12 @@ pub enum Error {
     InvalidUrl,
     Proxy,
     Unavailable,
+    LoginRequired,
+    Verification,
+    Network,
+    Blocked,
+    TryLater,
+    Player,
     Profile,
     Cookies,
     Playback,
@@ -107,12 +114,54 @@ struct Cached {
 const MAX_CACHED: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
+// A checked login can be used once to reopen the exact video that prompted it.
+pub struct Verified {
+    pub session: browser::Session,
+    proxy: Option<Url>,
+    pipe: RustyPipe,
+}
+
+impl Verified {
+    #[cfg(test)]
+    pub(crate) fn fixture(session: browser::Session) -> Self {
+        Self {
+            session,
+            proxy: None,
+            pipe: auth::guest(None).unwrap(),
+        }
+    }
+}
+
+struct Guest {
+    proxy: Option<Url>,
+    pipe: RustyPipe,
+}
+
 #[derive(Default, Clone)]
-struct Cache(Arc<Mutex<VecDeque<Cached>>>);
+struct Cache {
+    entries: Arc<Mutex<VecDeque<Cached>>>,
+    guest: Arc<Mutex<Option<Guest>>>,
+}
 
 impl Cache {
+    // Preserve the anonymous visitor and connection pool across videos on the same route.
+    fn guest(&self, proxy: &Option<Url>) -> Result<RustyPipe, Error> {
+        let mut current = self.guest.lock().map_err(|_| Error::Network)?;
+        if let Some(guest) = current.as_ref()
+            && guest.proxy == *proxy
+        {
+            return Ok(guest.pipe.clone());
+        }
+        let pipe = auth::guest(proxy.as_ref())?;
+        *current = Some(Guest {
+            proxy: proxy.clone(),
+            pipe: pipe.clone(),
+        });
+        Ok(pipe)
+    }
+
     fn get(&self, request: &Request) -> Option<Arc<Formats>> {
-        let mut entries = self.0.lock().ok()?;
+        let mut entries = self.entries.lock().ok()?;
         entries.retain(|entry| entry.created.elapsed() < LIFETIME);
         let index = entries.iter().position(|entry| entry.request == *request)?;
         let hit = entries.remove(index)?;
@@ -122,13 +171,13 @@ impl Cache {
     }
 
     fn remove(&self, request: &Request) {
-        if let Ok(mut entries) = self.0.lock() {
+        if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|entry| entry.request != *request);
         }
     }
 
     fn insert(&self, request: Request, formats: Formats) {
-        if let Ok(mut entries) = self.0.lock() {
+        if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|entry| entry.request != request && entry.created.elapsed() < LIFETIME);
             if entries.len() == MAX_CACHED {
                 entries.pop_front();
@@ -142,11 +191,11 @@ impl Cache {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Play,
     Prepare,
     Recover,
+    AfterLogin(RustyPipe),
 }
 
 struct Preparation {
@@ -216,15 +265,15 @@ impl Resolver {
         &mut self,
         session: browser::Session,
         proxy: Option<Proxy>,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), Error>>, Error> {
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<Verified, Error>>, Error> {
         let proxy = proxy.map(route).transpose()?;
         let (mut sender, receiver) = tokio::sync::oneshot::channel();
         let ctx = self.ctx.clone();
         self.runtime()?.spawn(async move {
             tokio::select! {
                 _ = sender.closed() => (),
-                result = timeout(Duration::from_secs(30), auth::client(proxy.as_ref(), Some(&session))) => {
-                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|_| ()));
+                result = timeout(Duration::from_secs(30), auth::client(proxy.as_ref(), &session)) => {
+                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|pipe| Verified { session, proxy, pipe }));
                     ctx.request_repaint();
                 }
             }
@@ -305,8 +354,33 @@ impl Resolver {
             proxy: proxy.map(route).transpose()?,
             session,
         };
+        let mode = if recover { Mode::Recover } else { Mode::Play };
+        self.start(request, height, mode)
+    }
+
+    pub fn after_login(
+        &mut self,
+        watch: &str,
+        height: u16,
+        proxy: Option<Proxy>,
+        verified: Verified,
+    ) -> Result<(), Error> {
+        let proxy = proxy.map(route).transpose()?;
+        if proxy != verified.proxy {
+            return Err(Error::Proxy);
+        }
+        let request = Request {
+            watch: video_url(watch).ok_or(Error::InvalidUrl)?,
+            proxy,
+            session: Some(verified.session),
+        };
+        self.cancel();
+        self.start(request, height, Mode::AfterLogin(verified.pipe))
+    }
+
+    fn start(&mut self, request: Request, height: u16, mode: Mode) -> Result<(), Error> {
         let prepared = self.next.take().filter(|next| {
-            !recover
+            matches!(mode, Mode::Play)
                 && next.request.watch == request.watch
                 && next.request.proxy == request.proxy
                 && next.request.session.is_none()
@@ -324,7 +398,6 @@ impl Resolver {
                 {
                     return Ok(stream);
                 }
-                let mode = if recover { Mode::Recover } else { Mode::Play };
                 resolve(request, height, cache, mode).await
             };
             let result = timeout(Duration::from_secs(65), load)
@@ -374,7 +447,7 @@ impl Drop for Resolver {
 }
 
 async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Result<Stream, Error> {
-    let prepare = mode == Mode::Prepare;
+    let prepare = matches!(mode, Mode::Prepare);
     if prepare && request.session.is_some() {
         return Err(Error::Unavailable);
     }
@@ -385,7 +458,7 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         session: None,
         ..request.clone()
     };
-    let recover = mode == Mode::Recover;
+    let recover = matches!(mode, Mode::Recover);
     if recover {
         cache.remove(&public);
         cache.remove(&request);
@@ -397,11 +470,16 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
             }
             cache.remove(source);
         }
+        let pipe = match (&source.session, &mode) {
+            (Some(_), Mode::AfterLogin(pipe)) => pipe.clone(),
+            (Some(session), _) => auth::client(source.proxy.as_ref(), session).await?,
+            (None, _) => cache.guest(&source.proxy)?,
+        };
         // RustyPipe 0.11.4 can panic on a failed visitor request.
-        let formats = std::panic::AssertUnwindSafe(formats::native(source))
+        let formats = std::panic::AssertUnwindSafe(formats::native(source, &pipe))
             .catch_unwind()
             .await
-            .map_err(|_| Error::Unavailable)??;
+            .map_err(|_| Error::Network)??;
         let stream = formats.open(&media, height, prepare).await?;
         if recover && stream.height != height {
             return Err(Error::Unavailable);
@@ -409,8 +487,21 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         cache.insert(source.clone(), formats);
         Ok::<_, Error>(stream)
     };
-    // Public playback and preloading never depend on the browser being available.
-    let guest = || timeout(Duration::from_secs(12), attempt(&public));
+    if matches!(mode, Mode::AfterLogin(_)) {
+        return attempt(&request).await;
+    }
+    // Retry a dropped connection once, never a site restriction or a rate limit.
+    let guest = || {
+        timeout(Duration::from_secs(12), async {
+            match attempt(&public).await {
+                Err(Error::Network) if !prepare => {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    attempt(&public).await
+                }
+                result => result,
+            }
+        })
+    };
     if recover && request.session.is_some() {
         return match attempt(&request).await {
             Ok(stream) => Ok(stream),
@@ -418,7 +509,11 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         };
     }
     match guest().await.unwrap_or(Err(Error::Timeout)) {
-        Err(_) if request.session.is_some() => attempt(&request).await,
+        Err(Error::LoginRequired | Error::Playback | Error::Unavailable | Error::Player)
+            if request.session.is_some() =>
+        {
+            attempt(&request).await
+        }
         result => result,
     }
 }
@@ -454,7 +549,7 @@ mod tests {
         assert!(cache.get(&other).is_none());
         cache.remove(&request(2));
         assert!(cache.get(&request(2)).is_none());
-        cache.0.lock().unwrap().back_mut().unwrap().created -= LIFETIME;
+        cache.entries.lock().unwrap().back_mut().unwrap().created -= LIFETIME;
         assert!(cache.get(&first).is_none());
         assert!(cache.get(&request(3)).is_some());
     }
@@ -518,7 +613,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_guest_request_checks_only_the_selected_profile() {
+    async fn failed_connection_does_not_read_a_profile_or_bypass_the_proxy() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = proxy.local_addr().unwrap();
         let reject = tokio::spawn(async move {
@@ -536,7 +631,7 @@ mod tests {
             }),
         };
         let result = resolve(request, 720, Cache::default(), Mode::Play).await;
-        assert!(matches!(result, Err(Error::Profile)));
+        assert!(matches!(result, Err(Error::Network)));
         timeout(Duration::from_secs(2), reject)
             .await
             .unwrap()
@@ -560,6 +655,23 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn guest_connections_are_isolated_by_proxy_and_never_used_for_changed_logins() {
+        let cache = Cache::default();
+        cache.guest(&None).unwrap();
+        let other = Some(Url::parse("http://127.0.0.1:8080").unwrap());
+        cache.guest(&other).unwrap();
+        assert_eq!(cache.guest.lock().unwrap().as_ref().unwrap().proxy, other);
+        let mut resolver = Resolver::new(&egui::Context::default());
+        let mut login = Verified::fixture(browser::Session::Imported("fixture".into()));
+        login.proxy = other;
+        assert_eq!(
+            resolver.after_login(&request(1).watch, 720, None, login),
+            Err(Error::Proxy)
+        );
+        assert!(!resolver.pending());
     }
 
     #[test]

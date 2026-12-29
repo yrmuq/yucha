@@ -106,8 +106,43 @@ impl Formats {
     }
 }
 
-pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
-    let pipe = super::auth::client(request.proxy.as_ref(), request.session.as_ref()).await?;
+fn player_error(error: rustypipe::error::Error, signed_in: bool) -> Error {
+    use rustypipe::error::{
+        Error as Pipe, ExtractionError as Extraction, UnavailabilityReason as Reason,
+    };
+    match error {
+        Pipe::Extraction(Extraction::Unavailable { reason, .. }) => match reason {
+            Reason::IpBan
+            | Reason::AgeRestricted
+            | Reason::Private
+            | Reason::MembersOnly
+            | Reason::Premium
+                if !signed_in =>
+            {
+                Error::LoginRequired
+            }
+            Reason::IpBan | Reason::Captcha => Error::Verification,
+            Reason::VpnBan | Reason::Geoblocked => Error::Blocked,
+            Reason::TryAgain => Error::TryLater,
+            Reason::UnsupportedClient => Error::Player,
+            _ => Error::Unavailable,
+        },
+        Pipe::Auth(_) | Pipe::HttpStatus(401, _) if signed_in => Error::Cookies,
+        Pipe::Auth(_) | Pipe::HttpStatus(401, _) => Error::LoginRequired,
+        Pipe::HttpStatus(429, _) => Error::TryLater,
+        Pipe::HttpStatus(403, _) => Error::Blocked,
+        Pipe::Http(_) | Pipe::HttpStatus(500..=599, _) => Error::Network,
+        Pipe::Extraction(Extraction::NotFound { .. }) | Pipe::HttpStatus(404, _) => {
+            Error::Unavailable
+        }
+        _ => Error::Player,
+    }
+}
+
+pub(super) async fn native(
+    request: &Request,
+    pipe: &rustypipe::client::RustyPipe,
+) -> Result<Formats, Error> {
     let id = request.watch.rsplit('=').next().ok_or(Error::InvalidUrl)?;
     let query;
     let player = if request.session.is_some() {
@@ -119,10 +154,7 @@ pub(super) async fn native(request: &Request) -> Result<Formats, Error> {
         query = pipe.query().unauthenticated();
         query.player(id).await
     }
-    .map_err(|error| match error {
-        rustypipe::error::Error::Auth(_) if request.session.is_some() => Error::Cookies,
-        _ => Error::Unavailable,
-    })?;
+    .map_err(|error| player_error(error, request.session.is_some()))?;
     let agent = query.user_agent(player.client_type);
     from_player(player, &agent)
 }
@@ -177,6 +209,53 @@ fn from_player(mut player: VideoPlayer, agent: &str) -> Result<Formats, Error> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn distinguish_anonymous_restrictions_from_rejections_after_login() {
+        use rustypipe::error::{Error as Pipe, ExtractionError, UnavailabilityReason as Reason};
+        let rejected = |reason| {
+            Pipe::Extraction(ExtractionError::Unavailable {
+                reason,
+                msg: "private details".into(),
+            })
+        };
+        assert_eq!(
+            player_error(rejected(Reason::IpBan), false),
+            Error::LoginRequired
+        );
+        assert_eq!(
+            player_error(rejected(Reason::IpBan), true),
+            Error::Verification
+        );
+        assert_eq!(
+            player_error(rejected(Reason::AgeRestricted), false),
+            Error::LoginRequired
+        );
+        assert_eq!(
+            player_error(rejected(Reason::Deleted), false),
+            Error::Unavailable
+        );
+        assert_eq!(
+            player_error(rejected(Reason::VpnBan), false),
+            Error::Blocked
+        );
+        assert_eq!(
+            player_error(rejected(Reason::Captcha), false),
+            Error::Verification
+        );
+        assert_eq!(
+            player_error(Pipe::HttpStatus(429, "".into()), false),
+            Error::TryLater
+        );
+        assert_eq!(
+            player_error(Pipe::Http("unreachable".into()), false),
+            Error::Network
+        );
+        assert_eq!(
+            player_error(rejected(Reason::UnsupportedClient), false),
+            Error::Player
+        );
+    }
 
     fn player() -> Value {
         json!({
