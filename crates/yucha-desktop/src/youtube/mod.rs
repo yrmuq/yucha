@@ -9,9 +9,7 @@ mod formats;
 mod relay;
 
 use formats::Formats;
-use futures_util::FutureExt;
 use reqwest::{Client, ClientBuilder};
-use rustypipe::client::RustyPipe;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, mpsc},
@@ -21,6 +19,7 @@ use syncplay_client::{Proxy, ProxyKind};
 use tokio::{runtime::Runtime, task::JoinHandle, time::timeout};
 use url::Url;
 use yucha_core::playlist::video_url;
+use yucha_youtube::YoutubeClient;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -131,7 +130,7 @@ const LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub struct Verified {
     pub session: browser::Session,
     proxy: Option<Url>,
-    pipe: RustyPipe,
+    extractor: YoutubeClient,
 }
 
 impl Verified {
@@ -140,14 +139,14 @@ impl Verified {
         Self {
             session,
             proxy: None,
-            pipe: auth::guest(None).unwrap(),
+            extractor: auth::guest(None).unwrap(),
         }
     }
 }
 
 struct Guest {
     proxy: Option<Url>,
-    pipe: RustyPipe,
+    extractor: YoutubeClient,
 }
 
 #[derive(Default, Clone)]
@@ -157,20 +156,20 @@ struct Cache {
 }
 
 impl Cache {
-    // Preserve the anonymous visitor and connection pool across videos on the same route.
-    fn guest(&self, proxy: &Option<Url>) -> Result<RustyPipe, Error> {
+    // Reuse the anonymous client and connection pool across videos on the same route.
+    fn guest(&self, proxy: &Option<Url>) -> Result<YoutubeClient, Error> {
         let mut current = self.guest.lock().map_err(|_| Error::Network)?;
         if let Some(guest) = current.as_ref()
             && guest.proxy == *proxy
         {
-            return Ok(guest.pipe.clone());
+            return Ok(guest.extractor.clone());
         }
-        let pipe = auth::guest(proxy.as_ref())?;
+        let extractor = auth::guest(proxy.as_ref())?;
         *current = Some(Guest {
             proxy: proxy.clone(),
-            pipe: pipe.clone(),
+            extractor: extractor.clone(),
         });
-        Ok(pipe)
+        Ok(extractor)
     }
 
     fn get(&self, request: &Request) -> Option<Arc<Formats>> {
@@ -209,7 +208,7 @@ pub enum Mode {
     Switch,
     Prepare,
     Recover(relay::Recovery),
-    AfterLogin(RustyPipe),
+    AfterLogin(YoutubeClient),
 }
 
 struct Preparation {
@@ -287,7 +286,7 @@ impl Resolver {
             tokio::select! {
                 _ = sender.closed() => (),
                 result = timeout(Duration::from_secs(30), auth::client(proxy.as_ref(), &session)) => {
-                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|pipe| Verified { session, proxy, pipe }));
+                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|extractor| Verified { session, proxy, extractor }));
                     ctx.request_repaint();
                 }
             }
@@ -388,7 +387,7 @@ impl Resolver {
             session: Some(verified.session),
         };
         self.cancel();
-        self.start(request, height, Mode::AfterLogin(verified.pipe))
+        self.start(request, height, Mode::AfterLogin(verified.extractor))
     }
 
     fn start(&mut self, request: Request, height: u16, mode: Mode) -> Result<(), Error> {
@@ -489,16 +488,12 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
             }
             cache.remove(source);
         }
-        let pipe = match (&source.session, &mode) {
-            (Some(_), Mode::AfterLogin(pipe)) => pipe.clone(),
+        let extractor = match (&source.session, &mode) {
+            (Some(_), Mode::AfterLogin(extractor)) => extractor.clone(),
             (Some(session), _) => auth::client(source.proxy.as_ref(), session).await?,
             (None, _) => cache.guest(&source.proxy)?,
         };
-        // RustyPipe 0.11.4 can panic on a failed visitor request.
-        let formats = std::panic::AssertUnwindSafe(formats::native(source, &pipe, &media))
-            .catch_unwind()
-            .await
-            .map_err(|_| Error::Network)??;
+        let formats = formats::native(source, &extractor).await?;
         let stream = formats.open(&media, height, &mode).await?;
         cache.insert(source.clone(), formats);
         Ok::<_, Error>(stream)
@@ -508,7 +503,7 @@ async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Res
         timeout(RESOLVE_TIMEOUT, async {
             for delay in [350, 700] {
                 match attempt(&public).await {
-                    Err(Error::Network) if !prepare => {
+                    Err(Error::Network | Error::Timeout) if !prepare => {
                         tokio::time::sleep(Duration::from_millis(delay)).await
                     }
                     result => return result,

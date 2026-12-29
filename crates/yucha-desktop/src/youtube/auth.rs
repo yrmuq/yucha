@@ -8,28 +8,21 @@ use super::{
     browser::{self, Session},
 };
 use cookie_scoop::{BrowserName, ChromiumBrowser, GetCookiesOptions};
-use rustypipe::client::RustyPipe;
 use std::{
     fs::File,
     io::Read,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
+use yucha_youtube::{ClientError, YoutubeClient};
 
-pub(super) fn guest(proxy: Option<&Url>) -> Result<RustyPipe, Error> {
-    RustyPipe::builder()
-        .no_storage()
-        .no_reporter()
-        .no_botguard()
-        .n_http_retries(2)
-        .timeout(Duration::from_secs(10))
-        .build_with_client(super::client(proxy)?)
-        .map_err(|_| Error::Unavailable)
+pub(super) fn guest(proxy: Option<&Url>) -> Result<YoutubeClient, Error> {
+    YoutubeClient::guest(super::client(proxy)?).map_err(|_| Error::Unavailable)
 }
 
-pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<RustyPipe, Error> {
-    let pipe = guest(proxy)?;
+pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<YoutubeClient, Error> {
+    let builder = super::client(proxy)?;
     let header = match session {
         Session::Imported(path) => {
             let path = path.clone();
@@ -57,14 +50,13 @@ pub(super) async fn client(proxy: Option<&Url>, session: &Session) -> Result<Rus
     if header.is_empty() || header.len() > 32768 {
         return Err(Error::Cookies);
     }
-    // RustyPipe asks YouTube to validate the session before accepting it.
-    pipe.user_auth_set_cookie(header)
+    YoutubeClient::verify(builder, header)
         .await
         .map_err(|error| match error {
-            rustypipe::error::Error::Auth(_) => Error::Cookies,
+            ClientError::InvalidSession | ClientError::LoginRequired => Error::Cookies,
+            ClientError::Timeout => Error::Timeout,
             _ => Error::Unavailable,
-        })?;
-    Ok(pipe)
+        })
 }
 
 fn profile(key: &str, path: &Path) -> Result<GetCookiesOptions, Error> {
@@ -164,7 +156,7 @@ fn export(path: &Path) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{fs, os::unix::fs::symlink, time::Duration};
     use tempfile::tempdir;
 
     const SAMPLE: &str =

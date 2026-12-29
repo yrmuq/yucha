@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Rust port of public YouTube extraction routines from yt-dlp 2026.12.12.
-//! Parsing is offline. The caller owns the connection, profile and playback policy.
+//! The caller selects the network route and supplies only explicitly imported credentials.
 
 #![forbid(unsafe_code)]
 
+mod client;
+mod login;
+pub use client::{ClientError, YoutubeClient};
 pub mod collection;
 mod metadata;
 pub use metadata::{Chapter, Thumbnail, VideoDetails};

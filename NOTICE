@@ -24,9 +24,9 @@ Unmodified source snapshots are in this repository:
 
 The AppImage and Flatpak launch the Rust desktop in crates/yucha-desktop.
 Its own Rust client connects to Syncplay servers. egui and eframe
-provide the interface. Yucha selects YouTube tracks in Rust. RustyPipe handles
-player requests, compatibility and sign-in. With the viewer's permission, cookie-scoop reads YouTube cookies from the
-selected browser profile.
+provide the interface. Yucha's own Rust client handles YouTube requests,
+playback track selection and sign-in. With the viewer's permission,
+cookie-scoop reads YouTube cookies from the selected browser profile.
 
 The packages include libmpv and the shared libraries it needs.
 Corresponding source for libmpv is the source of the build machine's
