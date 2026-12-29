@@ -75,6 +75,17 @@ impl Session {
         Self::read(&CHANNEL.config_dir().ok()?)
     }
 
+    pub fn supported(&self) -> bool {
+        matches!(
+            self,
+            Self::Imported(_)
+                | Self::Browser {
+                    key: "firefox" | "chrome" | "chromium" | "brave" | "edge",
+                    ..
+                }
+        )
+    }
+
     fn read(dir: &Path) -> Option<Self> {
         let file = dir.join(SELECTION);
         if let Ok(meta) = file.symlink_metadata() {
@@ -82,6 +93,10 @@ impl Session {
                 return None;
             }
             let data: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+            if let Some(path) = data.get("file") {
+                let path = PathBuf::from(path.as_str()?);
+                return valid_path(&path).then_some(Self::Imported(path));
+            }
             let key = BROWSERS.iter().find(|b| b.key == data["browser"])?.key;
             let path = PathBuf::from(data["profile"].as_str()?);
             return valid_path(&path).then_some(Self::Browser { key, path });
@@ -103,8 +118,11 @@ impl Session {
             let data = json!({"browser": key, "profile": path});
             return save_private(&file, data.to_string().as_bytes());
         }
-        if selection.is_some() {
-            return Err(io::ErrorKind::InvalidInput.into());
+        if let Some(Self::Imported(path)) = selection {
+            if !valid_file(path) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            return save_private(&file, json!({"file": path}).to_string().as_bytes());
         }
         for file in [dir.join(IMPORTED), file] {
             match fs::remove_file(file) {
@@ -116,7 +134,16 @@ impl Session {
     }
 }
 
-fn valid_path(path: &Path) -> bool {
+pub(super) const MAX_FILE: u64 = 8 * 1024 * 1024;
+
+pub(super) fn valid_file(path: &Path) -> bool {
+    valid_path(path)
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
+}
+
+pub(super) fn valid_path(path: &Path) -> bool {
     path.is_absolute()
         && path
             .to_str()
@@ -131,7 +158,6 @@ pub struct Source {
 #[derive(Default)]
 pub struct Discovery {
     pub sources: Vec<Source>,
-    pub available: bool,
 }
 
 // Directory names can include random prefixes. Use only display names from browser metadata.
@@ -189,7 +215,6 @@ fn names(root: &Path, firefox: bool) -> std::collections::HashMap<String, String
 
 impl Discovery {
     pub fn scan(selected: Option<&Session>) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let mut found = Self::default();
         let Some(home) = env::var_os("HOME")
             .map(PathBuf::from)
@@ -201,12 +226,6 @@ impl Discovery {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        found.available = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
-            p.is_absolute()
-                && p.join("yt-dlp")
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        });
         found.installed(&home, &config);
         found.appimages(Path::new("/opt"));
         let data = env::var_os("XDG_DATA_HOME")
@@ -538,6 +557,26 @@ mod tests {
         fs::write(portable.join("times.json"), "{}").unwrap();
         let j = found.portable(&base.join("other.AppImage")).unwrap();
         assert_ne!(i, j);
+    }
+
+    #[test]
+    fn remember_only_file_location_and_never_delete_user_exports() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let export = base.join("my cookies.txt");
+        fs::write(&export, "fixture").unwrap();
+        let choice = Session::Imported(export.clone());
+        Session::write(base, Some(&choice)).unwrap();
+        assert!(Session::read(base).as_ref() == Some(&choice));
+        let stored: Value =
+            serde_json::from_slice(&fs::read(base.join(SELECTION)).unwrap()).unwrap();
+        assert_eq!(stored, json!({"file": export}));
+        let absent = Session::Imported(base.join("missing"));
+        assert!(Session::write(base, Some(&absent)).is_err());
+        assert!(Session::read(base).as_ref() == Some(&choice));
+        Session::write(base, None).unwrap();
+        assert!(Session::read(base).is_none());
+        assert_eq!(fs::read_to_string(export).unwrap(), "fixture");
     }
 
     #[test]

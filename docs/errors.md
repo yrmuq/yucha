@@ -8,7 +8,7 @@
 | YUCHA-48 | The initialized video engine stopped with an error. |
 | YUCHA-49 | The TLS certificate bundle could not be loaded. The room connection continues without encryption. |
 | YUCHA-132 | The selected browser profile contains no YouTube cookies. |
-| YUCHA-133 | Reading the selected browser's cookies failed. |
+| YUCHA-133 | Yucha cannot read the selected browser profile or cookies file. Choose an accessible profile or a Netscape `cookies.txt` file. |
 | YUCHA-138 | The imported YouTube cookies could not be written. |
 | YUCHA-139 | The selected browser profile was not found. |
 | YUCHA-142 | Imported YouTube cookies do not include an account session. |
@@ -52,15 +52,22 @@
 | YUCHA-9134 | The native window could not open. |
 | YUCHA-9301 | The link does not identify a YouTube video. |
 | YUCHA-9302 | YouTube did not return a playable stream. |
-| YUCHA-9303 | The native lookup failed and the optional external yt-dlp command was unavailable. |
-| YUCHA-9304 | The YouTube profile is missing or playback with the selected session failed. Check the browser sign-in under Room → YouTube and reopen the video. |
+| YUCHA-9304 | Yucha could not verify your YouTube sign-in. Sign in again in the selected browser profile or choose an updated cookies file, then click `Import` under `Settings` → `Room` → `YouTube`. |
 | YUCHA-9305 | Video or audio delivery failed. |
 | YUCHA-9306 | The YouTube request timed out. |
 | YUCHA-9308 | Yucha cannot read the proxy settings. Save a valid profile before connecting. |
 | YUCHA-9309 | Invalid proxy address or configuration. |
 | YUCHA-9310 | The selected proxy is unavailable. Yucha blocks the requested connection. |
 | YUCHA-9332 | The combined proxy settings exceed 2 MB. Shorten the saved link or JSON configuration. |
-| YUCHA-9344 | The YouTube session selection could not be saved or removed. Check the profile and local configuration folder. |
+| YUCHA-9344 | Yucha could not save or clear the profile or file reference, or remove an old session copy. Check write access to Yucha’s configuration folder. |
+| YUCHA-9346 | Yucha could not open the cookies file chooser. |
+| YUCHA-9347 | YouTube did not respond to the sign-in check. Check the connection and proxy settings. |
 | YUCHA-9410 | Another saved profile already has the same server, port, username and room. |
 | YUCHA-9411 | The server did not confirm the new session or room switch within 20 seconds. |
+
+## Retired codes
+
+| Code | Meaning / Cause |
+| --- | --- |
+| YUCHA-9303 | Deprecated. An earlier version could not start a second lookup after the initial YouTube request failed. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

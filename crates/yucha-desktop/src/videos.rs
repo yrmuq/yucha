@@ -15,7 +15,6 @@ pub struct Video {
     qualities: Vec<u16>,
     paused: bool,
     switching: bool,
-    notified: bool,
     recovering: bool,
     check_next: Instant,
 }
@@ -28,7 +27,6 @@ impl Video {
             qualities: vec![],
             paused: true,
             switching: false,
-            notified: false,
             recovering: false,
             check_next: Instant::now(),
         }
@@ -41,7 +39,6 @@ impl Video {
         self.resolver.cancel();
         self.height = 0;
         self.qualities.clear();
-        self.notified = false;
         self.switching = false;
         self.recovering = false;
     }
@@ -105,10 +102,13 @@ impl App {
             self.video_error(Error::Proxy);
             return;
         };
-        self.video.notified = false;
         self.video.switching = switching;
         self.video.paused = paused;
-        let session = Session::current();
+        let session = if item.guest_only {
+            None
+        } else {
+            Session::current()
+        };
         if let Err(e) =
             self.video
                 .resolver
@@ -129,7 +129,7 @@ impl App {
             Error::InvalidUrl => 9301,
             Error::Proxy => 9310,
             Error::Unavailable => 9302,
-            Error::MissingTool => 9303,
+            Error::Profile => 133,
             Error::Cookies => 9304,
             Error::Playback => 9305,
             Error::Timeout => 9306,
@@ -196,11 +196,6 @@ impl App {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
-        if self.video.resolver.using_fallback() && !self.video.notified {
-            self.session
-                .say("", self.lang.tr(9307).into_owned(), "info");
-            self.video.notified = true;
-        }
         match self.video.resolver.poll() {
             Some(Ok(stream)) => {
                 let Some(item) = self.queue.current() else {
@@ -222,9 +217,6 @@ impl App {
                 let mut status = format!("YouTube  ·  {}p", stream.height);
                 if stream.fps > 0 {
                     status.push_str(&format!("  ·  {} fps", stream.fps));
-                }
-                if stream.fallback {
-                    status.push_str("  ·  yt-dlp");
                 }
                 self.session.say("", status, "play");
             }

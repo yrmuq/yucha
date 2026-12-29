@@ -15,11 +15,22 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `crates/yucha-desktop/src/drop_files.rs` — Wayland, X11 and document portal file drops for playback and theme images.
 - `crates/yucha-desktop/src/playback` — runtime-loaded libmpv with optional hardware decoding, a shared video texture for both windows and local media commands.
 
-- `crates/yucha-desktop/src/videos.rs` and `youtube/` — playback requests, quality changes, next-video preparation and cached RustyPipe or yt-dlp results by route and profile, profile selection in `youtube/browser.rs`, prioritized audio and video downloads with a bounded range cache in `youtube/relay.rs`.
+- `crates/yucha-desktop/src/videos.rs` and `youtube/mod.rs` — playback requests, quality changes, recovery, anonymous preparation and cached results by route and profile. `crates/yucha-core/src/playlist.rs` tracks which room links still require anonymous playback.
+- `crates/yucha-desktop/src/youtube/formats.rs` selects RustyPipe streams and groups alternate audio encodings by track. `youtube/relay.rs` retries audio without restarting video, prioritizes seeks, caches a bounded range of data and resumes interrupted downloads.
+- `crates/yucha-desktop/src/services/youtube_ui.rs` handles profile and file selection. `youtube/browser.rs` discovers profiles and stores references. `youtube/auth.rs` handles cookie-scoop, Netscape files and online YouTube sign-in checks through the playback proxy.
 - `crates/yucha-desktop/src/services.rs`, `services/`, `network.rs`, `network/system.rs`, `engine.rs` — YouTube and proxy dialogs, proxy profiles, system proxy detection and local engines, release checks and link dialog.
 - `crates/yucha-desktop/src/instance.rs` — channel-specific window and file handoff. `desktop.rs` handles private alerts, background notifications and sleep inhibition. `diagnostics.rs` maintains the optional event log and exports it on request.
 
-## Legacy Python desktop and compatibility tests
+## Packaging and automation
+
+- `.github/project.yml` — shared `yrmuq/.github` desktop profile contract, identifiers, inputs, and build/verification commands.
+- `packaging/install-deps.sh` & `packaging/check.sh` — runner system dependency setup (libmpv, FFmpeg and Rust) and native player checks.
+- `packaging/appimage/` — assembles the Rust/libmpv `AppDir`, runs unit and decoder checks, and delegates AppImage/zsync creation to `yrmuq/.github`.
+- `packaging/flatpak/` & `packaging/tests/` — Flatpak manifest (`org.yqhome.yucha.json`), builder, OSTree signature check, native X11/Wayland tests, and Gear Lever upgrade check.
+- `.github/workflows/` — thin callers to `yrmuq/.github@main` (`dev.yml`, `release.yml`, `check.yml`, `infra.yml`, `trivy.yml`, `sync-dev.yml`, `version.yml`, `verify-packages.yml`, `recover.yml`).
+- `renovate.json` — inherits shared policy `github>yrmuq/.github`.
+
+## Archive — Python desktop and compatibility tests
 - `yucha/app.py` — starts Qt with shared OpenGL contexts for detached video, builds the client, calls `launch_player`.
 - `yucha/window.py` — playlist, chat, seek, volume, settings, Picture-in-Picture; `EdgeScroll` and `ScrollEdges` standardize external scrollbars. Large. Search a class. Do not read the whole file.
 - `yucha/engine.py` — `Picture` draws the video through `libmpv`, caches observed properties, and signals rejected/failed YouTube sessions to the window. This is the player.
@@ -38,18 +49,9 @@ Read only the row the task needs. Do not read `third_party/` or `packaging/appim
 - `languages/` — English and Russian ini files. The id is a number.
 - `tests/test_regressions.py`, `tests/test_guards.py`, `tests/test_system.py`, `tests/test_appimage.py`, `tests/test_color.py`, `tests/test_proxy.py` — config, system, packaging contract, room, proxy, and Range-stream checks.
 - `tests/test_window.py`, `tests/test_engine.py`, `tests/test_youtube.py`, `tests/test_ytdl.py` — Qt UI, libmpv/Lua hook, YouTube resolver, and cookie guard regressions.
-
-## Packaging and automation
-
-- `.github/project.yml` — shared `yrmuq/.github` desktop profile contract, identifiers, inputs, and build/verification commands.
-- `packaging/install-deps.sh` & `packaging/check.sh` — runner system dependency setup (libmpv, FFmpeg and Rust) and native player checks.
-- `packaging/appimage/` — assembles the Rust/libmpv `AppDir`, runs unit and decoder checks, and delegates AppImage/zsync creation to `yrmuq/.github`.
-- `packaging/flatpak/` & `packaging/tests/` — Flatpak manifest (`org.yqhome.yucha.json`), builder, OSTree signature check, native X11/Wayland tests, and Gear Lever upgrade check.
-- `.github/workflows/` — thin callers to `yrmuq/.github@main` (`dev.yml`, `release.yml`, `check.yml`, `infra.yml`, `trivy.yml`, `sync-dev.yml`, `version.yml`, `verify-packages.yml`, `recover.yml`).
-- `renovate.json` — inherits shared policy `github>yrmuq/.github`.
 - `requirements.txt` — legacy tests only. PySide6 Essentials, Jeepney, Twisted, python-mpv and yt-dlp with `curl-cffi` and `secretstorage` extras.
 
-## Libraries used by the legacy client
+### Libraries used by the legacy client
 - `libmpv` — decodes and draws. Ubuntu package copied together with its FFmpeg libraries at build time.
 - `python-mpv` — the binding `engine.py` uses to call `libmpv`.
 - `yt-dlp` with `yt-dlp-ejs` and `Node.js` — resolve YouTube streams for `libmpv` and import browser cookies; `secretstorage` reads Chromium keys through Linux Secret Service.

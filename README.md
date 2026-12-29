@@ -33,8 +33,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 - Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Select audio and subtitle tracks on local videos.
 - Yucha prioritizes the new position after a seek. Once playback has enough data, it prepares the next YouTube video without signing in. Yucha can reuse recently resolved links for up to 30 minutes.
 - The player uses hardware decoding when supported and switches to software if needed.
-- Choose a local browser profile for YouTube playback when a video needs a signed-in session.
-- RustyPipe opens YouTube videos directly. If opening fails, a track stops downloading or playback keeps waiting for data, yucha tries an external `yt-dlp` if available. During playback it keeps the current quality, position and pause state. Neither package includes Python or yt-dlp.
+- RustyPipe opens YouTube videos anonymously first. If an audio stream is unavailable at startup, Yucha tries another encoding in the same language. You can enable signed-in retries for videos you choose. Neither package requires Python. If playback stalls, Yucha tries to recover once at the current quality, position and pause state.
 - Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
 - Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
@@ -67,7 +66,7 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
 | `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
 | `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
-| `Settings` → `Room` → `YouTube` → `Configure` | Select the browser and profile where you use YouTube. Choose `Import` to check profile access. Use `Clear cookies` to forget the choice and delete any previously imported copy without changing the browser. |
+| `Settings` → `Room` → `YouTube` → `Configure` | Select a browser profile or a Netscape `cookies.txt` file. Click `Import` to verify your YouTube sign-in or `Clear cookies` to forget your choice. |
 | `Settings` → `Room` → `Proxy` → `Configure` | Choose a protocol and enter the server and port or paste the proxy URL in the server field. For Xray and sing-box, switch between a link and JSON without losing the other input. |
 | `Settings` → `Theme` → `Subtitles` | Choose an installed font, size and color. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
@@ -77,9 +76,18 @@ Player shortcuts do not interrupt text entry. Picture-in-Picture requests an alw
 
 With the built-in proxy off, YouTube and update checks use the first available manual proxy from the environment, GNOME or KDE. The player reads these settings at startup and when you save proxy settings. System proxies do not apply to room connections.
 
-YouTube settings list accessible Firefox, Chrome, Chromium, Brave, Vivaldi, Edge and Opera profiles by source. A browser AppImage may share a system profile or use a portable folder beside the executable. The chooser detects portable folders automatically and never launches the browser.
+**YouTube access**
 
-After import, [yt-dlp](https://github.com/yt-dlp/yt-dlp#filesystem-options) can use that profile when direct playback fails. Yucha saves the profile reference without exporting cookies. Sign in through the browser and reopen the video if the session expires. Both the profile and yt-dlp must be accessible to the player. The default Flatpak sandbox does not expose host tools or browser profiles.
+Yucha can use your verified YouTube session if a video you add or select fails to open anonymously or needs recovery. Preparing the next video and automatically opening links from the room always happen anonymously. Select a shared video yourself in the playlist to allow a signed-in retry.
+
+- Choose an accessible Firefox, Chrome, Chromium, Brave or Edge profile. Yucha also looks for portable profiles beside browser AppImages without launching the browser. Chrome and related browsers may need access to the desktop keyring.
+- For Opera, Vivaldi or a profile Yucha cannot read, use `Choose cookies.txt…` and select your own YouTube cookies file in Netscape format. This also works when the Flatpak sandbox hides your browser profile. Keep the file private and accessible to Yucha.
+
+When you click `Import`, Yucha checks your sign-in online with YouTube using the same proxy settings as playback. Once YouTube confirms the session, Yucha saves only a reference to the profile or file. If your session expires, sign in again or select an updated file, then click `Import` and reopen the video.
+
+Yucha can still read profile selections and imported files from earlier versions. `Clear cookies` forgets the selection and deletes any old copy stored by Yucha. Your browser profile and the file you chose stay intact.
+
+**Rooms and player settings**
 
 Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the room name to open Room. Right-click the side panel header to reset its position after dragging. Drag the inner edge to adjust its width.
 
@@ -141,6 +149,6 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` and upstream component notices | Protocol reference and preserved source snapshot. |
 | `egui` and `eframe` | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Native window and interface. |
 | `RustyPipe` | [ThetaDev/RustyPipe](https://codeberg.org/ThetaDev/rustypipe) | `GPL-3.0` | YouTube streams. |
-| `yt-dlp` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `Unlicense` | Optional external fallback. |
+| `cookie-scoop` 0.3.0 | [jimmystridh/cookie-scoop](https://github.com/jimmystridh/cookie-scoop) | `MIT` | Reads YouTube cookies from the browser profile you select. |
 
 *Copyright (C) 2026 yrmuq.*

@@ -409,6 +409,7 @@ impl App {
             }
             Action::TogglePause if self.video_busy() && !self.player.loaded => {}
             Action::TogglePause if !self.player.loaded && !self.eof && self.is_youtube() => {
+                self.queue.allow_current_session();
                 self.resolve_video(self.store.data().appearance.youtube_quality, false, false)
             }
             Action::TogglePause if !self.player.loaded && !self.eof => self.choose(ctx, false),

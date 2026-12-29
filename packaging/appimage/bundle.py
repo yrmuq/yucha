@@ -62,10 +62,16 @@ def install_binary(log, usr):
             shutil.copyfile(path, dest)
     # Some crates in a workspace publish a single copy of their common license.
     for key, source in missing.items():
-        if source not in shared:
+        files = shared.get(source)
+        # https://github.com/jimmystridh/cookie-scoop/blob/f9513f65f7dc3576147589e8b145b1de71e5b390/LICENSE
+        if key == "cookie-scoop-0.3.0" and source == ("https://github.com/jimmystridh/cookie-scoop", "MIT"):
+            license_file = Path(__file__).with_name("licenses") / key / "LICENSE"
+            if license_file.is_file() and license_file.stat().st_size:
+                files = [license_file]
+        if not files:
             raise SystemExit(f"Missing redistribution notices for {key}")
         (notices / key).mkdir(exist_ok=True)
-        for path in shared[source]:
+        for path in files:
             shutil.copyfile(path, notices / key / path.name)
     if not binary or not records:
         raise SystemExit("Missing Cargo artifacts for yucha-desktop")

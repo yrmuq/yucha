@@ -12,6 +12,8 @@ pub use yucha_media::video_url;
 pub struct Entry {
     pub path: String,
     pub name: String,
+    /// Links received from the room stay anonymous until the viewer chooses them.
+    pub guest_only: bool,
 }
 
 impl Entry {
@@ -20,6 +22,7 @@ impl Entry {
             return Some(Self {
                 name: url.clone(),
                 path: url,
+                guest_only: false,
             });
         }
         let path = if path.starts_with("file://") {
@@ -39,7 +42,11 @@ impl Entry {
             return None;
         }
         let name = Path::new(&path).file_name()?.to_str()?.to_owned();
-        Some(Self { path, name })
+        Some(Self {
+            path,
+            name,
+            guest_only: false,
+        })
     }
 }
 
@@ -120,7 +127,12 @@ impl Playlist {
 
     /// Do not allow a peer to select an arbitrary local file or network address.
     pub fn add_shared(&mut self, link: &str) -> Option<Action> {
-        self.add([video_url(link)?])
+        let index = self.entries.len();
+        let action = self.add([video_url(link)?]);
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.guest_only = true;
+        }
+        action
     }
 
     pub fn share_url(&self, connected: bool, running: bool) -> Option<String> {
@@ -158,8 +170,14 @@ impl Playlist {
     }
 
     pub fn select(&mut self, index: usize) -> Option<Action> {
-        self.entries.get(index)?;
+        self.entries.get_mut(index)?.guest_only = false;
         Some(self.load(index, false, false))
+    }
+
+    pub fn allow_current_session(&mut self) {
+        if let Some(index) = self.current {
+            self.entries[index].guest_only = false;
+        }
     }
 
     pub fn remove(&mut self, index: usize) -> Option<Action> {
@@ -286,4 +304,39 @@ fn same_path(left: &str, right: &str) -> bool {
         || ((left.components().count() == 1 || right.components().count() == 1)
             && left.file_name().is_some()
             && left.file_name() == right.file_name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_links_stay_anonymous_until_a_local_retry_or_selection() {
+        let link = "https://youtu.be/abcdefghijk";
+        let mut queue = Playlist::default();
+        assert!(matches!(
+            queue.add_shared(link),
+            Some(Action::Load { paused: true, .. })
+        ));
+        queue.load_failed();
+        assert!(queue.current().unwrap().guest_only);
+        queue.allow_current_session();
+        assert!(!queue.current().unwrap().guest_only);
+        assert!(queue.add_shared(link).is_none());
+        assert!(!queue.current().unwrap().guest_only);
+
+        let mut queue = Playlist::default();
+        queue.add(["movie.mkv"]);
+        assert!(queue.add_shared(link).is_none());
+        assert!(!queue.current().unwrap().guest_only);
+        assert!(queue.upcoming().unwrap().guest_only);
+        queue.observe("movie.mkv", 60., false, true);
+        assert!(matches!(
+            queue.observe("movie.mkv", 60., true, true),
+            Some(Action::Load { advance: true, .. })
+        ));
+        assert!(queue.current().unwrap().guest_only);
+        queue.select(1);
+        assert!(!queue.current().unwrap().guest_only);
+    }
 }

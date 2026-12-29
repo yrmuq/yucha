@@ -3,15 +3,33 @@
 
 use crate::{
     settings::{Look, View, dropdown},
-    youtube::browser::{Discovery, Session},
+    youtube::{
+        Error,
+        browser::{Discovery, Session},
+    },
 };
 use egui::{Context, RichText, Ui, vec2};
 use std::sync::mpsc;
 
+type Check = tokio::sync::oneshot::Receiver<Result<(), Error>>;
+
+pub(super) fn error_id(error: Error) -> u32 {
+    match error {
+        Error::Cookies => 9304,
+        Error::Proxy => 9310,
+        Error::Unavailable => 9347,
+        Error::Timeout => 9306,
+        _ => 133,
+    }
+}
+
+#[derive(Default)]
 pub(super) struct YouTube {
     saved: Option<Session>,
     scan: Option<mpsc::Receiver<Discovery>>,
-    pub checking: Option<tokio::sync::oneshot::Receiver<Result<(), crate::youtube::Error>>>,
+    picker: Option<mpsc::Receiver<Option<Session>>>,
+    file: Option<Session>,
+    pub checking: Option<(Session, Check)>,
     found: Discovery,
     browser: usize,
     profile: usize,
@@ -28,33 +46,70 @@ impl YouTube {
             ctx.request_repaint();
         });
         Self {
+            file: saved
+                .as_ref()
+                .filter(|s| matches!(s, Session::Imported(_)))
+                .cloned(),
             saved,
             scan: Some(rx),
-            checking: None,
-            found: Discovery::default(),
-            browser: 0,
-            profile: 0,
+            ..Self::default()
         }
     }
 
-    pub fn index(&self) -> (usize, usize) {
-        (self.browser, self.profile)
+    fn selection(&self) -> Option<&Session> {
+        self.file.as_ref().or_else(|| {
+            let source = self.found.sources.get(self.browser)?;
+            Some(&source.profiles.get(self.profile)?.1)
+        })
     }
 
-    pub fn selection(&self) -> Option<&Session> {
-        Some(
-            &self
-                .found
-                .sources
-                .get(self.browser)?
-                .profiles
-                .get(self.profile)?
-                .1,
-        )
+    pub fn candidate(&self) -> Option<&Session> {
+        if self.scan.is_some() || self.picker.is_some() || self.checking.is_some() {
+            return None;
+        }
+        self.selection().filter(|s| s.supported())
     }
 
-    pub fn can_import(&self) -> bool {
-        self.checking.is_none() && self.found.available && self.selection().is_some()
+    pub fn checked(&mut self) -> Option<Result<Session, u32>> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let result = match self.checking.as_mut()?.1.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Closed) => Err(133),
+            Ok(result) => result.map_err(error_id),
+        };
+        // Apply only the session sent to the resolver, never a later selection.
+        let (choice, _) = self.checking.take()?;
+        Some(result.map(|()| choice))
+    }
+
+    fn pick_file(ctx: Context, title: String) -> Option<mpsc::Receiver<Option<Session>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("file-dialog".into())
+            .spawn(move || {
+                let file = rfd::FileDialog::new()
+                    .set_title(&title)
+                    .add_filter(&title, &["txt"])
+                    .pick_file();
+                let _ = tx.send(file.map(Session::Imported));
+                ctx.request_repaint();
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    fn poll_picker(&mut self, error: &mut Option<u32>) {
+        let Some(rx) = &self.picker else { return };
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => *error = Some(9346),
+            Ok(None) => (),
+            Ok(Some(choice)) => {
+                self.file = Some(choice);
+                *error = None;
+            }
+        }
+        self.picker = None;
     }
 
     fn profile_label(view: &View<'_>, profiles: &[(String, Session)], i: usize) -> String {
@@ -82,7 +137,7 @@ impl YouTube {
         })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, view: &View<'_>) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, view: &View<'_>, error: &mut Option<u32>) -> bool {
         ui.spacing_mut().item_spacing.y = 10.;
         let tr = |id| view.lang.tr(id);
         if let Some(rx) = &self.scan {
@@ -104,16 +159,23 @@ impl YouTube {
                 self.profile = p;
             }
         }
+        self.poll_picker(error);
         if self.checking.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(tr(130).as_ref());
             });
+        }
+        if self.checking.is_some() || self.picker.is_some() {
             ui.disable();
         }
         let p = view.p;
         let sources = &self.found.sources;
-        if !sources.is_empty() {
+        if let Some(Session::Imported(path)) = &self.file {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            ui.label(format!("{} · {name}", tr(9335)));
+        } else if !sources.is_empty() {
+            let before = (self.browser, self.profile);
             view.section(ui, 9516, |ui| {
                 view.row(ui, 125, 320., |ui| {
                     let names: Vec<_> = sources.iter().map(|s| s.name.as_str()).collect();
@@ -138,17 +200,37 @@ impl YouTube {
                     }
                 });
             });
-            ui.label(RichText::new(tr(9514)).size(14.).color(p.muted));
+            if before != (self.browser, self.profile) {
+                *error = None;
+            }
+            if self.selection().is_some_and(|s| !s.supported()) {
+                ui.label(RichText::new(tr(9337)).color(p.accent_text()));
+            }
         } else {
             ui.label(tr(9336).as_ref());
         }
-        if !self.found.available {
-            ui.label(RichText::new(tr(9337)).color(p.accent_text()));
-        }
+        ui.horizontal_wrapped(|ui| {
+            let (_, rect) = ui.allocate_space(vec2(176., 34.));
+            if view.button(ui, rect, 9300, "", Look::Outline).clicked() {
+                self.picker = Self::pick_file(ui.ctx().clone(), tr(9300).into_owned());
+                if self.picker.is_none() {
+                    *error = Some(9346);
+                }
+            }
+            if self.file.is_some() && !sources.is_empty() {
+                let (_, rect) = ui.allocate_space(vec2(218., 34.));
+                if view.button(ui, rect, 9334, "", Look::Outline).clicked() {
+                    self.file = None;
+                    *error = None;
+                }
+            }
+        });
+        ui.label(RichText::new(tr(9514)).size(14.).color(p.muted));
         if let Some(saved) = &self.saved {
             match (saved, self.saved_position()) {
-                (Session::Imported(_), _) => {
-                    ui.label(tr(9340).as_ref());
+                (Session::Imported(path), _) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    ui.label(RichText::new(format!("{} · {name}", tr(9340))).color(p.muted));
                 }
                 (_, Some((b, i))) => {
                     let source = &sources[b];
@@ -172,5 +254,64 @@ impl YouTube {
             view.button(ui, rect, 9506, "", Look::Outline).clicked()
         })
         .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::youtube::browser::Source;
+
+    #[test]
+    fn file_choice_is_pending_until_that_exact_session_passes() {
+        let file = Session::Imported("/example/cookies.txt".into());
+        let (tx, rx) = mpsc::channel();
+        let mut form = YouTube {
+            picker: Some(rx),
+            ..YouTube::default()
+        };
+        let mut error = Some(133);
+        assert!(form.candidate().is_none());
+        assert!(tx.send(Some(file.clone())).is_ok());
+        form.poll_picker(&mut error);
+        assert_eq!(error, None);
+        assert!(form.candidate() == Some(&file));
+        assert!(form.saved.is_none());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        form.checking = Some((file.clone(), rx));
+        assert!(form.candidate().is_none());
+        assert!(form.checked().is_none());
+        form.file = None;
+        tx.send(Ok(())).unwrap();
+        assert!(form.checked() == Some(Ok(file)));
+        assert!(form.checked().is_none());
+    }
+
+    #[test]
+    fn cancel_preserves_profile_and_failed_checks_leave_saved_session_alone() {
+        let profile = Session::Browser {
+            key: "firefox",
+            path: "/example/profile".into(),
+        };
+        let saved = Session::Imported("/example/old.txt".into());
+        let (tx, rx) = mpsc::channel();
+        let mut form = YouTube {
+            saved: Some(saved.clone()),
+            picker: Some(rx),
+            ..YouTube::default()
+        };
+        form.found.sources.push(Source {
+            name: "Firefox".into(),
+            profiles: vec![(String::new(), profile.clone())],
+        });
+        assert!(form.candidate().is_none());
+        assert!(tx.send(None).is_ok());
+        form.poll_picker(&mut None);
+        assert!(form.candidate() == Some(&profile));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        form.checking = Some((profile, rx));
+        tx.send(Err(Error::Proxy)).unwrap();
+        assert!(form.checked() == Some(Err(9310)));
+        assert!(form.saved == Some(saved));
     }
 }

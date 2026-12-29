@@ -3,6 +3,7 @@
 
 //! Resolve only canonical YouTube videos. Keep the two upstream URLs private.
 
+mod auth;
 pub(crate) mod browser;
 mod formats;
 mod relay;
@@ -12,11 +13,7 @@ use futures_util::FutureExt;
 use reqwest::{Client, ClientBuilder};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 use syncplay_client::{Proxy, ProxyKind};
@@ -29,7 +26,7 @@ pub enum Error {
     InvalidUrl,
     Proxy,
     Unavailable,
-    MissingTool,
+    Profile,
     Cookies,
     Playback,
     Timeout,
@@ -41,7 +38,6 @@ pub struct Stream {
     pub height: u16,
     pub fps: u16,
     pub qualities: Vec<u16>,
-    pub fallback: bool,
     relay: Arc<relay::Relay>,
 }
 
@@ -89,19 +85,17 @@ pub(crate) fn route(settings: Proxy) -> Result<Url, Error> {
     Ok(url)
 }
 
-impl Request {
-    fn client(&self) -> Result<ClientBuilder, Error> {
-        let mut builder = Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(proxy) = &self.proxy {
-            builder = builder.proxy(reqwest::Proxy::all(proxy.clone()).map_err(|_| Error::Proxy)?);
-        }
-        Ok(builder)
+fn client(proxy: Option<&Url>) -> Result<ClientBuilder, Error> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy.clone()).map_err(|_| Error::Proxy)?);
     }
+    Ok(builder)
 }
 
 struct Cached {
@@ -183,7 +177,6 @@ impl Drop for Preparation {
 struct Job {
     handle: JoinHandle<()>,
     receiver: mpsc::Receiver<Result<Stream, Error>>,
-    fallback: Arc<AtomicBool>,
 }
 
 pub struct Resolver {
@@ -222,14 +215,16 @@ impl Resolver {
     pub fn check_profile(
         &mut self,
         session: browser::Session,
+        proxy: Option<Proxy>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), Error>>, Error> {
+        let proxy = proxy.map(route).transpose()?;
         let (mut sender, receiver) = tokio::sync::oneshot::channel();
         let ctx = self.ctx.clone();
         self.runtime()?.spawn(async move {
             tokio::select! {
                 _ = sender.closed() => (),
-                result = timeout(Duration::from_secs(30), formats::check_profile(&session)) => {
-                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)));
+                result = timeout(Duration::from_secs(30), auth::client(proxy.as_ref(), Some(&session))) => {
+                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|_| ()));
                     ctx.request_repaint();
                 }
             }
@@ -257,7 +252,7 @@ impl Resolver {
         let request = Request {
             watch,
             proxy,
-            session: browser::Session::current(),
+            session: None,
         };
         let background = request.clone();
         let cache = self.cache.clone();
@@ -265,7 +260,7 @@ impl Resolver {
         let task = self.runtime()?.spawn(async move {
             let stream = timeout(
                 Duration::from_secs(65),
-                resolve(background, height, cache, Mode::Prepare, || {}),
+                resolve(background, height, cache, Mode::Prepare),
             )
             .await
             .map_err(|_| Error::Timeout)??;
@@ -312,13 +307,13 @@ impl Resolver {
         };
         let prepared = self.next.take().filter(|next| {
             !recover
-                && next.request == request
+                && next.request.watch == request.watch
+                && next.request.proxy == request.proxy
+                && next.request.session.is_none()
                 && next.height == height
                 && next.started.elapsed() < LIFETIME
         });
         let (sender, receiver) = mpsc::sync_channel(1);
-        let fallback = Arc::new(AtomicBool::new(false));
-        let flag = fallback.clone();
         let ctx = self.ctx.clone();
         let cache = self.cache.clone();
         let handle = self.runtime()?.spawn(async move {
@@ -330,11 +325,7 @@ impl Resolver {
                     return Ok(stream);
                 }
                 let mode = if recover { Mode::Recover } else { Mode::Play };
-                resolve(request, height, cache, mode, || {
-                    flag.store(true, Ordering::Release);
-                    ctx.request_repaint();
-                })
-                .await
+                resolve(request, height, cache, mode).await
             };
             let result = timeout(Duration::from_secs(65), load)
                 .await
@@ -342,22 +333,12 @@ impl Resolver {
             let _ = sender.send(result);
             ctx.request_repaint();
         });
-        self.job = Some(Job {
-            handle,
-            receiver,
-            fallback,
-        });
+        self.job = Some(Job { handle, receiver });
         Ok(())
     }
 
     pub fn pending(&self) -> bool {
         self.job.is_some()
-    }
-
-    pub fn using_fallback(&self) -> bool {
-        self.job
-            .as_ref()
-            .is_some_and(|job| job.fallback.load(Ordering::Acquire))
     }
 
     pub fn poll(&mut self) -> Option<Result<Stream, Error>> {
@@ -392,54 +373,54 @@ impl Drop for Resolver {
     }
 }
 
-async fn resolve(
-    request: Request,
-    height: u16,
-    cache: Cache,
-    mode: Mode,
-    fallback: impl FnOnce(),
-) -> Result<Stream, Error> {
-    let client = request.client()?.build().map_err(|_| Error::Unavailable)?;
+async fn resolve(request: Request, height: u16, cache: Cache, mode: Mode) -> Result<Stream, Error> {
     let prepare = mode == Mode::Prepare;
-    let mut retry_native = mode != Mode::Recover;
-    if !retry_native {
-        cache.remove(&request);
-    } else if let Some(formats) = cache.get(&request) {
-        if prepare && formats.fallback && request.session.is_some() {
-            return Err(Error::Unavailable);
-        }
-        retry_native = !formats.fallback;
-        if let Ok(stream) = formats.open(&client, height, prepare).await {
-            return Ok(stream);
-        }
+    if prepare && request.session.is_some() {
+        return Err(Error::Unavailable);
+    }
+    let media = client(request.proxy.as_ref())?
+        .build()
+        .map_err(|_| Error::Unavailable)?;
+    let public = Request {
+        session: None,
+        ..request.clone()
+    };
+    let recover = mode == Mode::Recover;
+    if recover {
+        cache.remove(&public);
         cache.remove(&request);
     }
-    let native = async || {
-        // RustyPipe 0.11.4 unwraps a failed visitor request. Keep the same route for fallback.
-        let formats = std::panic::AssertUnwindSafe(formats::native(&request))
+    let attempt = async |source: &Request| {
+        if let Some(formats) = cache.get(source) {
+            if let Ok(stream) = formats.open(&media, height, prepare).await {
+                return Ok(stream);
+            }
+            cache.remove(source);
+        }
+        // RustyPipe 0.11.4 can panic on a failed visitor request.
+        let formats = std::panic::AssertUnwindSafe(formats::native(source))
             .catch_unwind()
             .await
             .map_err(|_| Error::Unavailable)??;
-        let stream = formats.open(&client, height, prepare).await?;
-        Ok::<_, Error>((stream, formats))
+        let stream = formats.open(&media, height, prepare).await?;
+        if recover && stream.height != height {
+            return Err(Error::Unavailable);
+        }
+        cache.insert(source.clone(), formats);
+        Ok::<_, Error>(stream)
     };
-    let (stream, formats) =
-        if retry_native && let Ok(Ok(pair)) = timeout(Duration::from_secs(12), native()).await {
-            pair
-        } else {
-            // Never open a browser profile or imported session on behalf of a queued link.
-            if prepare && request.session.is_some() {
-                return Err(Error::Unavailable);
-            }
-            fallback();
-            let formats = formats::external(&request).await?;
-            (formats.open(&client, height, prepare).await?, formats)
+    // Public playback and preloading never depend on the browser being available.
+    let guest = || timeout(Duration::from_secs(12), attempt(&public));
+    if recover && request.session.is_some() {
+        return match attempt(&request).await {
+            Ok(stream) => Ok(stream),
+            Err(error) => guest().await.unwrap_or(Err(Error::Timeout)).or(Err(error)),
         };
-    if mode == Mode::Recover && stream.height != height {
-        return Err(Error::Unavailable);
     }
-    cache.insert(request, formats);
-    Ok(stream)
+    match guest().await.unwrap_or(Err(Error::Timeout)) {
+        Err(_) if request.session.is_some() => attempt(&request).await,
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -458,11 +439,11 @@ mod tests {
     fn format_cache_is_lru_expires_and_isolates_profiles_and_routes() {
         let cache = Cache::default();
         for index in 0..MAX_CACHED {
-            cache.insert(request(index), Formats::new(String::new(), false));
+            cache.insert(request(index), Formats::new(String::new()));
         }
         let first = request(0);
         let hit = cache.get(&first).unwrap();
-        cache.insert(request(MAX_CACHED), Formats::new(String::new(), false));
+        cache.insert(request(MAX_CACHED), Formats::new(String::new()));
         assert!(cache.get(&request(1)).is_none());
         assert!(Arc::ptr_eq(&hit, &cache.get(&first).unwrap()));
         let mut other = first.clone();
@@ -483,11 +464,8 @@ mod tests {
         let mut req = request(0);
         req.session = Some(browser::Session::Imported("missing".into()));
         let cache = Cache::default();
-        cache.insert(req.clone(), Formats::new(String::new(), true));
-        let result = resolve(req.clone(), 720, cache.clone(), Mode::Prepare, || {
-            panic!("background login")
-        })
-        .await;
+        cache.insert(req.clone(), Formats::new(String::new()));
+        let result = resolve(req.clone(), 720, cache.clone(), Mode::Prepare).await;
         assert!(matches!(result, Err(Error::Unavailable)));
         assert!(cache.get(&req).is_some());
     }
@@ -535,12 +513,12 @@ mod tests {
         assert!(!resolver.pending());
         resolver.invalidate();
         assert!(resolver.next.is_none());
-        cache.insert(req.clone(), Formats::new(String::new(), false));
+        cache.insert(req.clone(), Formats::new(String::new()));
         assert!(resolver.cache.get(&req).is_none());
     }
 
     #[tokio::test]
-    async fn failed_proxy_handshake_still_reaches_the_configured_fallback() {
+    async fn failed_guest_request_checks_only_the_selected_profile() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = proxy.local_addr().unwrap();
         let reject = tokio::spawn(async move {
@@ -548,7 +526,6 @@ mod tests {
                 drop(socket);
             }
         });
-        // A missing mock profile stops the test before any external tool can run.
         let temp = tempfile::tempdir().unwrap();
         let request = Request {
             watch: "https://www.youtube.com/watch?v=abcdefghijk".into(),
@@ -558,13 +535,8 @@ mod tests {
                 path: temp.path().join("missing"),
             }),
         };
-        let mut fallback = false;
-        let result = resolve(request, 720, Cache::default(), Mode::Play, || {
-            fallback = true
-        })
-        .await;
-        assert!(fallback);
-        assert!(matches!(result, Err(Error::Cookies)));
+        let result = resolve(request, 720, Cache::default(), Mode::Play).await;
+        assert!(matches!(result, Err(Error::Profile)));
         timeout(Duration::from_secs(2), reject)
             .await
             .unwrap()
@@ -572,33 +544,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_skips_the_failed_source_and_preserves_the_proxy() {
+    async fn recovery_discards_stale_sources_and_uses_the_same_proxy() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let request = Request {
-            watch: "https://www.youtube.com/watch?v=abcdefghijk".into(),
-            proxy: Some(Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap()),
-            session: Some(browser::Session::Browser {
-                key: "firefox",
-                path: temp.path().join("missing"),
-            }),
-        };
-        let mut fallback = false;
-        let result = timeout(
-            Duration::from_secs(2),
-            resolve(request, 720, Cache::default(), Mode::Recover, || {
-                fallback = true
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(fallback);
-        assert!(matches!(result, Err(Error::Cookies)));
-        assert!(
-            timeout(Duration::from_millis(20), proxy.accept())
-                .await
-                .is_err()
-        );
+        let mut req = request(42);
+        req.proxy = Some(Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap());
+        let cache = Cache::default();
+        cache.insert(req.clone(), Formats::new(String::new()));
+        let reject = tokio::spawn(async move {
+            let _ = proxy.accept().await.unwrap();
+        });
+        let result = resolve(req.clone(), 720, cache.clone(), Mode::Recover).await;
+        assert!(result.is_err());
+        assert!(cache.get(&req).is_none());
+        timeout(Duration::from_secs(2), reject)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -612,6 +573,14 @@ mod tests {
         };
         let mut resolver = Resolver::new(&egui::Context::default());
         let video = "https://youtu.be/aqz-KE-bpKQ";
+        assert!(matches!(
+            resolver.check_profile(
+                browser::Session::Imported("missing".into()),
+                Some(proxy.clone())
+            ),
+            Err(Error::Proxy)
+        ));
+        assert!(resolver.runtime.is_none());
         assert_eq!(
             resolver.request(video, 720, Some(proxy.clone()), None, false),
             Err(Error::Proxy)

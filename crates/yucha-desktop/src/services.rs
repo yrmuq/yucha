@@ -262,29 +262,6 @@ impl App {
         else {
             return;
         };
-        let mut imported = None;
-        if open
-            && let Dialog::Youtube(form) = &mut dialog
-            && let Some(check) = &mut form.checking
-        {
-            use tokio::sync::oneshot::error::TryRecvError;
-            match check.try_recv() {
-                Err(TryRecvError::Empty) => (),
-                Ok(Ok(())) => {
-                    form.checking = None;
-                    imported = form.selection().cloned();
-                }
-                result => {
-                    form.checking = None;
-                    self.services.error =
-                        Some(if matches!(result, Ok(Err(youtube::Error::MissingTool))) {
-                            9337
-                        } else {
-                            133
-                        });
-                }
-            }
-        }
         let mut submit = false;
         let mut remove = false;
         let mut cancel = false;
@@ -358,11 +335,7 @@ impl App {
                 }
                 Dialog::Youtube(form) => {
                     scroll.show(ui, |ui| {
-                        let before = form.index();
-                        remove = form.show(ui, &view);
-                        if before != form.index() {
-                            self.services.error = None;
-                        }
+                        remove = form.show(ui, &view, &mut self.services.error);
                     });
                 }
                 Dialog::Message(text, newer) => {
@@ -395,7 +368,7 @@ impl App {
                 |ui| {
                     if !matches!(dialog, Dialog::Updating) {
                         let (button, width, allowed) = match &dialog {
-                            Dialog::Youtube(form) => (9515, 138., form.can_import()),
+                            Dialog::Youtube(form) => (9515, 138., form.candidate().is_some()),
                             Dialog::Proxy(_) => (9406, 112., true),
                             _ => (43, 76., true),
                         };
@@ -425,6 +398,18 @@ impl App {
             self.services.error = None;
             return;
         }
+        let mut imported = None;
+        if let Dialog::Youtube(form) = &mut dialog
+            && let Some(result) = form.checked()
+        {
+            match result {
+                Ok(choice) => imported = Some(choice),
+                Err(id) => {
+                    self.services.error = Some(id);
+                    ctx.request_repaint();
+                }
+            }
+        }
         if submit || remove || imported.is_some() {
             self.services.error = None;
             match &mut dialog {
@@ -450,12 +435,19 @@ impl App {
                             return;
                         }
                         self.services.error = Some(9344);
-                    } else if form.can_import()
-                        && let Some(choice) = form.selection()
-                    {
-                        match self.video.resolver.check_profile(choice.clone()) {
-                            Ok(check) => form.checking = Some(check),
-                            Err(_) => self.services.error = Some(133),
+                    } else if let Some(choice) = form.candidate().cloned() {
+                        let proxy = if self.services.starting(false) {
+                            Err(youtube::Error::Proxy)
+                        } else {
+                            self.services
+                                .proxy(false)
+                                .map_err(|_| youtube::Error::Proxy)
+                        };
+                        match proxy.and_then(|proxy| {
+                            self.video.resolver.check_profile(choice.clone(), proxy)
+                        }) {
+                            Ok(check) => form.checking = Some((choice, check)),
+                            Err(error) => self.services.error = Some(youtube_ui::error_id(error)),
                         }
                         ctx.request_repaint();
                     }

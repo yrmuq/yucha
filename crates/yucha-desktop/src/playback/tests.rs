@@ -123,7 +123,7 @@ fn recovery_requires_six_seconds_without_buffer_progress() {
 }
 
 #[test]
-#[ignore = "public YouTube playback with libmpv, optionally a separately installed yt-dlp"]
+#[ignore = "public YouTube playback with libmpv"]
 fn online() {
     let ctx = Context::default();
     let mut player = Player::new(&ctx);
@@ -146,10 +146,9 @@ fn online() {
             position
         };
         eprintln!(
-            "{}p {}fps, external={}, position={resume:.2}, resolution {:?}",
+            "{}p {}fps, position={resume:.2}, resolution {:?}",
             stream.height,
             stream.fps,
-            stream.fallback,
             start.elapsed()
         );
         player.stream(&stream, resume, false).unwrap();

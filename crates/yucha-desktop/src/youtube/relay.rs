@@ -457,7 +457,7 @@ impl Drop for Relay {
 pub(super) async fn start(
     client: &Client,
     video: &Track,
-    audio: Option<&Track>,
+    audio: &[Track],
 ) -> Result<Arc<Relay>, Error> {
     serve(client, video, audio, false).await
 }
@@ -465,7 +465,7 @@ pub(super) async fn start(
 pub(super) async fn start_checked(
     client: &Client,
     video: &Track,
-    audio: Option<&Track>,
+    audio: &[Track],
 ) -> Result<Arc<Relay>, Error> {
     serve(client, video, audio, true).await
 }
@@ -473,14 +473,20 @@ pub(super) async fn start_checked(
 async fn serve(
     client: &Client,
     video: &Track,
-    audio: Option<&Track>,
+    audio: &[Track],
     check_next: bool,
 ) -> Result<Arc<Relay>, Error> {
     let (video, audio) = tokio::try_join!(video.prepare(client, false, check_next), async {
-        match audio {
-            Some(audio) => audio.prepare(client, true, check_next).await.map(Some),
-            None => Ok(None),
+        if audio.is_empty() {
+            return Ok(None);
         }
+        // Keep the video download alive if one encoding of the selected audio is unavailable.
+        for track in audio.iter().take(3) {
+            if let Ok(media) = track.prepare(client, true, check_next).await {
+                return Ok(Some(media));
+            }
+        }
+        Err(Error::Playback)
     })?;
     let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -671,6 +677,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_audio_encoding_does_not_restart_the_video() {
+        let (video, video_server, client) = origin().await;
+        let (first, failed_server, _) = origin().await;
+        let (second, audio_server, _) = origin().await;
+        let answer = async |server: &TcpListener| {
+            let mut socket = request(server, "0-1048575").await;
+            reply(&mut socket, "0-7/8", 8, HEADER).await;
+        };
+        let reject = async {
+            let mut socket = request(&failed_server, "0-1048575").await;
+            socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let tracks = [first, second];
+        let (relay, _, _, _) = tokio::join!(
+            start_checked(&client, &video, &tracks),
+            answer(&video_server),
+            reject,
+            answer(&audio_server),
+        );
+        let relay = relay.unwrap();
+        assert!(relay.source.contains("audio"));
+        assert!(!relay.failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn playback_starts_before_block_finishes_and_seek_reuses_data() {
         let (track, server, client) = origin().await;
         let (resume, wait) = tokio::sync::oneshot::channel();
@@ -680,7 +714,7 @@ mod tests {
             wait.await.unwrap();
             socket.write_all(b"tail").await.unwrap();
         });
-        let relay = timeout(Duration::from_secs(3), start(&client, &track, None))
+        let relay = timeout(Duration::from_secs(3), start(&client, &track, &[]))
             .await
             .unwrap()
             .unwrap();
@@ -727,7 +761,7 @@ mod tests {
                 .unwrap();
             reply(&mut request(&server, "8-11").await, "8-11/12", 4, b"tail").await;
         });
-        let relay = start(&client, &track, None).await.unwrap();
+        let relay = start(&client, &track, &[]).await.unwrap();
         let response = client
             .get(&relay.source)
             .timeout(Duration::from_secs(3))
@@ -775,7 +809,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let relay = start(&client, &track, None).await.unwrap();
+        let relay = start(&client, &track, &[]).await.unwrap();
         upstream.await.unwrap();
         assert!(!relay.failed.load(Ordering::Acquire));
         let mut response = client
@@ -836,7 +870,7 @@ mod tests {
     async fn short_seek_preempts_prefetch_and_disconnect_releases_the_origin() {
         let (track, server, client) = origin().await;
         let serving = client.clone();
-        let relay = tokio::spawn(async move { start(&serving, &track, None).await.unwrap() });
+        let relay = tokio::spawn(async move { start(&serving, &track, &[]).await.unwrap() });
         let mut first = request(&server, "0-1048575").await;
         reply(&mut first, "0-1048575/41943040", 1048576, HEADER).await;
         let relay = relay.await.unwrap();
@@ -867,7 +901,7 @@ mod tests {
     async fn reopening_after_disconnect_preserves_the_partial_block() {
         let (track, server, client) = origin().await;
         let serving = client.clone();
-        let relay = tokio::spawn(async move { start(&serving, &track, None).await.unwrap() });
+        let relay = tokio::spawn(async move { start(&serving, &track, &[]).await.unwrap() });
         let mut first = request(&server, "0-1048575").await;
         reply(&mut first, "0-11/12", 12, HEADER).await;
         let relay = relay.await.unwrap();
@@ -904,7 +938,7 @@ mod tests {
                 .unwrap_err();
             reply(&mut request(&server, "8-11").await, "8-11/12", 4, b"tail").await;
         });
-        let relay = start(&client, &track, None).await.unwrap();
+        let relay = start(&client, &track, &[]).await.unwrap();
         let data = client
             .get(&relay.source)
             .timeout(STALL + Duration::from_secs(3))
@@ -931,7 +965,7 @@ mod tests {
                 .unwrap();
         });
         assert!(matches!(
-            start_checked(&client, &track, None).await,
+            start_checked(&client, &track, &[]).await,
             Err(Error::Playback)
         ));
         upstream.await.unwrap();
@@ -941,7 +975,7 @@ mod tests {
     async fn background_check_does_not_publish_an_incomplete_second_range() {
         let (track, server, client) = origin().await;
         let serving = client.clone();
-        let relay = tokio::spawn(async move { start_checked(&serving, &track, None).await });
+        let relay = tokio::spawn(async move { start_checked(&serving, &track, &[]).await });
         let mut first = request(&server, "0-1048575").await;
         reply(&mut first, "0-1048575/1048580", 1048576, HEADER).await;
         let mut second = request(&server, "1048576-1048579").await;
@@ -963,7 +997,7 @@ mod tests {
     async fn known_size_parallelizes_startup_and_rejects_a_changed_length() {
         let (mut track, server, client) = origin().await;
         track.length = Some(3 * BLOCK);
-        let task = tokio::spawn(async move { start(&client, &track, None).await });
+        let task = tokio::spawn(async move { start(&client, &track, &[]).await });
         let mut requests = Vec::new();
         for _ in 0..3 {
             requests.push(incoming(&server).await);
