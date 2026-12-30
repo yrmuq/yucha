@@ -46,7 +46,10 @@ pub(crate) fn extract(item: &Value) -> Option<RawLocation> {
             }
             let mut url = tracks::https(&location?)?;
             let key = parameter.as_deref().unwrap_or("signature").to_owned();
-            if !matches!(key.as_str(), "signature" | "sig" | "lsig") {
+            if key.is_empty()
+                || key.len() > 32
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
                 return None;
             }
             if let Some(signature) = supplied {
@@ -90,15 +93,23 @@ pub(crate) fn media(item: &Value) -> Option<Url> {
 }
 
 fn valid_sig_value(sig: &str) -> bool {
-    !sig.is_empty()
-        && sig.len() <= 4096
-        && sig.bytes().all(|b| {
-            (b.is_ascii_graphic() || b == b' ') && !matches!(b, b'&' | b'#' | b'"' | b'\'')
-        })
+    !sig.is_empty() && sig.len() <= 4096 && sig.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
 }
 
+/// Percent-encode a query value using RFC 3986 unreserved characters (`%20` for space, `%3D` for `=`).
 fn encode_query_component(value: &str) -> String {
-    form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Append a single `key=value` pair to the raw query string without touching
@@ -362,14 +373,14 @@ mod tests {
         let mut solved = SolvedChallenges::default();
         solved.n.insert("origN".into(), "solvedN".into());
         solved.n.insert("pathN".into(), "solvedPathN".into());
-        solved.sig.insert("encSig123".into(), "decSigXYZ".into());
+        solved.sig.insert("encSig123".into(), "dec=Sig XYZ'".into());
 
         apply_solved(&mut player, &solved, Some("pot123"));
         let u0 = player["streamingData"]["adaptiveFormats"][0]["url"]
             .as_str()
             .unwrap();
         assert!(u0.contains("n=solvedN"));
-        assert!(u0.contains("sig=decSigXYZ"));
+        assert!(u0.contains("sig=dec%3DSig%20XYZ%27"));
         assert!(u0.contains("pot=pot123"));
         // Unrelated query parameters remain byte-for-byte untouched.
         assert!(u0.contains("mime=video%2Fmp4&xpc=A%3D%3D&keep=%20raw&n=solvedN"));

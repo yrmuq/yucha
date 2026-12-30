@@ -49,6 +49,7 @@ pub(super) struct Track {
     url: Url,
     headers: HeaderMap,
     length: Option<u64>,
+    available_at: Option<std::time::Instant>,
 }
 
 fn media_url(url: &Url) -> bool {
@@ -85,7 +86,17 @@ impl Track {
             url,
             headers,
             length: length.filter(|&n| n > 0),
+            available_at: None,
         })
+    }
+
+    pub fn with_available_at(mut self, at: Option<std::time::Instant>) -> Self {
+        self.available_at = at;
+        self
+    }
+
+    pub fn available_at(&self) -> Option<std::time::Instant> {
+        self.available_at
     }
 
     async fn download(
@@ -958,6 +969,7 @@ mod tests {
                 .unwrap(),
             headers: HeaderMap::new(),
             length: None,
+            available_at: None,
         };
         (track, server, Client::builder().no_proxy().build().unwrap())
     }
@@ -1210,7 +1222,7 @@ mod tests {
             reply(&mut request(server, "0-1048575").await, "0-7/8", 8, HEADER).await;
         };
         let (result, _, _) = tokio::join!(
-            formats.replace_direct(&client, 720, Some("en"), &mode),
+            formats.replace_direct(&client, 720, Some("en"), &mode, None),
             serve(&video_server),
             serve(&alternate_server)
         );

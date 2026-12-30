@@ -18,6 +18,7 @@ const MAX_LIST: usize = 8 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct Sources {
     hls: Option<Url>,
+    hls_available_at: Option<std::time::Instant>,
     choices: OnceCell<Vec<Choice>>,
     ready: Vec<Choice>,
     headers: HeaderMap,
@@ -49,7 +50,11 @@ fn language(key: String, name: String) -> Language {
 }
 
 impl Sources {
-    pub(super) fn new(hls: Option<Url>, dash: Vec<Variant>) -> Self {
+    pub(super) fn new(
+        hls: Option<Url>,
+        hls_available_at: Option<std::time::Instant>,
+        dash: Vec<Variant>,
+    ) -> Self {
         let dash = dash
             .into_iter()
             .map(|v| Choice {
@@ -66,6 +71,7 @@ impl Sources {
             .collect();
         Self {
             hls,
+            hls_available_at,
             choices: OnceCell::new(),
             ready: dash,
             headers: HeaderMap::new(),
@@ -257,6 +263,7 @@ impl Formats {
         audio: Option<&str>,
         mode: &Mode,
         allow_direct: bool,
+        trace: Option<&crate::diagnostics::Trace>,
     ) -> Result<Stream, Error> {
         let direct = self
             .selected(audio)
@@ -274,7 +281,14 @@ impl Formats {
             let fallback = known_backup
                 || (self.adaptive.hls.is_some() && self.adaptive.choices.get().is_none());
             match self
-                .open_direct(client, height, audio, mode, Direct::Normal { fallback })
+                .open_direct(
+                    client,
+                    height,
+                    audio,
+                    mode,
+                    Direct::Normal { fallback },
+                    trace,
+                )
                 .await
             {
                 Err(error @ (Error::Playback | Error::MediaDenied | Error::Unavailable)) => {
@@ -284,6 +298,10 @@ impl Formats {
             }
         }
 
+        // Wait for any required HLS pre-roll delay before starting the master playlist timeout.
+        if self.adaptive.hls.is_some() && self.adaptive.choices.get().is_none() {
+            super::wait_preroll(self.adaptive.hls_available_at, trace).await;
+        }
         // Do not make playable direct or DASH streams wait for an optional master playlist.
         let fetch = self.adaptive.hls(client);
         let master = if (!fast && direct.is_some()) || known_backup {
@@ -294,6 +312,11 @@ impl Formats {
             fetch.await
         };
         if let Err(error) = master {
+            if error == Error::MediaDenied
+                && let Some(trace) = trace
+            {
+                trace.record("YouTube HLS denied");
+            }
             if error == Error::TryLater {
                 return Err(error);
             }
@@ -319,6 +342,7 @@ impl Formats {
                     Direct::Normal {
                         fallback: !candidates.is_empty(),
                     },
+                    trace,
                 )
                 .await
             {
@@ -398,6 +422,11 @@ impl Formats {
             failure,
         )
         .await;
+        if matches!(result, Err(Error::MediaDenied))
+            && let Some(trace) = trace
+        {
+            trace.record("YouTube HLS denied");
+        }
         if backup
             && result
                 .as_ref()
@@ -410,6 +439,7 @@ impl Formats {
                     audio,
                     mode,
                     Direct::Normal { fallback: false },
+                    trace,
                 )
                 .await;
         }
@@ -451,7 +481,7 @@ hd.m3u8"#,
         assert_eq!(rank(&list, 720, Some("en"), &Mode::Switch)[0].1, 1);
         assert!(rank(&list, 720, Some("de"), &Mode::Switch).is_empty());
         let mut formats = Formats::new("cached".into());
-        formats.adaptive = Sources::new(Some(url), Vec::new());
+        formats.adaptive = Sources::new(Some(url), None, Vec::new());
         assert!(!formats.expanded_manifest());
         assert!(formats.adaptive.choices.set(list).is_ok());
         assert!(formats.expanded_manifest());

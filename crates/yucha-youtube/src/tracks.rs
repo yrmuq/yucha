@@ -24,6 +24,8 @@ pub struct Track {
     pub vcodec: Option<String>,
     pub acodec: Option<String>,
     pub user_agent: Option<String>,
+    #[serde(skip)]
+    pub available_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,8 @@ pub struct Streams {
     pub captions: Vec<Caption>,
     pub hls: Option<Url>,
     pub hls_user_agent: Option<String>,
+    #[serde(skip)]
+    pub hls_available_at: Option<std::time::Instant>,
     pub dash_url: Option<Url>,
     pub dash: Vec<crate::segments::Variant>,
     pub is_live: bool,
@@ -152,7 +156,12 @@ fn parse_codecs(mime: &str) -> (String, Option<String>, Option<String>) {
 }
 
 impl Track {
-    fn parse(item: &Value, mime: &str, duration: Option<u64>) -> Option<Self> {
+    fn parse(
+        item: &Value,
+        mime: &str,
+        duration: Option<u64>,
+        origin: Option<std::time::Instant>,
+    ) -> Option<Self> {
         if [
             "drmFamilies",
             "drmTrackType",
@@ -171,6 +180,9 @@ impl Track {
             return None;
         }
         let (ext, vcodec, acodec) = parse_codecs(mime);
+        let available_at = origin
+            .zip(item.get("_yucha_ready_ms").and_then(Value::as_u64))
+            .map(|(start, ms)| start + std::time::Duration::from_millis(ms));
         Some(Self {
             url,
             itag,
@@ -190,6 +202,7 @@ impl Track {
                 .get("_yucha_ua")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            available_at,
         })
     }
 }
@@ -319,13 +332,14 @@ impl Streams {
     }
 
     pub fn parse(player: &Value, id: &str) -> Result<Self, Error> {
-        Self::with_dash(player, id, Vec::new())
+        Self::with_dash(player, id, Vec::new(), None)
     }
 
     pub(crate) fn with_dash(
         player: &Value,
         id: &str,
         mut dash: Vec<crate::segments::Variant>,
+        origin: Option<std::time::Instant>,
     ) -> Result<Self, Error> {
         check_video(player, id)?;
         let live_status = compute_live_status(player);
@@ -368,6 +382,11 @@ impl Streams {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
+        let hls_available_at = hls.as_ref().and_then(|_| {
+            origin
+                .zip(data.get("_yucha_hls_ready_ms").and_then(Value::as_u64))
+                .map(|(start, ms)| start + std::time::Duration::from_millis(ms))
+        });
         let dash_url = data["dashManifestUrl"]
             .as_str()
             .and_then(|raw| crate::segments::manifest_url(raw, true))
@@ -397,12 +416,16 @@ impl Streams {
                 let Some(mime) = item["mimeType"].as_str() else {
                     continue;
                 };
-                let Some(track) = Track::parse(item, mime, duration) else {
+                let Some(track) = Track::parse(item, mime, duration, origin) else {
                     continue;
                 };
                 if !clock.fresh(&track.url) {
                     continue;
                 }
+                let client_tag = item
+                    .get("_yucha_client")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let quality = quality(item, track.itag);
                 let info = &item["audioTrack"];
                 let key = info["id"]
@@ -432,6 +455,7 @@ impl Streams {
                     );
                     let combined = combined_hint || track.acodec.is_some();
                     video.push((
+                        client_tag,
                         key,
                         drc,
                         Video {
@@ -462,6 +486,7 @@ impl Streams {
                         language.clone_from(original);
                     }
                     audio.push((
+                        client_tag,
                         quality,
                         Audio {
                             track,
@@ -486,7 +511,7 @@ impl Streams {
         {
             return Err(Error::NoDirectStreams);
         }
-        audio.sort_by_key(|(quality, a)| {
+        audio.sort_by_key(|(_, quality, a)| {
             Reverse((
                 !a.track.damaged,
                 !a.descriptive,
@@ -502,17 +527,18 @@ impl Streams {
         let mut audio_formats = HashSet::new();
         let audio: Vec<_> = audio
             .into_iter()
-            .map(|(_, a)| a)
-            .filter(|a| {
+            .filter_map(|(client_tag, _, a)| {
                 if !a.track.damaged {
                     languages.insert(a.language.clone());
                 } else if languages.contains(&a.language) {
-                    return false;
+                    return None;
                 }
-                audio_formats.insert((a.track.itag, a.id.clone(), a.drc))
+                audio_formats
+                    .insert((client_tag, a.track.itag, a.id.clone(), a.drc))
+                    .then_some(a)
             })
             .collect();
-        video.sort_by_key(|(_, _, v)| {
+        video.sort_by_key(|(.., v)| {
             Reverse((
                 !v.track.damaged,
                 v.track.itag != 17,
@@ -526,9 +552,10 @@ impl Streams {
         let mut video_formats = HashSet::new();
         let video: Vec<_> = video
             .into_iter()
-            .filter_map(|(key, drc, v)| {
+            .filter_map(|(client_tag, key, drc, v)| {
                 video_formats
                     .insert((
+                        client_tag,
                         v.track.itag,
                         key,
                         drc,
@@ -556,6 +583,7 @@ impl Streams {
             captions,
             hls,
             hls_user_agent,
+            hls_available_at,
             dash_url,
             dash,
             is_live,

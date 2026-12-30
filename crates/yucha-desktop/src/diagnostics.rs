@@ -63,7 +63,27 @@ fn write_lookup(out: &mut impl Write, m: &LookupMetrics) -> io::Result<()> {
     if !m.manifest_fetch.is_zero() {
         write!(out, "  manifest {} ms", m.manifest_fetch.as_millis())?;
     }
-    write!(out, "  clients {}  QuickJS-NG ", m.clients_tried)?;
+    if !m.ad_wait.is_zero() {
+        write!(out, "  ad {} ms", m.ad_wait.as_millis())?;
+    }
+    write!(out, "  clients {}", m.clients_tried)?;
+    if m.video_tracks > 0 || m.audio_tracks > 0 || m.muxed_tracks > 0 || m.has_hls || m.has_dash {
+        write!(
+            out,
+            "  tracks {}v/{}a/{}m",
+            m.video_tracks, m.audio_tracks, m.muxed_tracks
+        )?;
+        if m.has_hls {
+            write!(out, " hls")?;
+        }
+        if m.has_dash {
+            write!(out, " dash")?;
+        }
+    }
+    if m.n_challenges > 0 || m.sig_challenges > 0 {
+        write!(out, "  n {} sig {}", m.n_challenges, m.sig_challenges)?;
+    }
+    write!(out, "  QuickJS-NG ")?;
     match m.js.stage {
         None => write!(out, "not needed")?,
         Some(SolveStage::ResultCache) => write!(out, "result cache")?,
@@ -185,7 +205,15 @@ mod tests {
                 api_fetch: Duration::from_millis(230),
                 player_fetch: Duration::ZERO,
                 manifest_fetch: Duration::ZERO,
+                ad_wait: Duration::from_secs(5),
                 clients_tried: 2,
+                n_challenges: 2,
+                sig_challenges: 1,
+                video_tracks: 12,
+                audio_tracks: 4,
+                muxed_tracks: 1,
+                has_hls: true,
+                has_dash: false,
                 js: SolveMetrics {
                     wall: Duration::from_millis(3),
                     cpu: Some(Duration::from_millis(2)),
@@ -210,7 +238,7 @@ mod tests {
         let data = std::fs::read_to_string(log.export(dir.path()).unwrap()).unwrap();
         assert!(data.contains("YUCHA-306"));
         assert!(data.contains(
-            "YouTube opening  total 420 ms  watch 180 ms  parse 5 ms  api 230 ms  clients 2  QuickJS-NG 3 ms CPU 2 ms (warm cache, 1 runs)"
+            "YouTube opening  total 420 ms  watch 180 ms  parse 5 ms  api 230 ms  ad 5000 ms  clients 2  tracks 12v/4a/1m hls  n 2 sig 1  QuickJS-NG 3 ms CPU 2 ms (warm cache, 1 runs)"
         ));
         assert!(data.contains("YouTube other lookup  total 0 ms"));
         assert!(data.contains("QuickJS-NG not needed"));

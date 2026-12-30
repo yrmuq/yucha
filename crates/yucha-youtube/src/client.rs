@@ -34,7 +34,7 @@ use url::Url;
 const HOME: &str = "https://www.youtube.com/";
 
 pub const AGENT: &str = concat!("yucha/", env!("CARGO_PKG_VERSION"));
-pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
 
 const MAX_MANIFEST: usize = 4 * 1024 * 1024;
 const MAX_PLAYER: usize = 4 * 1024 * 1024;
@@ -111,7 +111,15 @@ pub struct LookupMetrics {
     pub player_fetch: Duration,
     pub js: SolveMetrics,
     pub manifest_fetch: Duration,
+    pub ad_wait: Duration,
     pub clients_tried: u8,
+    pub n_challenges: u16,
+    pub sig_challenges: u16,
+    pub video_tracks: u16,
+    pub audio_tracks: u16,
+    pub muxed_tracks: u16,
+    pub has_hls: bool,
+    pub has_dash: bool,
 }
 
 fn status(code: StatusCode, signed: bool) -> Result<(), ClientError> {
@@ -286,13 +294,9 @@ impl Watch {
         })
     }
 
-    fn add(&mut self, profile: ClientProfile, response: Value) {
+    fn add(&mut self, response: Value, prefer_extra_streams: bool) {
         if let Some(initial) = self.player.as_mut() {
-            responses::supplement(
-                initial,
-                response,
-                matches!(profile, ClientProfile::Tv | ClientProfile::TvDowngraded),
-            );
+            responses::supplement(initial, response, prefer_extra_streams);
         } else {
             self.player = Some(response);
         }
@@ -312,14 +316,22 @@ fn item_itag(item: &Value) -> Option<u64> {
 }
 
 /// Apply yt-dlp 2026.12.12 GVS PO-token filtering (dropping formats that YouTube rejects
-/// with HTTP 403 when no GVS PO token is supplied) and attach the client's media User-Agent.
+/// with HTTP 403 when no GVS PO token is supplied), tag client identity and pre-roll ad wait,
+/// and attach the client's media User-Agent.
 fn prepare_client_response(
     profile: ClientProfile,
     response: &mut Value,
     is_premium: bool,
     has_gvs_pot: bool,
     has_player_pot: bool,
+    started: Instant,
+    metrics: &mut LookupMetrics,
 ) {
+    let wait_ms = responses::preroll_wait_ms(response);
+    let ready_ms = (wait_ms > 0).then(|| {
+        metrics.ad_wait = metrics.ad_wait.max(Duration::from_millis(wait_ms));
+        (started.elapsed().as_millis() as u64).saturating_add(wait_ms)
+    });
     let Some(data) = response
         .get_mut("streamingData")
         .and_then(Value::as_object_mut)
@@ -338,6 +350,7 @@ fn prepare_client_response(
     let missing_hls_pot = !has_gvs_pot && profile.requires_gvs_po_token_hls() && !mobile_player_pot;
 
     let ua = profile.media_user_agent();
+    let tag = profile.tag();
     for field in ["formats", "adaptiveFormats"] {
         let Some(items) = data.get_mut(field).and_then(Value::as_array_mut) else {
             continue;
@@ -349,6 +362,10 @@ fn prepare_client_response(
         for item in items.iter_mut() {
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("_yucha_ua".into(), Value::String(ua.to_owned()));
+                obj.insert("_yucha_client".into(), Value::String(tag.to_owned()));
+                if let Some(ms) = ready_ms {
+                    obj.insert("_yucha_ready_ms".into(), Value::from(ms));
+                }
             }
         }
     }
@@ -356,11 +373,17 @@ fn prepare_client_response(
         data.remove("dashManifestUrl");
     } else if data.get("dashManifestUrl").is_some_and(Value::is_string) {
         data.insert("_yucha_dash_ua".into(), Value::String(ua.to_owned()));
+        if let Some(ms) = ready_ms {
+            data.insert("_yucha_dash_ready_ms".into(), Value::from(ms));
+        }
     }
     if missing_hls_pot {
         data.remove("hlsManifestUrl");
     } else if data.get("hlsManifestUrl").is_some_and(Value::is_string) {
         data.insert("_yucha_hls_ua".into(), Value::String(ua.to_owned()));
+        if let Some(ms) = ready_ms {
+            data.insert("_yucha_hls_ready_ms".into(), Value::from(ms));
+        }
     }
 }
 
@@ -643,6 +666,12 @@ impl YoutubeClient {
         let mut n_inputs = Vec::new();
         let mut sig_inputs = Vec::new();
         locations::collect_challenges(player, &mut n_inputs, &mut sig_inputs);
+        metrics.n_challenges = metrics
+            .n_challenges
+            .saturating_add(u16::try_from(n_inputs.len()).unwrap_or(u16::MAX));
+        metrics.sig_challenges = metrics
+            .sig_challenges
+            .saturating_add(u16::try_from(sig_inputs.len()).unwrap_or(u16::MAX));
         if n_inputs.is_empty() && sig_inputs.is_empty() {
             if let Some(pot) = self.options.gvs_po_token.as_deref() {
                 locations::apply_solved(player, &Default::default(), Some(pot));
@@ -713,9 +742,10 @@ impl YoutubeClient {
         id: &str,
         mut player: Value,
         data: Option<Value>,
+        started: Instant,
         metrics: &mut LookupMetrics,
     ) -> Result<VideoInfo, ClientError> {
-        let initial = VideoInfo::from_player(&player, id, data.as_ref());
+        let initial = VideoInfo::from_player_with_origin(&player, id, data.as_ref(), Some(started));
         let needs_dash = match &initial {
             Ok(info) => !info.streams.has_direct() && info.streams.dash_url.is_some(),
             Err(Error::NoDirectStreams) => true,
@@ -728,6 +758,13 @@ impl YoutubeClient {
                 .and_then(|raw| crate::segments::manifest_url(raw, true))
             && crate::expiry::Clock::new().fresh(&dash_url)
         {
+            if let Some(ready_ms) = player["streamingData"]["_yucha_dash_ready_ms"].as_u64() {
+                let until = started + Duration::from_millis(ready_ms);
+                let wait = until.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
             let fallback = initial.ok();
             let dash_ua = player["streamingData"]["_yucha_dash_ua"]
                 .as_str()
@@ -758,7 +795,7 @@ impl YoutubeClient {
                     } else {
                         crate::dash_segments::parse(&dash_url, &xml)
                     };
-                    let streams = crate::Streams::with_dash(&player, &id, variants)
+                    let streams = crate::Streams::with_dash(&player, &id, variants, Some(started))
                         .map_err(ClientError::Parse)?;
                     let details = crate::VideoDetails::parse(&player, data.as_ref())
                         .ok_or(ClientError::Parse(Error::InvalidData))?;
@@ -807,14 +844,24 @@ impl YoutubeClient {
         let mut fetch_time = Duration::ZERO;
         if profile.requires_js_player()
             && let Some(raw_js) = state.config.player_url.as_deref()
-            && let Some(js_url) = player_version::variant_url(raw_js, profile.force_sts_suffix())
+            && let Some(js_url) = player_version::variant_url(
+                raw_js,
+                profile.force_sts_suffix(),
+                profile.prefers_tv_v5_player(),
+            )
         {
-            let needs_sts = match (profile_sts, profile.force_sts_suffix()) {
-                (None, _) => true,
-                (Some(n), Some(suffix)) => !n.to_string().ends_with(suffix),
-                (Some(_), None) => false,
+            let needs_sts = match (
+                profile_sts,
+                profile.force_sts_suffix(),
+                profile.prefers_tv_v5_player(),
+            ) {
+                (None, _, _) => true,
+                (Some(n), Some(suffix), _) => !n.to_string().ends_with(suffix),
+                (Some(n), None, true) => n >= 1_000_000,
+                (Some(_), None, false) => false,
             };
             if needs_sts {
+                profile_sts = None;
                 if let Some(cached) = self.solver.cached_sts(js_url.as_str()) {
                     profile_sts = Some(cached);
                 } else {
@@ -895,6 +942,8 @@ impl YoutubeClient {
                     is_premium,
                     has_gvs_pot,
                     has_player_pot,
+                    started,
+                    &mut metrics,
                 );
             }
         }
@@ -944,6 +993,7 @@ impl YoutubeClient {
                 .as_ref()
                 .is_some_and(|p| responses::classify_playability(p) == Playability::Ok);
         let mut embedded_fetched = false;
+        let mut has_non_web_streams = false;
         let mut last_error: Option<ClientError> = None;
 
         // Stage 1: Run the initial client batch in parallel (e.g. TvSamsung + Visionos)
@@ -961,14 +1011,19 @@ impl YoutubeClient {
             let mut seen_js = HashSet::new();
             for &profile in &batch {
                 if profile.requires_js_player()
-                    && let Some(js_url) =
-                        player_version::variant_url(raw_js, profile.force_sts_suffix())
+                    && let Some(js_url) = player_version::variant_url(
+                        raw_js,
+                        profile.force_sts_suffix(),
+                        profile.prefers_tv_v5_player(),
+                    )
                     && seen_js.insert(js_url.clone())
                 {
                     if self.solver.has_preprocessed(js_url.as_str()) {
                         // Overlap disk-cache compilation with the in-flight InnerTube API calls.
                         self.solver.precompile_cached(js_url.as_str());
-                    } else if profile.force_sts_suffix().is_none() {
+                    } else if profile.force_sts_suffix().is_none()
+                        && !profile.prefers_tv_v5_player()
+                    {
                         let client = self.clone();
                         speculative_js.push(tokio::spawn(async move {
                             let _ = client.load_player_asset(&js_url).await;
@@ -1029,6 +1084,8 @@ impl YoutubeClient {
                             is_premium,
                             has_gvs_pot,
                             has_player_pot,
+                            started,
+                            &mut metrics,
                         );
                         let direct = has_direct_raw(&resp, id);
                         let playable = direct || has_playable_raw(&resp, id);
@@ -1123,7 +1180,19 @@ impl YoutubeClient {
                     }
                     return Err(ClientError::InvalidSession);
                 }
-                watch.add(profile, resp);
+                let prefer_extra = !has_non_web_streams
+                    && matches!(
+                        profile,
+                        ClientProfile::Tv | ClientProfile::TvDowngraded | ClientProfile::TvSamsung
+                    );
+                if matches!(
+                    profile,
+                    ClientProfile::Tv | ClientProfile::TvDowngraded | ClientProfile::TvSamsung
+                ) && responses::has_usable_streams(&resp)
+                {
+                    has_non_web_streams = true;
+                }
+                watch.add(resp, prefer_extra);
             }
         } else if web_ready
             && let Some(initial) = watch.player.as_mut()
@@ -1208,6 +1277,8 @@ impl YoutubeClient {
                         is_premium,
                         has_gvs_pot,
                         has_player_pot,
+                        started,
+                        &mut metrics,
                     );
                     if let Some(u) = &profile_player_url {
                         last_player_url = Some(u.clone());
@@ -1246,7 +1317,19 @@ impl YoutubeClient {
             if !watch.state.config.supplement(&response) && signed {
                 return Err(ClientError::InvalidSession);
             }
-            watch.add(profile, response);
+            let prefer_extra = !has_non_web_streams
+                && matches!(
+                    profile,
+                    ClientProfile::Tv | ClientProfile::TvDowngraded | ClientProfile::TvSamsung
+                );
+            if matches!(
+                profile,
+                ClientProfile::Tv | ClientProfile::TvDowngraded | ClientProfile::TvSamsung
+            ) && responses::has_usable_streams(&response)
+            {
+                has_non_web_streams = true;
+            }
+            watch.add(response, prefer_extra);
             ready = watch.has_playable_raw(id);
             if emergency_fallback && ready {
                 break;
@@ -1287,7 +1370,7 @@ impl YoutubeClient {
         })?;
 
         let info = match self
-            .resolve_manifests(id, player, watch.data, &mut metrics)
+            .resolve_manifests(id, player, watch.data, started, &mut metrics)
             .await
         {
             Ok(info) => info,
@@ -1306,6 +1389,15 @@ impl YoutubeClient {
             }
             Err(err) => return Err(err),
         };
+        metrics.video_tracks =
+            u16::try_from(info.streams.video.iter().filter(|v| !v.combined).count())
+                .unwrap_or(u16::MAX);
+        metrics.muxed_tracks =
+            u16::try_from(info.streams.video.iter().filter(|v| v.combined).count())
+                .unwrap_or(u16::MAX);
+        metrics.audio_tracks = u16::try_from(info.streams.audio.len()).unwrap_or(u16::MAX);
+        metrics.has_hls = info.streams.hls.is_some();
+        metrics.has_dash = !info.streams.dash.is_empty() || info.streams.dash_url.is_some();
         metrics.total = started.elapsed();
         Ok((info, metrics))
     }
@@ -1769,6 +1861,139 @@ _result.sig = (input) => "sig_" + input;
         // Stage 2 emergency fallback ran Tv (client #2) and stopped immediately once playable!
         assert_eq!(metrics.clients_tried, 2);
         assert_eq!(info.streams.video[0].track.itag, 22);
+    }
+
+    #[tokio::test]
+    async fn tv_samsung_uses_5digit_tv_player_and_fallback_keeps_multiple_client_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_path = "/s/player/e03ac44d/player_es6_tcl.vflset/en_US/base.js";
+        let watch_url = format!("https://www.youtube.com{watch_path}");
+        let tv_v5_url =
+            "https://www.youtube.com/s/player/e03ac44d/tv-player-ias.vflset/tv-player-ias.js";
+        let solver = ChallengeSolver::with_disk_cache(dir.path().to_owned());
+        solver.seed_test_player(
+            &watch_url,
+            Some(20802001),
+            r#"_result.n = (s) => "v8_" + s; _result.sig = (s) => "sig8_" + s;"#,
+        );
+        solver.seed_test_player(
+            tv_v5_url,
+            Some(20802),
+            r#"_result.n = (s) => "v5_" + s; _result.sig = (s) => "sig5_" + s;"#,
+        );
+
+        let watch_resp = json!({
+            "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+            "videoDetails": {"videoId": ID, "title": "Fallback Test"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {}
+        });
+        let make_resp = |tag: &str, with_ad: bool| {
+            let mut v = json!({
+                "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+                "videoDetails": {"videoId": ID, "title": "Fallback Test"},
+                "playabilityStatus": {"status": "OK"},
+                "streamingData": {
+                    "adaptiveFormats": [
+                        {
+                            "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                            "height": 1080,
+                            "url": format!("https://cdn.googlevideo.com/videoplayback?itag=137&c={tag}&n={tag}N"),
+                            "itag": 137
+                        },
+                        {
+                            "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                            "url": format!("https://cdn.googlevideo.com/videoplayback?itag=140&c={tag}&n={tag}A"),
+                            "itag": 140
+                        }
+                    ]
+                }
+            });
+            if with_ad {
+                v["adPlacements"] = json!([{
+                    "adPlacementRenderer": {
+                        "config": {"adPlacementConfig": {"kind": "AD_PLACEMENT_KIND_START"}},
+                        "renderer": {"instreamVideoAdRenderer": {"skipOffsetMilliseconds": 5000}}
+                    }
+                }]);
+            }
+            v
+        };
+        let watch_html = format!(
+            r#"<script>ytcfg.set({{"LOGGED_IN":true,"INNERTUBE_API_KEY":"pubKey","STS":20802001,"PLAYER_JS_URL":"{watch_path}"}});</script><script>var ytInitialPlayerResponse = {watch_resp};</script>"#
+        );
+        let mut client =
+            YoutubeClient::with_shared_solver(ClientOptions::default(), solver).unwrap();
+        let script = Arc::new(Mutex::new(Script {
+            replies: [
+                watch_html,
+                make_resp("samsung", true).to_string(),
+                make_resp("tv", false).to_string(),
+                json!({
+                    "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+                    "videoDetails": {"videoId": ID, "title": "Fallback Test"},
+                    "playabilityStatus": {"status": "OK"},
+                    "streamingData": {
+                        "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/n/hlsN/index.m3u8"
+                    }
+                })
+                .to_string(),
+            ]
+            .into_iter()
+            .map(|text| (StatusCode::OK, text))
+            .collect(),
+            requests: vec![],
+        }));
+        client.responses = Some(script.clone());
+
+        let (info, metrics) = client
+            .video_for_playback_fallback(ID, Some("LOGIN_INFO=a; SAPISID=b"))
+            .await
+            .unwrap();
+        assert_eq!(metrics.clients_tried, 3);
+        assert_eq!(metrics.ad_wait, Duration::from_secs(5));
+        assert_eq!(metrics.video_tracks, 2);
+        assert_eq!(metrics.audio_tracks, 2);
+        assert!(metrics.has_hls);
+        // TvSamsung stays ahead of Tv and uses its 5-digit STS player (v5_...), while Tv keeps
+        // its own 1080p URL (v8_...) as an alternate candidate rather than being deduped away.
+        assert!(
+            info.streams.video[0]
+                .track
+                .url
+                .as_str()
+                .contains("n=v5_samsungN")
+        );
+        assert!(info.streams.video[0].track.available_at.is_some());
+        assert!(
+            info.streams.video[1]
+                .track
+                .url
+                .as_str()
+                .contains("n=v8_tvN")
+        );
+        assert!(info.streams.video[1].track.available_at.is_none());
+        assert!(
+            info.streams
+                .hls
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .contains("/n/v8_hlsN/")
+        );
+        // Verify TvSamsung API request sent 5-digit STS 20802 while Tv sent 8-digit STS 20802001.
+        let log = script.lock().unwrap();
+        let sts_values: Vec<u64> = log
+            .requests
+            .iter()
+            .filter_map(|req| {
+                let body: Value = serde_json::from_slice(req.body()?.as_bytes()?).ok()?;
+                body.pointer("/playbackContext/contentPlaybackContext/signatureTimestamp")?
+                    .as_u64()
+            })
+            .collect();
+        assert!(sts_values.contains(&20802), "sts_values={sts_values:?}");
+        assert!(sts_values.contains(&20802001), "sts_values={sts_values:?}");
     }
 
     #[test]

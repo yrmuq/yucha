@@ -50,7 +50,30 @@ fn media_headers(agent: &str) -> Result<HeaderMap, Error> {
         reqwest::header::USER_AGENT,
         HeaderValue::from_str(agent).map_err(|_| Error::Unavailable)?,
     );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-us,en;q=0.5"),
+    );
     Ok(headers)
+}
+
+async fn wait_preroll(
+    until: Option<std::time::Instant>,
+    trace: Option<&crate::diagnostics::Trace>,
+) {
+    if let Some(target) = until {
+        let wait = target.saturating_duration_since(std::time::Instant::now());
+        if !wait.is_zero() {
+            if let Some(trace) = trace {
+                trace.record("YouTube preroll wait");
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
 }
 
 impl Formats {
@@ -229,6 +252,7 @@ impl Formats {
         height: u16,
         audio: Option<&str>,
         mode: &Mode,
+        trace: Option<&crate::diagnostics::Trace>,
     ) -> Result<Stream, Error> {
         if self.adaptive.is_empty() {
             return self
@@ -238,10 +262,12 @@ impl Formats {
                     audio,
                     mode,
                     Direct::Normal { fallback: false },
+                    trace,
                 )
                 .await;
         }
-        self.open_adaptive(client, height, audio, mode, true).await
+        self.open_adaptive(client, height, audio, mode, true, trace)
+            .await
     }
 
     fn selected(&self, audio: Option<&str>) -> Result<Option<usize>, Error> {
@@ -283,6 +309,7 @@ impl Formats {
         height: u16,
         audio: Option<&str>,
         mode: &Mode,
+        trace: Option<&crate::diagnostics::Trace>,
     ) -> Result<Stream, Error> {
         if !matches!(mode, Mode::Recover(_)) || !self.reusable() {
             return Err(Error::Unavailable);
@@ -290,7 +317,7 @@ impl Formats {
         // Leave time to refresh the player if these cached alternatives stall too.
         tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            self.open_direct(client, height, audio, mode, Direct::Replacement),
+            self.open_direct(client, height, audio, mode, Direct::Replacement, trace),
         )
         .await
         .unwrap_or(Err(Error::Timeout))
@@ -303,6 +330,7 @@ impl Formats {
         audio: Option<&str>,
         mode: &Mode,
         strategy: Direct,
+        trace: Option<&crate::diagnostics::Trace>,
     ) -> Result<Stream, Error> {
         let requested = self.selected(audio)?;
         let selected = requested.unwrap_or_default();
@@ -328,8 +356,8 @@ impl Formats {
                 sound.sort_by_key(|track| recovery.avoid(track, true));
             }
         }
-        // Include the lower bitrate alternatives of the same soundtrack.
-        sound.truncate(5);
+        // Include alternate-client and lower-bitrate encodings of the same soundtrack.
+        sound.truncate(6);
         let mut failure = Error::Playback;
         for muxed in [false, true] {
             let Some(best) = videos.iter().find(|v| v.muxed == muxed).map(|v| v.height) else {
@@ -339,13 +367,20 @@ impl Formats {
                 .iter()
                 .copied()
                 .filter(|v| v.muxed == muxed && v.height == best)
-                .take(3)
+                .take(4)
                 .collect();
             if let Some(lower) = videos.iter().find(|v| v.muxed == muxed && v.height < best) {
                 candidates.push(lower);
             }
             let tracks: Vec<_> = candidates.iter().map(|v| &v.track).collect();
             let audio = if muxed { &[][..] } else { sound.as_slice() };
+            let ready_at = candidates
+                .first()
+                .and_then(|v| v.track.available_at())
+                .into_iter()
+                .chain(audio.first().and_then(|a| a.available_at()))
+                .max();
+            wait_preroll(ready_at, trace).await;
             // Reserve time for a combined stream or a manifest after this group stalls.
             let fallback = matches!(strategy, Direct::Normal { fallback: true })
                 || (!muxed && videos.iter().any(|v| v.muxed));
@@ -388,6 +423,11 @@ impl Formats {
                 valid_until: self.valid_until,
                 relay,
             });
+        }
+        if failure == Error::MediaDenied
+            && let Some(trace) = trace
+        {
+            trace.record("YouTube direct denied");
         }
         Err(failure)
     }

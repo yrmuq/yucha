@@ -837,14 +837,17 @@ async fn resolve(
     if let Mode::Recover(previous) = &mode {
         // A failed encoding need not discard other tracks authorized for this exact session.
         if let Some(formats) = cache.get(&request) {
-            match formats.replace_direct(&media, height, audio, &mode).await {
+            match formats
+                .replace_direct(&media, height, audio, &mode, Some(&cache.trace))
+                .await
+            {
                 Ok(stream) => return Ok(stream),
                 Err(Error::TryLater) => return Err(Error::TryLater),
                 Err(_) => (),
             }
             if !previous.segmented() && formats.has_manifest() && formats.reusable() {
                 match formats
-                    .open_adaptive(&media, height, audio, &mode, false)
+                    .open_adaptive(&media, height, audio, &mode, false, Some(&cache.trace))
                     .await
                 {
                     Err(Error::Unavailable | Error::Network | Error::Timeout | Error::Playback) => {
@@ -882,7 +885,10 @@ async fn fetch_source(
     {
         cache.trace.record("YouTube cached tracks");
         notify(&formats);
-        match formats.open(media, height, audio, mode).await {
+        match formats
+            .open(media, height, audio, mode, Some(&cache.trace))
+            .await
+        {
             Err(Error::Playback | Error::MediaDenied | Error::Unavailable) => (),
             result => return result,
         }
@@ -922,7 +928,9 @@ async fn fetch_source(
     }
     cache.insert(source.clone(), stamp, formats.clone());
     notify(&formats);
-    let result = formats.open(media, height, audio, mode).await;
+    let result = formats
+        .open(media, height, audio, mode, Some(&cache.trace))
+        .await;
     if result.is_err() {
         cache.remove_if_current(&source, &formats);
     }
@@ -939,7 +947,9 @@ async fn fetch_source(
                     if source.stamp() != Some(stamp) {
                         return Err(Error::Profile);
                     }
-                    let alt_result = alt_formats.open(media, height, audio, mode).await;
+                    let alt_result = alt_formats
+                        .open(media, height, audio, mode, Some(&cache.trace))
+                        .await;
                     if alt_result.is_ok() {
                         cache.insert(source.clone(), stamp, alt_formats);
                         return alt_result;

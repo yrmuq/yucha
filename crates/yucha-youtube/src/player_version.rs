@@ -65,8 +65,14 @@ pub(crate) fn player_id(raw: &str) -> Option<&str> {
     (id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 
-/// Construct a player URL for clients that require a specific STS suffix (e.g. `"001"` -> `tcl` variant).
-pub(crate) fn variant_url(raw: &str, force_sts_suffix: Option<&str>) -> Option<Url> {
+/// Construct a player URL matching yt-dlp's STS variant rules:
+/// - Clients forcing STS suffix `"001"` (`tv`, `tv_downgraded`, `tv_simply`) use an 8-digit `tcl` player.
+/// - `tv_samsung` uses the 5-digit `tv-player-ias.js` variant instead of the watch page's 8-digit `tcl` player.
+pub(crate) fn variant_url(
+    raw: &str,
+    force_sts_suffix: Option<&str>,
+    prefer_tv_v5: bool,
+) -> Option<Url> {
     match force_sts_suffix {
         Some("001") => {
             if raw.contains("_tcl") || raw.contains("-tcl") {
@@ -74,6 +80,17 @@ pub(crate) fn variant_url(raw: &str, force_sts_suffix: Option<&str>) -> Option<U
             } else if let Some(id) = player_id(raw) {
                 script(&format!(
                     "/s/player/{id}/player_ias_tcl.vflset/en_US/base.js"
+                ))
+            } else {
+                script(raw)
+            }
+        }
+        _ if prefer_tv_v5 => {
+            if raw.contains("tv-player") && !raw.contains("-tcl") && !raw.contains("_tcl") {
+                script(raw)
+            } else if let Some(id) = player_id(raw) {
+                script(&format!(
+                    "/s/player/{id}/tv-player-ias.vflset/tv-player-ias.js"
                 ))
             } else {
                 script(raw)
@@ -126,17 +143,22 @@ mod tests {
         assert_eq!(script(url.as_str()), Some(url));
         assert_eq!(player_id(path), Some("e03ac44d"));
         assert_eq!(
-            variant_url(path, Some("001")).unwrap().as_str(),
+            variant_url(path, Some("001"), false).unwrap().as_str(),
             "https://www.youtube.com/s/player/e03ac44d/player_es6_tcl.vflset/en_US/base.js"
         );
         assert_eq!(
             variant_url(
                 "/s/player/e03ac44d/player_ias.vflset/en_US/base.js",
-                Some("001")
+                Some("001"),
+                false
             )
             .unwrap()
             .as_str(),
             "https://www.youtube.com/s/player/e03ac44d/player_ias_tcl.vflset/en_US/base.js"
+        );
+        assert_eq!(
+            variant_url(path, None, true).unwrap().as_str(),
+            "https://www.youtube.com/s/player/e03ac44d/tv-player-ias.vflset/tv-player-ias.js"
         );
         assert!(script("/s/player/e03ac44d/tv-player-ias.vflset/tv-player-ias.js").is_some());
         for other in [

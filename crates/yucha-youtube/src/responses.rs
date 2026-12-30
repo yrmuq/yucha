@@ -171,6 +171,90 @@ pub(crate) fn is_live_response(player: &Value) -> bool {
             == Some(true)
 }
 
+const MAX_PREROLL_WAIT_MS: u64 = 20_000;
+
+fn instream_ad_wait_ms(renderer: &Value) -> Option<u64> {
+    let skip = renderer.get("skipOffsetMilliseconds").and_then(|v| {
+        v.as_u64()
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| n.round() as u64)
+            })
+            .or_else(|| v.as_str()?.parse::<u64>().ok())
+    });
+    if skip.is_some() {
+        return skip;
+    }
+    let vars = renderer.get("playerVars").and_then(Value::as_str)?;
+    let seconds = url::form_urlencoded::parse(vars.as_bytes())
+        .filter(|(k, _)| k == "length_seconds")
+        .filter_map(|(_, v)| v.parse::<u64>().ok())
+        .last()?;
+    Some(seconds.saturating_mul(1000))
+}
+
+/// Parse required pre-roll ad waiting time in milliseconds from a player response
+/// (adapted from yt-dlp `YoutubeIE._get_available_at_timestamp`).
+pub(crate) fn preroll_wait_ms(player: &Value) -> u64 {
+    if is_live_response(player) {
+        return 0;
+    }
+    let mut total_ms = 0u64;
+    if let Some(placements) = player.get("adPlacements").and_then(Value::as_array) {
+        for item in placements.iter().take(64) {
+            if item
+                .pointer("/adPlacementRenderer/config/adPlacementConfig/kind")
+                .and_then(Value::as_str)
+                != Some("AD_PLACEMENT_KIND_START")
+            {
+                continue;
+            }
+            if let Some(renderer) =
+                item.pointer("/adPlacementRenderer/renderer/instreamVideoAdRenderer")
+                && let Some(ms) = instream_ad_wait_ms(renderer)
+            {
+                total_ms = total_ms.saturating_add(ms);
+            }
+        }
+    }
+    if let Some(slots) = player.get("adSlots").and_then(Value::as_array) {
+        for item in slots.iter().take(64) {
+            if item
+                .pointer("/adSlotRenderer/adSlotMetadata/triggerEvent")
+                .and_then(Value::as_str)
+                != Some("SLOT_TRIGGER_EVENT_BEFORE_CONTENT")
+            {
+                continue;
+            }
+            let Some(content) = item.pointer(
+                "/adSlotRenderer/fulfillmentContent/fulfilledLayout/playerBytesAdLayoutRenderer/renderingContent",
+            ) else {
+                continue;
+            };
+            if let Some(renderer) = content.get("instreamVideoAdRenderer")
+                && let Some(ms) = instream_ad_wait_ms(renderer)
+            {
+                total_ms = total_ms.saturating_add(ms);
+            }
+            if let Some(seq) = content
+                .pointer("/playerBytesSequentialLayoutRenderer/sequentialLayouts")
+                .and_then(Value::as_array)
+            {
+                for entry in seq.iter().take(16) {
+                    if let Some(renderer) = entry.pointer(
+                        "/playerBytesAdLayoutRenderer/renderingContent/instreamVideoAdRenderer",
+                    ) && let Some(ms) = instream_ad_wait_ms(renderer)
+                    {
+                        total_ms = total_ms.saturating_add(ms);
+                    }
+                }
+            }
+        }
+    }
+    total_ms.min(MAX_PREROLL_WAIT_MS)
+}
+
 pub(crate) fn unpack(mut value: Value) -> Result<Value, Error> {
     if value.get("playabilityStatus").is_some() {
         return Ok(value);
@@ -319,9 +403,19 @@ pub(crate) fn supplement(player: &mut Value, mut extra: Value, prefer_extra_stre
         }
     }
     let clock = expiry::Clock::new();
-    for (key, ua_key, dash) in [
-        ("hlsManifestUrl", "_yucha_hls_ua", false),
-        ("dashManifestUrl", "_yucha_dash_ua", true),
+    for (key, ua_key, ready_key, dash) in [
+        (
+            "hlsManifestUrl",
+            "_yucha_hls_ua",
+            "_yucha_hls_ready_ms",
+            false,
+        ),
+        (
+            "dashManifestUrl",
+            "_yucha_dash_ua",
+            "_yucha_dash_ready_ms",
+            true,
+        ),
     ] {
         let valid = |v: &Value| {
             v.as_str()
@@ -333,6 +427,69 @@ pub(crate) fn supplement(player: &mut Value, mut extra: Value, prefer_extra_stre
             if !additional[ua_key].is_null() {
                 data[ua_key] = additional[ua_key].take();
             }
+            if !additional[ready_key].is_null() {
+                data[ready_key] = additional[ready_key].take();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_preroll_ad_wait_from_placements_and_sequential_slots() {
+        let skippable = json!({
+            "adPlacements": [{
+                "adPlacementRenderer": {
+                    "config": {"adPlacementConfig": {"kind": "AD_PLACEMENT_KIND_START"}},
+                    "renderer": {
+                        "instreamVideoAdRenderer": {
+                            "skipOffsetMilliseconds": 5000,
+                            "playerVars": "length_seconds=30"
+                        }
+                    }
+                }
+            }, {
+                "adPlacementRenderer": {
+                    "config": {"adPlacementConfig": {"kind": "AD_PLACEMENT_KIND_MILLISECONDS"}},
+                    "renderer": {"instreamVideoAdRenderer": {"playerVars": "length_seconds=15"}}
+                }
+            }]
+        });
+        assert_eq!(preroll_wait_ms(&skippable), 5000);
+
+        let sequential = json!({
+            "adSlots": [{
+                "adSlotRenderer": {
+                    "adSlotMetadata": {"triggerEvent": "SLOT_TRIGGER_EVENT_BEFORE_CONTENT"},
+                    "fulfillmentContent": {
+                        "fulfilledLayout": {
+                            "playerBytesAdLayoutRenderer": {
+                                "renderingContent": {
+                                    "playerBytesSequentialLayoutRenderer": {
+                                        "sequentialLayouts": [
+                                            {"playerBytesAdLayoutRenderer": {"renderingContent": {
+                                                "instreamVideoAdRenderer": {"playerVars": "foo=1&length_seconds=12"}
+                                            }}},
+                                            {"playerBytesAdLayoutRenderer": {"renderingContent": {
+                                                "instreamVideoAdRenderer": {"skipOffsetMilliseconds": 5000}
+                                            }}}
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        assert_eq!(preroll_wait_ms(&sequential), 17_000);
+
+        let mut live = sequential;
+        live["videoDetails"] = json!({"isLive": true});
+        assert_eq!(preroll_wait_ms(&live), 0);
     }
 }

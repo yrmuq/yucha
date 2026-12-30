@@ -64,6 +64,29 @@ impl ClientProfile {
         }
     }
 
+    pub fn prefers_tv_v5_player(self) -> bool {
+        self == Self::TvSamsung
+    }
+
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::TvSamsung => "tv_samsung",
+            Self::Visionos => "visionos",
+            Self::Tv => "tv",
+            Self::TvDowngraded => "tv_downgraded",
+            Self::TvSimply => "tv_simply",
+            Self::Web => "web",
+            Self::WebSafari => "web_safari",
+            Self::WebEmbedded => "web_embedded",
+            Self::WebCreator => "web_creator",
+            Self::Mweb => "mweb",
+            Self::Android => "android",
+            Self::AndroidVr => "android_vr",
+            Self::Ios => "ios",
+            Self::IosProducer => "ios_producer",
+        }
+    }
+
     /// True when YouTube rejects this client's direct HTTPS adaptive formats with HTTP 403
     /// unless a GVS PO token (`&pot=...`) is attached (itag 18 and Premium are exempt).
     pub fn requires_gvs_po_token_https(self) -> bool {
@@ -248,11 +271,8 @@ impl ClientProfile {
         if let Some(visitor) = &state.config.visitor {
             client["visitorData"] = visitor.clone().into();
         }
-        if self == Self::WebEmbedded
-            && let Some(id) = video_id
-        {
-            context["thirdParty"] =
-                json!({"embedUrl": format!("https://www.youtube.com/watch?v={id}")});
+        if self == Self::WebEmbedded && video_id.is_some() {
+            context["thirdParty"] = json!({"embedUrl": "https://www.reddit.com/"});
         }
         (code, context)
     }
@@ -295,8 +315,17 @@ impl ClientProfile {
             builder = builder.query(&[("key", key)]);
         }
         let mut playback = json!({"html5Preference":"HTML5_PREF_WANTS"});
+        let fallback_sts = state.config.sts.filter(|n| {
+            if let Some(suffix) = self.force_sts_suffix() {
+                n.to_string().ends_with(suffix)
+            } else if self.prefers_tv_v5_player() {
+                *n < 1_000_000
+            } else {
+                true
+            }
+        });
         if self.requires_js_player()
-            && let Some(sts) = sts.or(state.config.sts)
+            && let Some(sts) = sts.or(fallback_sts)
         {
             playback["signatureTimestamp"] = sts.into();
         }
@@ -482,7 +511,7 @@ mod tests {
         assert_eq!(body["serviceIntegrityDimensions"]["poToken"], "POT");
         assert_eq!(
             body["context"]["thirdParty"]["embedUrl"],
-            "https://www.youtube.com/watch?v=abcdefghijk"
+            "https://www.reddit.com/"
         );
         assert_eq!(
             body["playbackContext"]["contentPlaybackContext"]["encryptedHostFlags"],

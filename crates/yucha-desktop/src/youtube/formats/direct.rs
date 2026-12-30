@@ -65,6 +65,7 @@ fn adapt_for_locale(info: VideoInfo, locale: &str) -> Result<Formats, Error> {
             .and_then(|ua| media_headers(ua).ok())
             .unwrap_or_else(|| default_headers.clone());
         Track::new(item.url.as_str(), headers, item.length, item.itag)
+            .map(|t| t.with_available_at(item.available_at))
     };
     let mut formats = Formats::new(info.details.title);
     formats.video_id = info.details.id;
@@ -95,7 +96,8 @@ fn adapt_for_locale(info: VideoInfo, locale: &str) -> Result<Formats, Error> {
         .as_deref()
         .and_then(|ua| media_headers(ua).ok())
         .unwrap_or(default_headers);
-    formats.adaptive = super::adaptive::Sources::new(info.streams.hls, static_dash);
+    formats.adaptive =
+        super::adaptive::Sources::new(info.streams.hls, info.streams.hls_available_at, static_dash);
     formats.adaptive.configure(adaptive_headers, Vec::new());
     if formats.videos().next().is_none() && formats.adaptive.is_empty() {
         return Err(Error::Player);

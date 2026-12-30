@@ -103,7 +103,16 @@ pub struct VideoInfo {
 
 impl VideoInfo {
     pub fn from_player(player: &Value, id: &str, data: Option<&Value>) -> Result<Self, Error> {
-        let streams = Streams::parse(player, id)?;
+        Self::from_player_with_origin(player, id, data, None)
+    }
+
+    pub(crate) fn from_player_with_origin(
+        player: &Value,
+        id: &str,
+        data: Option<&Value>,
+        origin: Option<std::time::Instant>,
+    ) -> Result<Self, Error> {
+        let streams = Streams::with_dash(player, id, Vec::new(), origin)?;
         let details = VideoDetails::parse(player, data).ok_or(Error::InvalidData)?;
         Ok(Self { details, streams })
     }
