@@ -121,6 +121,37 @@ impl Session {
         )
     }
 
+    /// Return the saved browser profile behind our private cookie snapshot, if any.
+    pub fn refresh_source(&self) -> Option<Self> {
+        let dir = CHANNEL.config_dir().ok()?;
+        self.refresh_from(&dir)
+    }
+
+    fn refresh_from(&self, dir: &Path) -> Option<Self> {
+        let Self::Imported(path) = self else {
+            return None;
+        };
+        if *path != dir.join(IMPORTED) {
+            return None;
+        }
+        let file = dir.join(SELECTION);
+        let meta = file.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > 32768 {
+            return None;
+        }
+        let data: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+        if data["snapshot"] != true {
+            return None;
+        }
+        let key = BROWSERS.iter().find(|b| b.key == data["browser"])?.key;
+        let profile = PathBuf::from(data["profile"].as_str()?);
+        if !valid_path(&profile) {
+            return None;
+        }
+        let source = Self::Browser { key, path: profile };
+        source.supported().then_some(source)
+    }
+
     fn read(dir: &Path) -> Option<Self> {
         Self::load(dir, false)
     }
@@ -612,6 +643,7 @@ mod tests {
         let saved = profile.store(dir.path(), "test snapshot").unwrap();
         assert!(Session::playback(dir.path()).unwrap() == saved);
         assert!(Session::read(dir.path()).unwrap() == profile);
+        assert!(saved.refresh_from(dir.path()).as_ref() == Some(&profile));
         let path = dir.path().join(IMPORTED);
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         let other = dir.path().join("export.txt");
@@ -621,6 +653,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "youtube session");
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         assert!(Session::playback(dir.path()).unwrap() == imported);
+        assert!(imported.refresh_from(dir.path()).is_none());
         assert!(imported != file);
         Session::write(dir.path(), None).unwrap();
         assert_eq!(fs::read_to_string(other).unwrap(), "external");

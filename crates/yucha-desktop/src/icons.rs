@@ -94,10 +94,10 @@ pub fn paint(p: &Painter, name: &str, center: Pos2, size: f32, color: Color32) {
             ]);
         }
         "send" => {
-            // A solid paper plane with a cut between the two wings.
+            // A solid paper plane pointing straight right with a horizontal wing cut.
             for wing in [
-                [(2., 9.2), (21.5, 2.7), (9., 13.1)],
-                [(10.5, 14.4), (21.5, 2.7), (15.1, 22.)],
+                [(3., 3.5), (21.5, 12.), (5.2, 10.9)],
+                [(5.2, 13.1), (21.5, 12.), (3., 20.5)],
             ] {
                 p.add(Shape::convex_polygon(
                     wing.map(|(x, y)| point(x, y)).to_vec(),
@@ -301,5 +301,51 @@ pub fn paint(p: &Painter, name: &str, center: Pos2, size: f32, color: Color32) {
             path(&[(13., 5.), (20., 12.), (13., 19.)]);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, RawInput, pos2};
+
+    #[test]
+    fn send_icon_points_horizontally_right_and_stays_symmetric_across_scales() {
+        for (dark, scale, size) in [(true, 1.0, 16.), (false, 1.7, 18.), (true, 2.0, 24.)] {
+            let ctx = Context::default();
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            ctx.set_pixels_per_point(scale);
+            let center = pos2(40., 40.);
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(100., 100.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint(ui.painter(), "send", center, size, Color32::WHITE);
+                },
+            );
+            output.textures_delta.clear();
+            let mut points = Vec::new();
+            for clipped in &output.shapes {
+                if let Shape::Path(path) = &clipped.shape {
+                    points.extend_from_slice(&path.points);
+                }
+            }
+            assert_eq!(points.len(), 6);
+            let tip = points
+                .iter()
+                .copied()
+                .max_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap();
+            assert!((tip.y - center.y).abs() < 1e-4, "tip={tip:?}");
+            let top = points.iter().map(|p| p.y).reduce(f32::min).unwrap();
+            let bottom = points.iter().map(|p| p.y).reduce(f32::max).unwrap();
+            assert!(((center.y - top) - (bottom - center.y)).abs() < 1e-4);
+        }
     }
 }

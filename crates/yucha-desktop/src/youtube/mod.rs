@@ -866,6 +866,28 @@ async fn resolve(
     open_source(&request, &mode, attempt).await
 }
 
+async fn refresh_browser_cookies(
+    session: &browser::Session,
+    previous: Option<&str>,
+    trace: &crate::diagnostics::Trace,
+) -> Option<String> {
+    let browser = session.refresh_source()?;
+    trace.record("YouTube session refresh");
+    let jar = timeout(Duration::from_secs(10), auth::cookies(&browser))
+        .await
+        .ok()?
+        .ok()?;
+    if !auth::account(&jar) {
+        return None;
+    }
+    let fresh = auth::header(&jar).ok()?;
+    if previous.is_some_and(|old| old == fresh) {
+        return None;
+    }
+    let _ = tokio::task::spawn_blocking(move || browser.import(&jar)).await;
+    Some(fresh)
+}
+
 async fn fetch_source(
     source: Request,
     height: u16,
@@ -894,12 +916,28 @@ async fn fetch_source(
         }
         cache.remove_if_current(&source, &formats);
     }
-    let stamp = source.stamp().ok_or(Error::Profile)?;
-    let cookies = match (&source.session, mode) {
+    let mut stamp = source.stamp().ok_or(Error::Profile)?;
+    let allow_refresh = !matches!(mode, Mode::Prepare | Mode::AfterLogin(_));
+    let mut refreshed = false;
+    let mut cookies = match (&source.session, mode) {
         (Some(_), Mode::AfterLogin(jar)) => Some(auth::header(jar)?),
         (Some(session), _) => {
-            let jar = auth::cookies(session).await?;
-            Some(auth::header(&jar)?)
+            let loaded = match auth::cookies(session).await {
+                Ok(jar) => auth::header(&jar),
+                Err(err) => Err(err),
+            };
+            match loaded {
+                Ok(header) => Some(header),
+                Err(Error::Cookies) if allow_refresh => {
+                    refreshed = true;
+                    let fresh = refresh_browser_cookies(session, None, &cache.trace)
+                        .await
+                        .ok_or(Error::Cookies)?;
+                    stamp = source.stamp().ok_or(Error::Profile)?;
+                    Some(fresh)
+                }
+                Err(err) => return Err(err),
+            }
         }
         (None, _) => None,
     };
@@ -916,10 +954,28 @@ async fn fetch_source(
     let extractor = cache.extractor(&source.proxy)?;
     let opening = matches!(mode, Mode::Play | Mode::AfterLogin(_));
     let signed = cookies.is_some();
-    let (info, metrics) = extractor
+    let (info, metrics) = match extractor
         .video_for_playback(&source.watch, cookies.as_deref())
         .await
-        .map_err(|err| formats::client_error(err, signed))?;
+        .map_err(|err| formats::client_error(err, signed))
+    {
+        Ok(ok) => ok,
+        Err(Error::Cookies)
+            if allow_refresh
+                && !refreshed
+                && let Some(session) = &source.session
+                && let Some(fresh) =
+                    refresh_browser_cookies(session, cookies.as_deref(), &cache.trace).await =>
+        {
+            stamp = source.stamp().ok_or(Error::Profile)?;
+            cookies = Some(fresh);
+            extractor
+                .video_for_playback(&source.watch, cookies.as_deref())
+                .await
+                .map_err(|err| formats::client_error(err, signed))?
+        }
+        Err(err) => return Err(err),
+    };
     cache.trace.lookup(opening, metrics);
     let formats = Arc::new(formats::adapt(info)?);
     cache.trace.record("YouTube tracks parsed");
