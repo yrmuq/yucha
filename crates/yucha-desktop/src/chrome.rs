@@ -56,8 +56,9 @@ pub fn fullscreen(ctx: &Context) {
 }
 
 pub fn start_drag(ctx: &Context) {
-    // A Wayland compositor can consume the release after taking over the drag.
+    // A Wayland/X11 compositor can consume the release after taking over the drag.
     ctx.stop_dragging();
+    ctx.input_mut(|i| i.pointer = egui::PointerState::default());
     ctx.send_viewport_cmd(Window::StartDrag);
 }
 
@@ -218,26 +219,84 @@ fn option_row(ui: &mut Ui, p: &Palette, label: &str, selected: bool, font: FontI
 
 const EDGE: f32 = 12.;
 
+fn press_hits(screen: &Response, prev_rect: Option<Rect>, origin: Pos2) -> bool {
+    if screen.is_pointer_button_down_on() {
+        return true;
+    }
+    // When press + move > max_click_dist land in one frame, egui clears potential_click_id
+    // before widgets run. Verify origin against the previous pass's interactive Z-order.
+    let Some(rect) = prev_rect else {
+        return false;
+    };
+    let rect = screen
+        .ctx
+        .layer_transform_to_global(screen.layer_id)
+        .map_or(rect, |t| t * rect);
+    if !rect.contains(origin) {
+        return false;
+    }
+    let rects = screen.ctx.interactive_rects_last_pass();
+    let Some(pos) = rects.iter().position(|r| *r == rect) else {
+        return false;
+    };
+    !rects[pos + 1..].iter().any(|above| above.contains(origin))
+}
+
 // Arm only the click target so leaving a button cannot hand its drag to the background.
-fn background_drag(screen: &Response, armed: &mut bool, enabled: bool) -> bool {
+fn background_drag(
+    screen: &Response,
+    prev_rect: Option<Rect>,
+    armed: &mut bool,
+    enabled: bool,
+) -> bool {
     let ctx = &screen.ctx;
     let windowed = corners::windowed(ctx);
-    ctx.input(|i| {
-        let pointer = &i.pointer;
-        if !enabled || !pointer.primary_down() || i.viewport().fullscreen.unwrap_or(false) {
-            *armed = false;
-        } else if pointer.primary_pressed() {
-            *armed = screen.is_pointer_button_down_on()
-                && (!windowed
-                    || pointer
-                        .press_origin()
-                        .is_some_and(|p| i.content_rect().shrink(EDGE).contains(p)));
-        } else if *armed && pointer.is_decidedly_dragging() && pointer.delta() != egui::Vec2::ZERO {
-            *armed = false;
-            return true;
-        }
-        false
-    })
+    let threshold = ctx.options(|o| o.input_options.max_click_dist);
+    let (active, pressed, could_click, origin, pos, inside_window) = ctx.input(|i| {
+        let p = &i.pointer;
+        let origin = p.press_origin();
+        (
+            enabled && p.primary_down() && !i.viewport().fullscreen.unwrap_or(false),
+            p.primary_pressed(),
+            p.could_any_button_be_click(),
+            origin,
+            p.latest_pos(),
+            !windowed || origin.is_some_and(|at| i.content_rect().shrink(EDGE).contains(at)),
+        )
+    });
+    if !active {
+        *armed = false;
+        return false;
+    }
+    if pressed {
+        *armed = inside_window
+            && origin.is_some_and(|at| {
+                screen.is_pointer_button_down_on()
+                    || (!could_click && press_hits(screen, prev_rect, at))
+            });
+    }
+    if *armed
+        && origin
+            .zip(pos)
+            .is_some_and(|(a, b)| a.distance(b) > threshold)
+    {
+        *armed = false;
+        return true;
+    }
+    false
+}
+
+fn drag_surface(
+    ui: &Ui,
+    rect: Rect,
+    id: egui::Id,
+    armed: &mut bool,
+    enabled: bool,
+) -> (Response, bool) {
+    let prev_rect = ui.ctx().read_response(id).map(|r| r.interact_rect);
+    let response = ui.interact(rect, id, Sense::click());
+    let drag = background_drag(&response, prev_rect, armed, enabled);
+    (response, drag)
 }
 
 fn resize_edges(ui: &Ui, r: Rect) {
@@ -276,6 +335,8 @@ fn resize_edges(ui: &Ui, r: Rect) {
     };
     ctx.set_cursor_icon(cursor);
     if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.stop_dragging();
+        ctx.input_mut(|i| i.pointer = egui::PointerState::default());
         ctx.send_viewport_cmd(Window::BeginResize(edge));
     }
 }
@@ -379,9 +440,15 @@ impl App {
                 c.bg.lerp_to_gamma(C::BLACK, if c.dark { 0.65 } else { 0.14 })
             },
         );
-        let screen = ui.interact(r, ui.scope_id().with("video"), Sense::click());
         let can_move = !modal && !self.pip && !self.video_busy();
-        if background_drag(&screen, &mut self.motion.background_press, can_move) {
+        let (screen, dragged) = drag_surface(
+            ui,
+            r,
+            ui.scope_id().with("video"),
+            &mut self.motion.background_press,
+            can_move,
+        );
+        if dragged {
             self.drag_window(&ctx);
         }
         if !modal {
@@ -501,8 +568,14 @@ impl App {
         let y = r.top() + 44.;
         let tools = Rect::from_center_size(pos2(r.right() - 89., y), vec2(130., 44.));
         let header = Rect::from_min_max(r.min + vec2(8., 8.), pos2(tools.left() - 12., y + 24.));
-        let handle = ui.interact(header, ui.scope_id().with("title"), Sense::click());
-        if background_drag(&handle, &mut self.motion.header_press, ui.is_enabled()) {
+        let (handle, dragged) = drag_surface(
+            ui,
+            header,
+            ui.scope_id().with("title"),
+            &mut self.motion.header_press,
+            ui.is_enabled(),
+        );
+        if dragged {
             self.drag_window(ctx);
         }
         if handle.double_clicked() {
@@ -1045,12 +1118,14 @@ mod tests {
                             ..Default::default()
                         },
                         |ui| {
-                            let screen = ui.interact(
+                            let (_, drag) = drag_surface(
+                                ui,
                                 ui.max_rect(),
                                 ui.scope_id().with("screen"),
-                                Sense::click(),
+                                &mut armed,
+                                enabled,
                             );
-                            moved |= background_drag(&screen, &mut armed, enabled);
+                            moved |= drag;
                             let button = Rect::from_center_size(pos2(100., 100.), vec2(60., 40.));
                             ui.interact(button, ui.scope_id().with("button"), Sense::click());
                         },
@@ -1067,6 +1142,134 @@ mod tests {
                 }]));
                 assert_eq!(frame(vec![Event::PointerMoved(pos2(290., 160.))]), expected);
                 assert!(!frame(vec![Event::PointerMoved(pos2(320., 160.))]));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_same_frame_and_repeated_video_drags_never_drop() {
+        let ctx = Context::default();
+        let mut armed = false;
+        let mut time = 0.0;
+        let mut step = |events, dt: f64| {
+            time += dt;
+            let mut moved = false;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 360.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, drag) = drag_surface(
+                        ui,
+                        ui.max_rect(),
+                        ui.scope_id().with("screen"),
+                        &mut armed,
+                        true,
+                    );
+                    if drag {
+                        start_drag(ui.ctx());
+                        moved = true;
+                    }
+                    let button = Rect::from_center_size(pos2(100., 100.), vec2(60., 40.));
+                    ui.interact(button, ui.scope_id().with("button"), Sense::click());
+                },
+            );
+            output.textures_delta.clear();
+            moved
+        };
+
+        // Prime previous pass widget rects.
+        assert!(!step(vec![Event::PointerMoved(pos2(300., 180.))], 0.016));
+
+        // Pressing on a button and flicking > 6px onto bare video in one frame must NOT drag.
+        assert!(!step(
+            vec![
+                Event::PointerMoved(pos2(100., 100.)),
+                Event::PointerButton {
+                    pos: pos2(100., 100.),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(pos2(220., 180.)),
+            ],
+            0.016,
+        ));
+        assert!(!step(
+            vec![Event::PointerButton {
+                pos: pos2(220., 180.),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            0.016,
+        ));
+
+        // Stationary long-press on video must NOT drag.
+        assert!(!step(
+            vec![Event::PointerButton {
+                pos: pos2(300., 180.),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            0.016,
+        ));
+        assert!(!step(vec![], 1.2));
+        assert!(!step(
+            vec![Event::PointerButton {
+                pos: pos2(300., 180.),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            0.016,
+        ));
+
+        // Repeated fast grab-release-grab cycles with compositor-consumed releases (Wayland & X11).
+        for cycle in 0..10 {
+            let origin = pos2(250. + (cycle % 3) as f32 * 40., 180.);
+            if cycle % 2 == 0 {
+                // Fast same-frame press + move (> 6px) immediately after PointerGone.
+                assert!(
+                    step(
+                        vec![
+                            Event::PointerMoved(origin),
+                            Event::PointerButton {
+                                pos: origin,
+                                button: PointerButton::Primary,
+                                pressed: true,
+                                modifiers: Modifiers::NONE,
+                            },
+                            Event::PointerMoved(origin + vec2(12., 4.)),
+                        ],
+                        0.016,
+                    ),
+                    "same-frame drag dropped on cycle {cycle}"
+                );
+                // Wayland compositor takes grab and consumes release.
+                assert!(!step(vec![Event::PointerGone], 0.016));
+            } else {
+                // Multi-frame drag after X11-style swallowed release (no PointerGone).
+                assert!(!step(
+                    vec![
+                        Event::PointerMoved(origin),
+                        Event::PointerButton {
+                            pos: origin,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    0.016,
+                ));
+                assert!(
+                    step(vec![Event::PointerMoved(origin + vec2(10., 0.))], 0.016),
+                    "two-frame drag dropped on cycle {cycle}"
+                );
             }
         }
     }
