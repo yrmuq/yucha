@@ -23,6 +23,7 @@ pub struct Track {
     pub ext: String,
     pub vcodec: Option<String>,
     pub acodec: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,7 @@ pub struct Streams {
     pub audio: Vec<Audio>,
     pub captions: Vec<Caption>,
     pub hls: Option<Url>,
+    pub hls_user_agent: Option<String>,
     pub dash_url: Option<Url>,
     pub dash: Vec<crate::segments::Variant>,
     pub is_live: bool,
@@ -184,6 +186,10 @@ impl Track {
             ext,
             vcodec,
             acodec,
+            user_agent: item
+                .get("_yucha_ua")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
     }
 }
@@ -357,6 +363,11 @@ impl Streams {
             .as_str()
             .and_then(|raw| crate::segments::manifest_url(raw, false))
             .filter(|url| clock.fresh(url));
+        let hls_user_agent = hls.as_ref().and_then(|_| {
+            data.get("_yucha_hls_ua")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
         let dash_url = data["dashManifestUrl"]
             .as_str()
             .and_then(|raw| crate::segments::manifest_url(raw, true))
@@ -544,6 +555,7 @@ impl Streams {
             audio,
             captions,
             hls,
+            hls_user_agent,
             dash_url,
             dash,
             is_live,

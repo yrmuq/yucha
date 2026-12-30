@@ -64,6 +64,68 @@ impl ClientProfile {
         }
     }
 
+    /// True when YouTube rejects this client's direct HTTPS adaptive formats with HTTP 403
+    /// unless a GVS PO token (`&pot=...`) is attached (itag 18 and Premium are exempt).
+    pub fn requires_gvs_po_token_https(self) -> bool {
+        matches!(
+            self,
+            Self::Web
+                | Self::WebSafari
+                | Self::WebEmbedded
+                | Self::WebCreator
+                | Self::Mweb
+                | Self::Android
+                | Self::AndroidVr
+                | Self::Ios
+                | Self::TvSimply
+        )
+    }
+
+    /// True when YouTube rejects this client's HLS manifests without a GVS PO token.
+    pub fn requires_gvs_po_token_hls(self) -> bool {
+        matches!(self, Self::Ios)
+    }
+
+    /// True when a YouTube Premium session exempts this client from GVS PO token requirements.
+    pub fn premium_exempt_gvs_po_token(self) -> bool {
+        matches!(
+            self,
+            Self::Web | Self::WebSafari | Self::WebEmbedded | Self::WebCreator | Self::Mweb
+        )
+    }
+
+    pub fn media_user_agent(self) -> &'static str {
+        match self {
+            Self::TvSamsung => {
+                "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
+            }
+            Self::Visionos => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+            }
+            Self::Tv => {
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
+            }
+            Self::TvDowngraded => "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            Self::WebSafari | Self::WebEmbedded => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)"
+            }
+            Self::Mweb => {
+                "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)"
+            }
+            Self::Android => "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            Self::AndroidVr => {
+                "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            }
+            Self::Ios => {
+                "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            }
+            Self::IosProducer => {
+                "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            }
+            Self::TvSimply | Self::Web | Self::WebCreator => crate::BROWSER_USER_AGENT,
+        }
+    }
+
     fn context(self, state: &State, video_id: Option<&str>) -> (u8, Value) {
         let (code, name, version, mut context) = match self {
             Self::TvSamsung => (

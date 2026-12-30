@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Parse direct URLs and `signatureCipher` / `cipher` envelopes, collect `s` and `n`
-//! challenges, and rewrite media/manifest URLs with solved challenges and optional PO tokens.
+//! challenges, and rewrite media/manifest URLs without disturbing signed query parameters.
 
 use crate::{challenge::SolvedChallenges, segments, tracks};
 use serde_json::Value;
@@ -56,7 +56,7 @@ pub(crate) fn extract(item: &Value) -> Option<RawLocation> {
                 if url.query_pairs().any(|(k, _)| k == key) {
                     return None;
                 }
-                url.query_pairs_mut().append_pair(&key, &signature);
+                append_raw_query_param(&mut url, &key, &signature);
                 (url, key, None)
             } else if let Some(enc) = encrypted {
                 if enc.is_empty() || enc.len() > 4096 {
@@ -97,6 +97,22 @@ fn valid_sig_value(sig: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'&' | b'#' | b'"' | b'\''))
 }
 
+fn encode_query_component(value: &str) -> String {
+    form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// Append a single `key=value` pair to the raw query string without touching
+/// the percent-encoding of any existing signed parameters.
+fn append_raw_query_param(url: &mut Url, key: &str, value: &str) {
+    let encoded_key = encode_query_component(key);
+    let encoded_val = encode_query_component(value);
+    let next = match url.query() {
+        Some(existing) if !existing.is_empty() => format!("{existing}&{encoded_key}={encoded_val}"),
+        _ => format!("{encoded_key}={encoded_val}"),
+    };
+    url.set_query(Some(&next));
+}
+
 /// Extract the `n` challenge parameter from either query string (`?n=...`) or path (`/n/<val>/`).
 pub(crate) fn extract_n(url: &Url) -> Option<String> {
     if let Some((_, val)) = url.query_pairs().find(|(k, v)| k == "n" && !v.is_empty()) {
@@ -114,25 +130,35 @@ pub(crate) fn extract_n(url: &Url) -> Option<String> {
     None
 }
 
-/// Rewrite the `n` parameter in either the query string or path segments of a googlevideo URL.
+/// Rewrite ONLY the `n` parameter in either the query string or path segments of a googlevideo URL,
+/// preserving every other query parameter byte-for-byte so `sparams` signatures stay valid.
 pub(crate) fn replace_n(url: &mut Url, old_n: &str, new_n: &str) {
     if old_n == new_n || new_n.is_empty() {
         return;
     }
-    let has_query_n = url.query_pairs().any(|(k, v)| k == "n" && v == old_n);
-    if has_query_n {
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| {
-                if k == "n" && v == old_n {
-                    (k.into_owned(), new_n.to_owned())
-                } else {
-                    (k.into_owned(), v.into_owned())
+    if let Some(raw_query) = url.query() {
+        let mut updated = false;
+        let mut out = Vec::new();
+        for part in raw_query.split('&') {
+            if let Some((raw_k, raw_v)) = part.split_once('=')
+                && raw_k == "n"
+            {
+                let decoded_v: String = form_urlencoded::parse(part.as_bytes())
+                    .next()
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_else(|| raw_v.to_owned());
+                if decoded_v == old_n {
+                    out.push(format!("n={}", encode_query_component(new_n)));
+                    updated = true;
+                    continue;
                 }
-            })
-            .collect();
-        url.query_pairs_mut().clear().extend_pairs(pairs);
-        return;
+            }
+            out.push(part.to_owned());
+        }
+        if updated {
+            url.set_query(Some(&out.join("&")));
+            return;
+        }
     }
     let segments_vec: Vec<String> = url.path().split('/').map(str::to_owned).collect();
     let mut updated = false;
@@ -165,11 +191,11 @@ pub(crate) fn attach_po_token(url: &mut Url, po_token: &str) {
     if url.path().contains("/pot/") {
         return;
     }
-    url.query_pairs_mut().append_pair("pot", po_token);
+    append_raw_query_param(url, "pot", po_token);
 }
 
-/// Resolve all pending `signatureCipher` (`s`) and `n` challenges in a `player` JSON response in-place.
-/// Also collects any unsolved `s` and `n` values before calling this helper.
+/// Collect unsolved `signatureCipher` (`s`) and `n` challenges from a `player` JSON response.
+/// Skips entries already marked solved so `n` can never be transformed twice.
 pub(crate) fn collect_challenges(
     player: &Value,
     n_out: &mut Vec<String>,
@@ -181,6 +207,9 @@ pub(crate) fn collect_challenges(
             continue;
         };
         for item in items.iter().take(512) {
+            if item.get("_yucha_solved").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             let Some(loc) = extract(item) else {
                 continue;
             };
@@ -196,19 +225,21 @@ pub(crate) fn collect_challenges(
             }
         }
     }
-    for key in ["hlsManifestUrl", "dashManifestUrl"] {
-        if let Some(raw) = data[key].as_str()
-            && let Ok(url) = Url::parse(raw)
-            && let Some(n) = extract_n(&url)
-            && !n_out.contains(&n)
-        {
-            n_out.push(n);
+    if data.get("_yucha_manifests_solved").and_then(Value::as_bool) != Some(true) {
+        for key in ["hlsManifestUrl", "dashManifestUrl"] {
+            if let Some(raw) = data[key].as_str()
+                && let Ok(url) = Url::parse(raw)
+                && let Some(n) = extract_n(&url)
+                && !n_out.contains(&n)
+            {
+                n_out.push(n);
+            }
         }
     }
 }
 
 /// Apply solved `sig` and `n` challenges (and optional GVS `po_token`) into a `player` JSON object
-/// so `Streams::parse` sees ready, unthrottled, signed direct URLs.
+/// and mark each rewritten entry solved so it can never be double-solved.
 pub(crate) fn apply_solved(
     player: &mut Value,
     solved: &SolvedChallenges,
@@ -225,6 +256,9 @@ pub(crate) fn apply_solved(
             continue;
         };
         for item in items.iter_mut().take(512) {
+            if item.get("_yucha_solved").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             let Some(mut loc) = extract(item) else {
                 continue;
             };
@@ -238,46 +272,60 @@ pub(crate) fn apply_solved(
                 {
                     continue;
                 }
-                loc.url
-                    .query_pairs_mut()
-                    .append_pair(&loc.sig_param, decrypted);
+                append_raw_query_param(&mut loc.url, &loc.sig_param, decrypted);
                 changed = true;
             }
-            if let Some(old_n) = &loc.n_param
-                && let Some(new_n) = solved.n.get(old_n)
-            {
-                replace_n(&mut loc.url, old_n, new_n);
-                changed = true;
+            let mut n_ok = true;
+            if let Some(old_n) = &loc.n_param {
+                if let Some(new_n) = solved.n.get(old_n) {
+                    replace_n(&mut loc.url, old_n, new_n);
+                    changed = true;
+                } else {
+                    n_ok = false;
+                }
             }
             if let Some(pot) = gvs_po_token {
                 attach_po_token(&mut loc.url, pot);
                 changed = true;
             }
-            if changed && let Some(obj) = item.as_object_mut() {
-                obj.remove("signatureCipher");
-                obj.remove("cipher");
-                obj.insert("url".into(), Value::String(loc.url.into()));
+            if let Some(obj) = item.as_object_mut() {
+                if changed {
+                    obj.remove("signatureCipher");
+                    obj.remove("cipher");
+                    obj.insert("url".into(), Value::String(loc.url.into()));
+                }
+                if n_ok {
+                    obj.insert("_yucha_solved".into(), Value::Bool(true));
+                }
             }
         }
     }
-    for key in ["hlsManifestUrl", "dashManifestUrl"] {
-        if let Some(raw) = data.get(key).and_then(Value::as_str).map(str::to_owned)
-            && let Ok(mut url) = Url::parse(&raw)
-        {
-            let mut changed = false;
-            if let Some(old_n) = extract_n(&url)
-                && let Some(new_n) = solved.n.get(&old_n)
+    if data.get("_yucha_manifests_solved").and_then(Value::as_bool) != Some(true) {
+        let mut manifests_ok = true;
+        for key in ["hlsManifestUrl", "dashManifestUrl"] {
+            if let Some(raw) = data.get(key).and_then(Value::as_str).map(str::to_owned)
+                && let Ok(mut url) = Url::parse(&raw)
             {
-                replace_n(&mut url, &old_n, new_n);
-                changed = true;
+                let mut changed = false;
+                if let Some(old_n) = extract_n(&url) {
+                    if let Some(new_n) = solved.n.get(&old_n) {
+                        replace_n(&mut url, &old_n, new_n);
+                        changed = true;
+                    } else {
+                        manifests_ok = false;
+                    }
+                }
+                if let Some(pot) = gvs_po_token {
+                    attach_po_token(&mut url, pot);
+                    changed = true;
+                }
+                if changed {
+                    data.insert(key.into(), Value::String(url.into()));
+                }
             }
-            if let Some(pot) = gvs_po_token {
-                attach_po_token(&mut url, pot);
-                changed = true;
-            }
-            if changed {
-                data.insert(key.into(), Value::String(url.into()));
-            }
+        }
+        if manifests_ok {
+            data.insert("_yucha_manifests_solved".into(), Value::Bool(true));
         }
     }
 }
@@ -288,8 +336,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn collects_and_applies_signature_cipher_and_n_parameter() {
-        let base = "https://cdn.googlevideo.com/videoplayback?itag=140&n=origN&expire=9999999999";
+    fn collects_and_applies_signature_cipher_and_n_parameter_once_preserving_query() {
+        let base = "https://cdn.googlevideo.com/videoplayback?itag=140&mime=video%2Fmp4&xpc=A%3D%3D&keep=%20raw&n=origN&expire=9999999999";
         let cipher = form_urlencoded::Serializer::new(String::new())
             .append_pair("s", "encSig123")
             .append_pair("sp", "sig")
@@ -323,6 +371,8 @@ mod tests {
         assert!(u0.contains("n=solvedN"));
         assert!(u0.contains("sig=decSigXYZ"));
         assert!(u0.contains("pot=pot123"));
+        // Unrelated query parameters remain byte-for-byte untouched.
+        assert!(u0.contains("mime=video%2Fmp4&xpc=A%3D%3D&keep=%20raw&n=solvedN"));
         assert!(
             player["streamingData"]["adaptiveFormats"][0]
                 .get("signatureCipher")
@@ -334,5 +384,12 @@ mod tests {
         assert!(u1.contains("/n/solvedPathN/"));
         let hls = player["streamingData"]["hlsManifestUrl"].as_str().unwrap();
         assert!(hls.contains("/n/solvedPathN/"));
+
+        // Second collect_challenges MUST NOT collect already-solved URLs again!
+        let mut ns2 = Vec::new();
+        let mut sigs2 = Vec::new();
+        collect_challenges(&player, &mut ns2, &mut sigs2);
+        assert!(ns2.is_empty());
+        assert!(sigs2.is_empty());
     }
 }

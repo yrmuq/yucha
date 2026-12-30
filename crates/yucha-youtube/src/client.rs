@@ -272,6 +272,78 @@ impl Watch {
     }
 }
 
+fn is_premium_response(player: &Value) -> bool {
+    let data = &player["streamingData"];
+    ["formats", "adaptiveFormats"].iter().any(|field| {
+        data[field].as_array().is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item["qualityLabel"]
+                    .as_str()
+                    .is_some_and(|label| label.contains("Premium"))
+            })
+        })
+    })
+}
+
+fn item_itag(item: &Value) -> Option<u64> {
+    item["itag"]
+        .as_u64()
+        .or_else(|| item["itag"].as_str()?.parse().ok())
+}
+
+/// Apply yt-dlp 2026.12.12 GVS PO-token filtering (dropping formats that YouTube rejects
+/// with HTTP 403 when no GVS PO token is supplied) and attach the client's media User-Agent.
+fn prepare_client_response(
+    profile: ClientProfile,
+    response: &mut Value,
+    has_gvs_pot: bool,
+    has_player_pot: bool,
+) {
+    let is_premium = is_premium_response(response);
+    let Some(data) = response
+        .get_mut("streamingData")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mobile_player_pot = has_player_pot
+        && matches!(
+            profile,
+            ClientProfile::Android | ClientProfile::AndroidVr | ClientProfile::Ios
+        );
+    let missing_https_pot = !has_gvs_pot
+        && profile.requires_gvs_po_token_https()
+        && !(is_premium && profile.premium_exempt_gvs_po_token())
+        && !mobile_player_pot;
+    let missing_hls_pot = !has_gvs_pot && profile.requires_gvs_po_token_hls() && !mobile_player_pot;
+
+    let ua = profile.media_user_agent();
+    for field in ["formats", "adaptiveFormats"] {
+        let Some(items) = data.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if missing_https_pot {
+            // yt-dlp exempts itag 18 from GVS PO token enforcement.
+            items.retain(|item| item_itag(item) == Some(18));
+        }
+        for item in items.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("_yucha_ua".into(), Value::String(ua.to_owned()));
+            }
+        }
+    }
+    if missing_https_pot {
+        data.remove("dashManifestUrl");
+    } else if data.get("dashManifestUrl").is_some_and(Value::is_string) {
+        data.insert("_yucha_dash_ua".into(), Value::String(ua.to_owned()));
+    }
+    if missing_hls_pot {
+        data.remove("hlsManifestUrl");
+    } else if data.get("hlsManifestUrl").is_some_and(Value::is_string) {
+        data.insert("_yucha_hls_ua".into(), Value::String(ua.to_owned()));
+    }
+}
+
 fn has_direct_raw(player: &Value, id: &str) -> bool {
     if responses::classify_playability(player) != Playability::Ok {
         return false;
@@ -637,10 +709,13 @@ impl YoutubeClient {
             && crate::expiry::Clock::new().fresh(&dash_url)
         {
             let fallback = initial.ok();
+            let dash_ua = player["streamingData"]["_yucha_dash_ua"]
+                .as_str()
+                .unwrap_or(BROWSER_USER_AGENT);
             let mut request = self
                 .media_http
                 .get(dash_url.clone())
-                .header(USER_AGENT, AGENT);
+                .header(USER_AGENT, dash_ua);
             if fallback.is_some() {
                 request = request.timeout(Duration::from_secs(5));
             }
@@ -700,7 +775,12 @@ impl YoutubeClient {
             && let Some(raw_js) = state.config.player_url.as_deref()
             && let Some(js_url) = player_version::variant_url(raw_js, profile.force_sts_suffix())
         {
-            if profile_sts.is_none() || profile.force_sts_suffix().is_some() {
+            let needs_sts = match (profile_sts, profile.force_sts_suffix()) {
+                (None, _) => true,
+                (Some(n), Some(suffix)) => !n.to_string().ends_with(suffix),
+                (Some(_), None) => false,
+            };
+            if needs_sts {
                 if let Some(cached) = self.solver.cached_sts(js_url.as_str()) {
                     profile_sts = Some(cached);
                 } else {
@@ -728,6 +808,8 @@ impl YoutubeClient {
         let mut metrics = LookupMetrics::default();
         let url = page_url(id)?;
         let signed = session.is_some();
+        let has_gvs_pot = self.options.gvs_po_token.is_some();
+        let has_player_pot = self.options.player_po_token.is_some();
 
         let t_watch = Instant::now();
         let page = self
@@ -760,10 +842,20 @@ impl YoutubeClient {
             }
         };
 
-        if !scheduled.contains(&ClientProfile::Web)
-            && let Some(initial) = watch.player.as_mut()
-        {
-            initial["streamingData"] = Value::Null;
+        let watch_player_url: Option<Url> = watch
+            .state
+            .config
+            .player_url
+            .as_deref()
+            .and_then(player_version::script);
+        let mut last_player_url = watch_player_url.clone();
+
+        if let Some(initial) = watch.player.as_mut() {
+            if !scheduled.contains(&ClientProfile::Web) {
+                initial["streamingData"] = Value::Null;
+            } else {
+                prepare_client_response(ClientProfile::Web, initial, has_gvs_pot, has_player_pot);
+            }
         }
 
         if let Some(initial) = &watch.player {
@@ -788,18 +880,17 @@ impl YoutubeClient {
             }
         }
 
-        let web_ready = scheduled.contains(&ClientProfile::Web) && watch.has_playable_raw(id);
-        let mut last_player_url: Option<Url> = watch
-            .state
-            .config
-            .player_url
-            .as_deref()
-            .and_then(player_version::script);
+        // Watch HTML already supplies the Web response when Web is part of the default list.
+        let web_ready = scheduled.contains(&ClientProfile::Web)
+            && watch
+                .player
+                .as_ref()
+                .is_some_and(|p| responses::classify_playability(p) == Playability::Ok);
         let mut embedded_fetched = false;
         let mut last_error: Option<ClientError> = None;
 
         // Stage 1: Run the initial client batch in parallel (e.g. TvSamsung + Visionos)
-        // and speculatively fetch uncached player JS in parallel with those API calls.
+        // and speculatively fetch/precompile player JS in parallel with those API calls.
         let batch: Vec<ClientProfile> = initial_clients
             .into_iter()
             .filter(|&p| !(p == ClientProfile::Web && web_ready))
@@ -838,7 +929,7 @@ impl YoutubeClient {
                 let vid = id.to_owned();
                 let state = watch.state.clone();
                 let sess = session.cloned();
-                let optional = rank > 0 || web_ready;
+                let optional = rank > 0;
                 set.spawn(async move {
                     let (sts, js_url, pf_time) =
                         match client.resolve_profile_sts(profile, &state).await {
@@ -874,7 +965,8 @@ impl YoutubeClient {
                 metrics.clients_tried = metrics.clients_tried.saturating_add(1);
                 metrics.player_fetch += pf_time;
                 match res {
-                    Ok(resp) => {
+                    Ok(mut resp) => {
+                        prepare_client_response(profile, &mut resp, has_gvs_pot, has_player_pot);
                         let direct = has_direct_raw(&resp, id);
                         let playable = direct || has_playable_raw(&resp, id);
                         if playable && !set.is_empty() {
@@ -916,7 +1008,23 @@ impl YoutubeClient {
             }
             metrics.api_fetch += t_api.elapsed();
 
-            // Merge in deterministic profile priority order and solve challenges per response.
+            // Solve any surviving initial watch formats (e.g. Web itag 18 / Premium / HLS) ONCE
+            // against the watch page's own player URL before merging API responses.
+            if web_ready
+                && let Some(initial) = watch.player.as_mut()
+                && let Err(err) = self
+                    .solve_challenges_in_place(
+                        initial,
+                        watch_player_url.as_ref(),
+                        watch.state.config.sts,
+                        &mut metrics,
+                    )
+                    .await
+            {
+                last_error = Some(err);
+            }
+
+            // Merge in deterministic profile priority order and solve each response ONCE.
             results.sort_by_key(|item| item.rank);
             for BatchResult {
                 profile,
@@ -952,6 +1060,18 @@ impl YoutubeClient {
                 }
                 watch.add(profile, resp);
             }
+        } else if web_ready
+            && let Some(initial) = watch.player.as_mut()
+            && let Err(err) = self
+                .solve_challenges_in_place(
+                    initial,
+                    watch_player_url.as_ref(),
+                    watch.state.config.sts,
+                    &mut metrics,
+                )
+                .await
+        {
+            last_error = Some(err);
         }
 
         for h in speculative_js {
@@ -961,6 +1081,8 @@ impl YoutubeClient {
         let mut ready = watch.has_playable_raw(id);
         if !ready && queue.is_empty() && self.options.clients.is_none() {
             for fallback in [
+                ClientProfile::Tv,
+                ClientProfile::TvSamsung,
                 ClientProfile::WebSafari,
                 ClientProfile::Web,
                 ClientProfile::WebEmbedded,
@@ -1013,6 +1135,7 @@ impl YoutubeClient {
                 Ok(mut resp) => {
                     metrics.clients_tried = metrics.clients_tried.saturating_add(1);
                     metrics.api_fetch += t_api.elapsed();
+                    prepare_client_response(profile, &mut resp, has_gvs_pot, has_player_pot);
                     if let Some(u) = &profile_player_url {
                         last_player_url = Some(u.clone());
                     }
@@ -1053,6 +1176,8 @@ impl YoutubeClient {
 
             if !ready && queue.is_empty() && self.options.clients.is_none() {
                 for fallback in [
+                    ClientProfile::Tv,
+                    ClientProfile::TvSamsung,
                     ClientProfile::WebSafari,
                     ClientProfile::Web,
                     ClientProfile::WebEmbedded,
@@ -1066,22 +1191,9 @@ impl YoutubeClient {
             }
         }
 
-        let mut player = watch
+        let player = watch
             .player
             .ok_or_else(|| last_error.unwrap_or(ClientError::Parse(Error::InvalidData)))?;
-
-        // Solve any challenges remaining on initial watch formats (e.g., when Web watch had formats).
-        if let Err(err) = self
-            .solve_challenges_in_place(
-                &mut player,
-                last_player_url.as_ref(),
-                watch.state.config.sts,
-                &mut metrics,
-            )
-            .await
-        {
-            last_error = Some(err);
-        }
 
         let info = match self
             .resolve_manifests(id, player, watch.data, &mut metrics)
@@ -1286,6 +1398,118 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 == Some("3")
         }));
+    }
+
+    #[tokio::test]
+    async fn signed_session_solves_n_once_and_skips_web_missing_pot_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let player_path = "/s/player/e03ac44d/player_es6_tcl.vflset/en_US/base.js";
+        let player_url = format!("https://www.youtube.com{player_path}");
+        // Non-idempotent solver: double-solving would produce "s_s_..." instead of "s_...".
+        let mock_preprocessed = r#"
+_result.n = (input) => "s_" + input;
+_result.sig = (input) => "sig_" + input;
+"#;
+        let cache_solver = ChallengeSolver::with_disk_cache(dir.path().to_owned());
+        cache_solver.seed_test_player(&player_url, Some(20802001), mock_preprocessed);
+
+        let web_watch = json!({
+            "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+            "videoDetails": {"videoId": ID, "title": "Signed Video"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "formats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "height": 360,
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=18&n=web18N",
+                    "itag": 18
+                }],
+                "adaptiveFormats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=137&n=webPotBlocked",
+                    "itag": 137
+                }]
+            }
+        });
+        let tv_resp = json!({
+            "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+            "videoDetails": {"videoId": ID, "title": "Signed Video"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "height": 1080,
+                        "url": "https://cdn.googlevideo.com/videoplayback?itag=137&n=tv1080N",
+                        "itag": 137
+                    },
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "url": "https://cdn.googlevideo.com/videoplayback?itag=140&n=tvAudioN",
+                        "itag": 140
+                    }
+                ]
+            }
+        });
+        let watch_html = format!(
+            r#"<script>ytcfg.set({{"LOGGED_IN":true,"INNERTUBE_API_KEY":"pubKey","STS":20802001,"PLAYER_JS_URL":"{player_path}"}});</script><script>var ytInitialPlayerResponse = {web_watch};</script>"#
+        );
+        let mut client =
+            YoutubeClient::with_shared_solver(ClientOptions::default(), cache_solver).unwrap();
+        let script = Arc::new(Mutex::new(Script {
+            replies: [watch_html, tv_resp.to_string()]
+                .into_iter()
+                .map(|text| (StatusCode::OK, text))
+                .collect(),
+            requests: vec![],
+        }));
+        client.responses = Some(script);
+
+        let (info, metrics) = client
+            .video_for_playback(ID, Some("LOGIN_INFO=a; SAPISID=b"))
+            .await
+            .unwrap();
+        assert_eq!(metrics.clients_tried, 1);
+        let v1080 = info
+            .streams
+            .video
+            .iter()
+            .find(|v| v.track.itag == 137)
+            .unwrap();
+        // Must come from TvDowngraded (not Web's PO-token-blocked 1080p) and be solved ONCE!
+        assert!(
+            v1080.track.url.as_str().contains("n=s_tv1080N"),
+            "unexpected 1080p url: {}",
+            v1080.track.url
+        );
+        assert!(!v1080.track.url.as_str().contains("s_s_"));
+        assert_eq!(
+            v1080.track.user_agent.as_deref(),
+            Some(ClientProfile::TvDowngraded.media_user_agent())
+        );
+        let v360 = info
+            .streams
+            .video
+            .iter()
+            .find(|v| v.track.itag == 18)
+            .unwrap();
+        assert!(
+            v360.track.url.as_str().contains("n=s_web18N"),
+            "unexpected 360p url: {}",
+            v360.track.url
+        );
+        assert_eq!(
+            v360.track.user_agent.as_deref(),
+            Some(ClientProfile::Web.media_user_agent())
+        );
+        assert!(
+            info.streams.audio[0]
+                .track
+                .url
+                .as_str()
+                .contains("n=s_tvAudioN")
+        );
     }
 
     #[test]

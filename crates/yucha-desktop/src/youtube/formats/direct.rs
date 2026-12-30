@@ -4,7 +4,7 @@
 //! Adapt the native Rust YouTube extractor output to the local VOD relay.
 
 use super::{Error, Formats, Track, media_headers};
-use yucha_youtube::{AGENT, ClientError, Error as Extract, LiveStatus, VideoInfo};
+use yucha_youtube::{ClientError, Error as Extract, LiveStatus, VideoInfo};
 
 pub(in crate::youtube) fn client_error(error: ClientError, signed: bool) -> Error {
     match error {
@@ -44,10 +44,10 @@ pub(in crate::youtube) fn adapt(info: VideoInfo) -> Result<Formats, Error> {
         .filter_map(|key| std::env::var(key).ok())
         .find(|value| !value.is_empty())
         .unwrap_or_default();
-    adapt_for_locale(info, AGENT, locale.split(':').next().unwrap_or_default())
+    adapt_for_locale(info, locale.split(':').next().unwrap_or_default())
 }
 
-fn adapt_for_locale(info: VideoInfo, agent: &str, locale: &str) -> Result<Formats, Error> {
+fn adapt_for_locale(info: VideoInfo, locale: &str) -> Result<Formats, Error> {
     if info.details.is_live
         || info.streams.is_live
         || matches!(
@@ -57,9 +57,14 @@ fn adapt_for_locale(info: VideoInfo, agent: &str, locale: &str) -> Result<Format
     {
         return Err(Error::Unavailable);
     }
-    let headers = media_headers(agent)?;
+    let default_headers = media_headers(yucha_youtube::BROWSER_USER_AGENT)?;
     let track = |item: &yucha_youtube::Track| {
-        Track::new(item.url.as_str(), headers.clone(), item.length, item.itag)
+        let headers = item
+            .user_agent
+            .as_deref()
+            .and_then(|ua| media_headers(ua).ok())
+            .unwrap_or_else(|| default_headers.clone());
+        Track::new(item.url.as_str(), headers, item.length, item.itag)
     };
     let mut formats = Formats::new(info.details.title);
     formats.video_id = info.details.id;
@@ -84,8 +89,14 @@ fn adapt_for_locale(info: VideoInfo, agent: &str, locale: &str) -> Result<Format
         .into_iter()
         .filter(|v| !v.video.is_live && v.audio.iter().all(|a| !a.audio.is_live))
         .collect();
+    let adaptive_headers = info
+        .streams
+        .hls_user_agent
+        .as_deref()
+        .and_then(|ua| media_headers(ua).ok())
+        .unwrap_or(default_headers);
     formats.adaptive = super::adaptive::Sources::new(info.streams.hls, static_dash);
-    formats.adaptive.configure(headers, Vec::new());
+    formats.adaptive.configure(adaptive_headers, Vec::new());
     if formats.videos().next().is_none() && formats.adaptive.is_empty() {
         return Err(Error::Player);
     }
@@ -117,7 +128,7 @@ mod tests {
     fn read_as(value: &Value, signed_in: bool) -> Result<Formats, Error> {
         let info = VideoInfo::from_player(value, ID, None)
             .map_err(|e| client_error(ClientError::Parse(e), signed_in))?;
-        adapt_for_locale(info, "test", "ru_RU.UTF-8")
+        adapt_for_locale(info, "ru_RU.UTF-8")
     }
 
     #[test]
@@ -138,7 +149,7 @@ mod tests {
             "<script>throw 1; window['ytInitialPlayerResponse'] = JSON.parse( {wrapped} );</script>"
         );
         let info = VideoInfo::from_page(&html, ID).unwrap();
-        let formats = adapt_for_locale(info, "test", "en_US.UTF-8").unwrap();
+        let formats = adapt_for_locale(info, "en_US.UTF-8").unwrap();
         assert_eq!(formats.title, "Русский \"title\" (preview)");
         assert_eq!(formats.pick(720).unwrap().height, 360);
         assert!(matches!(

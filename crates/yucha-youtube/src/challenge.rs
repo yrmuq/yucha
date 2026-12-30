@@ -827,6 +827,13 @@ impl ChallengeSolver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_test_player(&self, key: &str, sts: Option<u32>, preprocessed: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert_preprocessed(key.to_owned(), Arc::new(preprocessed.to_owned()), sts);
+        }
+    }
+
     pub fn has_preprocessed(&self, player_key: &str) -> bool {
         self.cache
             .lock()

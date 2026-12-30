@@ -208,7 +208,10 @@ pub(crate) fn supplement(player: &mut Value, mut extra: Value) {
         }
     }
     let clock = expiry::Clock::new();
-    for (key, dash) in [("hlsManifestUrl", false), ("dashManifestUrl", true)] {
+    for (key, ua_key, dash) in [
+        ("hlsManifestUrl", "_yucha_hls_ua", false),
+        ("dashManifestUrl", "_yucha_dash_ua", true),
+    ] {
         let valid = |v: &Value| {
             v.as_str()
                 .and_then(|s| segments::manifest_url(s, dash))
@@ -216,6 +219,9 @@ pub(crate) fn supplement(player: &mut Value, mut extra: Value) {
         };
         if !valid(&data[key]) && valid(&additional[key]) {
             data[key] = additional[key].take();
+            if !additional[ua_key].is_null() {
+                data[ua_key] = additional[ua_key].take();
+            }
         }
     }
 }
