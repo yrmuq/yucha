@@ -111,16 +111,29 @@ pub(crate) fn classify_playability(player: &Value) -> Playability {
     }
 }
 
+pub(crate) fn is_playable_item(item: &Value) -> bool {
+    item["type"] != "FORMAT_STREAM_TYPE_OTF"
+        && ![
+            "drmFamilies",
+            "drmTrackType",
+            "drmSystems",
+            "licenseInfos",
+            "targetDurationSec",
+        ]
+        .iter()
+        .any(|key| item.get(key).is_some())
+        && crate::locations::extract(item).is_some()
+}
+
 pub(crate) fn has_usable_streams(player: &Value) -> bool {
     let data = &player["streamingData"];
     if !data.is_object() || expiry::lifetime(data) == Some(0) {
         return false;
     }
     let has_direct = ["formats", "adaptiveFormats"].iter().any(|field| {
-        data[field].as_array().is_some_and(|arr| {
-            arr.iter()
-                .any(|item| crate::locations::extract(item).is_some())
-        })
+        data[field]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(is_playable_item))
     });
     if has_direct {
         return true;

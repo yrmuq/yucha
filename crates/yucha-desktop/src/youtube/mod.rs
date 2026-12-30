@@ -926,6 +926,33 @@ async fn fetch_source(
     if result.is_err() {
         cache.remove_if_current(&source, &formats);
     }
+    if matches!(result, Err(Error::MediaDenied)) && !matches!(mode, Mode::Prepare) {
+        cache.trace.record("YouTube fallback clients");
+        match extractor
+            .video_for_playback_fallback(&source.watch, cookies.as_deref())
+            .await
+        {
+            Ok((alt_info, alt_metrics)) => {
+                cache.trace.lookup(opening, alt_metrics);
+                if let Ok(alt_formats) = formats::adapt(alt_info).map(Arc::new) {
+                    cache.trace.record("YouTube tracks parsed");
+                    if source.stamp() != Some(stamp) {
+                        return Err(Error::Profile);
+                    }
+                    let alt_result = alt_formats.open(media, height, audio, mode).await;
+                    if alt_result.is_ok() {
+                        cache.insert(source.clone(), stamp, alt_formats);
+                        return alt_result;
+                    }
+                    if matches!(alt_result, Err(Error::TryLater | Error::MediaDenied)) {
+                        return alt_result;
+                    }
+                }
+            }
+            Err(yucha_youtube::ClientError::TryLater) => return Err(Error::TryLater),
+            Err(_) => (),
+        }
+    }
     result
 }
 

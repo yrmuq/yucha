@@ -84,7 +84,13 @@ fn decode_entries(entries: Vec<Vec<String>>) -> Result<Vec<Value>, Error> {
             return Err(Error::InvalidData);
         };
         remaining = remaining.checked_sub(raw.len()).ok_or(Error::InvalidData)?;
-        let mut data: Value = serde_json::from_str(raw).map_err(|_| Error::InvalidData)?;
+        let mut data: Value = match serde_json::from_str(raw) {
+            Ok(data) => data,
+            // YouTube watch pages emit non-JSON JS stubs like
+            // `window.ytplayer.config={args:{raw_player_response:...}}` alongside valid JSON.
+            Err(_) if kind == "config" => continue,
+            Err(_) => return Err(Error::InvalidData),
+        };
         if kind == "config" {
             let Some(response) = data.pointer_mut("/args/player_response") else {
                 continue;
@@ -111,7 +117,7 @@ mod tests {
 
     #[test]
     fn assignment_is_data_and_handles_semicolons_and_unicode() {
-        let html = r#"<script>var ytInitialPlayerResponse = {"name":"🎞привет }; hard \"","nested":{"count":5}}; throw 1;</script>"#;
+        let html = r#"<script>var ytInitialPlayerResponse = {"name":"🎞привет }; hard \"","nested":{"count":5}}; throw 1;</script><script>window.ytplayer.config={args:{raw_player_response:window.ytplayer.bootstrapPlayerResponse}};</script>"#;
         let item = player_response(html).unwrap();
         assert_eq!(item["nested"]["count"], 5);
         assert!(initial_data(html).is_err());

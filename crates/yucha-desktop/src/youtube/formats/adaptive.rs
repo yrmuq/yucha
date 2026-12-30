@@ -398,7 +398,11 @@ impl Formats {
             failure,
         )
         .await;
-        if backup && result.as_ref().is_err_and(|e| retry(*e)) {
+        if backup
+            && result
+                .as_ref()
+                .is_err_and(|e| retry(*e) || *e == Error::MediaDenied)
+        {
             return self
                 .open_direct(
                     client,

@@ -92,9 +92,9 @@ pub(crate) fn media(item: &Value) -> Option<Url> {
 fn valid_sig_value(sig: &str) -> bool {
     !sig.is_empty()
         && sig.len() <= 4096
-        && sig
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'&' | b'#' | b'"' | b'\''))
+        && sig.bytes().all(|b| {
+            (b.is_ascii_graphic() || b == b' ') && !matches!(b, b'&' | b'#' | b'"' | b'\'')
+        })
 }
 
 fn encode_query_component(value: &str) -> String {

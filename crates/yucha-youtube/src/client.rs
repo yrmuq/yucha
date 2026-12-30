@@ -192,6 +192,38 @@ struct Watch {
     player: Option<Value>,
     data: Option<Value>,
     made_for_kids: bool,
+    is_premium: bool,
+}
+
+fn is_premium_subscriber(signed: bool, data: Option<&Value>) -> bool {
+    if !signed {
+        return false;
+    }
+    let Some(tlr) =
+        data.and_then(|d| d.pointer("/topbar/desktopTopbarRenderer/logo/topbarLogoRenderer"))
+    else {
+        return false;
+    };
+    if tlr.pointer("/iconImage/iconType").and_then(Value::as_str) == Some("YOUTUBE_PREMIUM_LOGO") {
+        return true;
+    }
+    let Some(tooltip) = tlr.pointer("/tooltipText") else {
+        return false;
+    };
+    tooltip
+        .get("simpleText")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.to_ascii_lowercase().contains("premium"))
+        || tooltip
+            .get("runs")
+            .and_then(Value::as_array)
+            .is_some_and(|runs| {
+                runs.iter().any(|r| {
+                    r.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("premium"))
+                })
+            })
 }
 
 impl Watch {
@@ -231,6 +263,7 @@ impl Watch {
                 .is_none_or(|v| v.is_null() || v == "")
         };
         let data = if with_metadata
+            || (signed && page.contains("YOUTUBE_PREMIUM_LOGO"))
             || page.contains("chapteredPlayerBarRenderer")
             || page.contains("macroMarkersListRenderer")
             || missing("/videoDetails/title")
@@ -243,11 +276,13 @@ impl Watch {
             None
         };
         let made_for_kids = page.to_ascii_lowercase().contains("made for kids");
+        let is_premium = is_premium_subscriber(signed, data.as_ref());
         Ok(Self {
             state,
             player,
             data,
             made_for_kids,
+            is_premium,
         })
     }
 
@@ -270,19 +305,6 @@ impl Watch {
     }
 }
 
-fn is_premium_response(player: &Value) -> bool {
-    let data = &player["streamingData"];
-    ["formats", "adaptiveFormats"].iter().any(|field| {
-        data[field].as_array().is_some_and(|arr| {
-            arr.iter().any(|item| {
-                item["qualityLabel"]
-                    .as_str()
-                    .is_some_and(|label| label.contains("Premium"))
-            })
-        })
-    })
-}
-
 fn item_itag(item: &Value) -> Option<u64> {
     item["itag"]
         .as_u64()
@@ -294,10 +316,10 @@ fn item_itag(item: &Value) -> Option<u64> {
 fn prepare_client_response(
     profile: ClientProfile,
     response: &mut Value,
+    is_premium: bool,
     has_gvs_pot: bool,
     has_player_pot: bool,
 ) {
-    let is_premium = is_premium_response(response);
     let Some(data) = response
         .get_mut("streamingData")
         .and_then(Value::as_object_mut)
@@ -353,7 +375,7 @@ fn has_direct_raw(player: &Value, id: &str) -> bool {
     let has_fmt = ["formats", "adaptiveFormats"].iter().any(|field| {
         sd[field]
             .as_array()
-            .is_some_and(|arr| arr.iter().any(|item| locations::extract(item).is_some()))
+            .is_some_and(|arr| arr.iter().any(responses::is_playable_item))
     });
     has_fmt && crate::check_video(player, id).is_ok()
 }
@@ -750,7 +772,7 @@ impl YoutubeClient {
         initial.map_err(ClientError::Parse)
     }
 
-    /// Extract video info for playback (skips heavy `ytInitialData` unless chapters/title need it).
+    /// Extract video info for playback (skips heavy `ytInitialData` unless chapters/title/Premium need it).
     pub async fn video_for_playback(
         &self,
         id_or_url: &str,
@@ -758,7 +780,21 @@ impl YoutubeClient {
     ) -> Result<(VideoInfo, LookupMetrics), ClientError> {
         let id = extract_video_id(id_or_url).ok_or(ClientError::Parse(Error::WrongVideo))?;
         let session = cookies.map(session_header).transpose()?;
-        self.load_video(&id, session.as_ref(), false).await
+        self.load_video(&id, session.as_ref(), false, None).await
+    }
+
+    /// Extract video info using alternate InnerTube clients (e.g. TvSamsung, Tv, WebSafari HLS)
+    /// when media URLs from the default clients return HTTP 403.
+    pub async fn video_for_playback_fallback(
+        &self,
+        id_or_url: &str,
+        cookies: Option<&str>,
+    ) -> Result<(VideoInfo, LookupMetrics), ClientError> {
+        let id = extract_video_id(id_or_url).ok_or(ClientError::Parse(Error::WrongVideo))?;
+        let session = cookies.map(session_header).transpose()?;
+        let clients = innertube::fallback_clients(session.as_ref());
+        self.load_video(&id, session.as_ref(), false, Some(clients))
+            .await
     }
 
     async fn resolve_profile_sts(
@@ -801,6 +837,7 @@ impl YoutubeClient {
         id: &str,
         session: Option<&HeaderValue>,
         with_metadata: bool,
+        clients_override: Option<Vec<ClientProfile>>,
     ) -> Result<(VideoInfo, LookupMetrics), ClientError> {
         let started = Instant::now();
         let mut metrics = LookupMetrics::default();
@@ -825,10 +862,10 @@ impl YoutubeClient {
         .map_err(|_| ClientError::Unavailable)??;
         metrics.watch_parse = t_parse.elapsed();
 
-        let initial_clients = self
-            .options
-            .clients
-            .clone()
+        let is_premium = watch.is_premium;
+        let custom_clients = clients_override.is_some() || self.options.clients.is_some();
+        let initial_clients = clients_override
+            .or_else(|| self.options.clients.clone())
             .unwrap_or_else(|| innertube::default_clients(session));
         let mut scheduled: HashSet<ClientProfile> = initial_clients.iter().copied().collect();
         let mut queue: VecDeque<ClientProfile> = VecDeque::new();
@@ -852,7 +889,13 @@ impl YoutubeClient {
             if !scheduled.contains(&ClientProfile::Web) {
                 initial["streamingData"] = Value::Null;
             } else {
-                prepare_client_response(ClientProfile::Web, initial, has_gvs_pot, has_player_pot);
+                prepare_client_response(
+                    ClientProfile::Web,
+                    initial,
+                    is_premium,
+                    has_gvs_pot,
+                    has_player_pot,
+                );
             }
         }
 
@@ -980,7 +1023,13 @@ impl YoutubeClient {
                 metrics.player_fetch += pf_time;
                 match res {
                     Ok(mut resp) => {
-                        prepare_client_response(profile, &mut resp, has_gvs_pot, has_player_pot);
+                        prepare_client_response(
+                            profile,
+                            &mut resp,
+                            is_premium,
+                            has_gvs_pot,
+                            has_player_pot,
+                        );
                         let direct = has_direct_raw(&resp, id);
                         let playable = direct || has_playable_raw(&resp, id);
                         if playable && !set.is_empty() {
@@ -1095,7 +1144,9 @@ impl YoutubeClient {
         }
 
         let mut ready = watch.has_playable_raw(id);
-        if !ready && queue.is_empty() && self.options.clients.is_none() {
+        let mut emergency_fallback = false;
+        if !ready && queue.is_empty() && !custom_clients {
+            emergency_fallback = true;
             for fallback in [
                 ClientProfile::Tv,
                 ClientProfile::TvSamsung,
@@ -1151,7 +1202,13 @@ impl YoutubeClient {
                 Ok(mut resp) => {
                     metrics.clients_tried = metrics.clients_tried.saturating_add(1);
                     metrics.api_fetch += t_api.elapsed();
-                    prepare_client_response(profile, &mut resp, has_gvs_pot, has_player_pot);
+                    prepare_client_response(
+                        profile,
+                        &mut resp,
+                        is_premium,
+                        has_gvs_pot,
+                        has_player_pot,
+                    );
                     if let Some(u) = &profile_player_url {
                         last_player_url = Some(u.clone());
                     }
@@ -1191,8 +1248,12 @@ impl YoutubeClient {
             }
             watch.add(profile, response);
             ready = watch.has_playable_raw(id);
+            if emergency_fallback && ready {
+                break;
+            }
 
-            if !ready && queue.is_empty() && self.options.clients.is_none() {
+            if !ready && queue.is_empty() && !custom_clients {
+                emergency_fallback = true;
                 for fallback in [
                     ClientProfile::Tv,
                     ClientProfile::TvSamsung,
@@ -1467,8 +1528,9 @@ _result.sig = (input) => "sig_" + input;
                 "adaptiveFormats": [{
                     "mimeType": "video/mp4; codecs=\"avc1.640028\"",
                     "height": 1080,
-                    "url": "https://cdn.googlevideo.com/videoplayback?itag=137&n=webPotBlocked",
-                    "itag": 137
+                    "qualityLabel": "1080p Premium",
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=356&n=webPotBlocked",
+                    "itag": 356
                 }]
             }
         });
@@ -1517,6 +1579,8 @@ _result.sig = (input) => "sig_" + input;
             .iter()
             .find(|v| v.track.itag == 137)
             .unwrap();
+        // Must NOT leak Web's PO-token-blocked 1080p Premium format on a non-Premium account!
+        assert!(info.streams.video.iter().all(|v| v.track.itag != 356));
         // Must come from TvDowngraded (not Web's PO-token-blocked 1080p) and be solved ONCE!
         assert!(
             v1080.track.url.as_str().contains("n=s_tv1080N"),
@@ -1524,10 +1588,7 @@ _result.sig = (input) => "sig_" + input;
             v1080.track.url
         );
         assert!(!v1080.track.url.as_str().contains("s_s_"));
-        assert_eq!(
-            v1080.track.user_agent.as_deref(),
-            Some(ClientProfile::TvDowngraded.media_user_agent())
-        );
+        assert_eq!(v1080.track.user_agent.as_deref(), Some(BROWSER_USER_AGENT));
         let v360 = info
             .streams
             .video
@@ -1651,6 +1712,63 @@ _result.sig = (input) => "sig_" + input;
                 ClientError::Parse(Error::SignIn)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn drm_only_primary_client_triggers_fallback_clients() {
+        let drm_resp = json!({
+            "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+            "videoDetails": {"videoId": ID, "title": "DRM on TV"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "drmFamilies": ["WIDEVINE"],
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=137",
+                    "itag": 137
+                }]
+            }
+        });
+        let web_empty = json!({
+            "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+            "videoDetails": {"videoId": ID, "title": "DRM on TV"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "qualityLabel": "1080p Premium",
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=356",
+                    "itag": 356
+                }]
+            }
+        });
+        let tv_ok = json!({
+            "responseContext": {"mainAppWebResponseContext": {"loggedOut": false}},
+            "videoDetails": {"videoId": ID, "title": "DRM on TV"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "formats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "height": 720,
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=22",
+                    "itag": 22
+                }]
+            }
+        });
+        let watch_html = format!(
+            r#"<script>ytcfg.set({{"LOGGED_IN":true,"INNERTUBE_API_KEY":"pubKey"}});</script><script>var ytInitialPlayerResponse = {web_empty};</script><script>window.ytplayer.config={{args:{{raw_player_response:window.ytplayer.bootstrapPlayerResponse}}}};</script>"#
+        );
+        let (client, _) = mock([watch_html, drm_resp.to_string(), tv_ok.to_string()]);
+        let (info, metrics) = client
+            .video_for_playback(ID, Some("LOGIN_INFO=a; SAPISID=b"))
+            .await
+            .unwrap();
+        // Watch page parsed cleanly (web_ready=true), TvDowngraded returned DRM-only (ready=false),
+        // Stage 2 emergency fallback ran Tv (client #2) and stopped immediately once playable!
+        assert_eq!(metrics.clients_tried, 2);
+        assert_eq!(info.streams.video[0].track.itag, 22);
     }
 
     #[test]
