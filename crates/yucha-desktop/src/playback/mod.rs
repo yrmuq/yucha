@@ -6,7 +6,7 @@
 mod gl;
 mod mpv;
 
-use crate::youtube::{CaptionFile, Stream};
+use crate::youtube::{CaptionFile, Chapter, Stream};
 use eframe::{egui_glow, glow};
 use egui::{Context, Rect, TextureHandle, TextureOptions, Ui, Vec2};
 use mpv::{Change, Client, GetProcAddress};
@@ -76,6 +76,8 @@ pub struct Player {
     next_cache_poll: Instant,
     buffering: Buffering,
     buffered: Vec<(f64, f64)>,
+    chapters: Vec<Chapter>,
+    position_at: Instant,
     texture: Option<TextureHandle>,
     keep_gl_frame: bool,
     ended: bool,
@@ -252,6 +254,8 @@ impl Player {
             next_cache_poll: Instant::now(),
             buffering: Buffering::default(),
             buffered: Vec::new(),
+            chapters: Vec::new(),
+            position_at: Instant::now(),
             texture: None,
             keep_gl_frame: false,
             rotation: 0,
@@ -286,6 +290,33 @@ impl Player {
 
     pub fn buffered_ranges(&self) -> &[(f64, f64)] {
         &self.buffered
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.buffering.waiting.is_some()
+    }
+
+    pub fn chapters(&self) -> &[Chapter] {
+        if let Some(stream) = self.youtube()
+            && !stream.chapters.is_empty()
+        {
+            return stream.chapters.as_slice();
+        }
+        &self.chapters
+    }
+
+    pub fn display_position(&self) -> f64 {
+        interpolated_position(
+            self.position,
+            self.position_at,
+            self.duration,
+            self.speed,
+            self.loaded
+                && !self.paused
+                && !self.ended
+                && !self.video_failed
+                && self.buffering.waiting.is_none(),
+        )
     }
 
     pub fn frame(&self) -> Option<&TextureHandle> {
@@ -341,6 +372,7 @@ impl Player {
             return events;
         };
         let mut read_tracks = false;
+        let mut read_chapters = false;
         let mut read_size = false;
         while let Some(change) = client.next() {
             match change {
@@ -349,7 +381,9 @@ impl Player {
                     self.keep_gl_frame = false;
                     self.video_failed = false;
                     self.ended = false;
+                    self.position_at = Instant::now();
                     read_tracks = true;
+                    read_chapters = true;
                     read_size = true;
                     let rotation = (number(client, "current-tracks/video/demux-rotation", 0.)
                         as i32)
@@ -374,6 +408,7 @@ impl Player {
                         self.duration = 0.;
                     }
                     self.tracks.clear();
+                    self.chapters.clear();
                     self.buffered.clear();
                     record_failure(&mut events, self.video_failed);
                 }
@@ -384,22 +419,51 @@ impl Player {
                         events.push(Event::Ended);
                     }
                     self.ended = end;
+                    self.position_at = Instant::now();
                 }
                 Change::Property(key) => match key {
                     "duration" if self.loaded => {
                         self.duration = duration_or(number(client, key, 0.), self.duration)
                     }
                     "time-pos" if !self.video_failed => {
-                        self.position = number(client, key, self.position)
+                        self.position = number(client, key, self.position);
+                        self.position_at = Instant::now();
                     }
-                    "speed" => self.speed = number(client, key, self.speed),
+                    "speed" => {
+                        self.position = interpolated_position(
+                            self.position,
+                            self.position_at,
+                            self.duration,
+                            self.speed,
+                            self.loaded
+                                && !self.paused
+                                && !self.ended
+                                && !self.video_failed
+                                && self.buffering.waiting.is_none(),
+                        );
+                        self.speed = number(client, key, self.speed);
+                        self.position_at = Instant::now();
+                    }
                     "volume" => self.volume = number(client, key, self.volume),
                     "pause" if !self.video_failed => {
-                        self.paused = client.get(key).as_deref() == Some("yes")
+                        self.position = interpolated_position(
+                            self.position,
+                            self.position_at,
+                            self.duration,
+                            self.speed,
+                            self.loaded
+                                && !self.paused
+                                && !self.ended
+                                && !self.video_failed
+                                && self.buffering.waiting.is_none(),
+                        );
+                        self.paused = client.get(key).as_deref() == Some("yes");
+                        self.position_at = Instant::now();
                     }
                     "mute" => self.muted = client.get(key).as_deref() == Some("yes"),
                     "video-params" => read_size = true,
                     "track-list" => read_tracks = true,
+                    "chapter-list" => read_chapters = true,
                     _ => (),
                 },
             }
@@ -409,6 +473,9 @@ impl Player {
         }
         if read_tracks && self.loaded {
             self.tracks = track_list(client);
+        }
+        if read_chapters && self.loaded {
+            self.chapters = parse_chapters(client.get("chapter-list").as_deref());
         }
         if self.loaded {
             let now = Instant::now();
@@ -488,6 +555,7 @@ impl Player {
         self.aspect = aspect;
         self.stream = Some(stream.clone());
         self.position = position;
+        self.position_at = Instant::now();
         self.duration = duration;
         self.paused = paused;
         Ok(())
@@ -515,7 +583,9 @@ impl Player {
         self.ended = false;
         self.texture = None;
         self.tracks.clear();
+        self.chapters.clear();
         self.position = 0.;
+        self.position_at = Instant::now();
         self.duration = 0.;
     }
 
@@ -534,6 +604,8 @@ impl Player {
                 client.command(&["seek", "0", "absolute+exact"])?;
                 client.set("pause", "no")?;
                 self.buffering = Buffering::default();
+                self.position = 0.;
+                self.position_at = Instant::now();
                 self.paused = false;
                 self.ended = false;
             }
@@ -544,10 +616,13 @@ impl Player {
             }
             Action::TogglePause => return self.apply(&Action::SetPaused(!self.paused)),
             Action::SetPaused(paused) => {
+                let current = self.display_position();
                 client.set("pause", switch(*paused))?;
                 if *paused {
                     self.buffering = Buffering::default();
                 }
+                self.position = current;
+                self.position_at = Instant::now();
                 self.paused = *paused;
             }
             Action::ToggleMute => {
@@ -556,7 +631,10 @@ impl Player {
             }
             Action::VolumeStep(step) => return self.set_volume(self.volume + *step as f64),
             Action::SetSpeed(speed) if speed.is_finite() && *speed > 0. => {
+                let current = self.display_position();
                 client.set("speed", &speed.to_string())?;
+                self.position = current;
+                self.position_at = Instant::now();
                 self.speed = *speed;
             }
             Action::SeekAbsolute(seconds) | Action::SeekRelative(seconds)
@@ -568,6 +646,17 @@ impl Player {
                     "relative+exact"
                 };
                 client.command(&["seek", &seconds.to_string(), mode])?;
+                let next = if matches!(action, Action::SeekAbsolute(_)) {
+                    *seconds
+                } else {
+                    self.display_position() + *seconds
+                };
+                self.position = if self.duration > 0. {
+                    next.clamp(0., self.duration)
+                } else {
+                    next.max(0.)
+                };
+                self.position_at = Instant::now();
                 self.buffering = Buffering::default();
             }
             _ => return Err(Error::Command),
@@ -613,6 +702,54 @@ impl Player {
             },
         )
     }
+}
+
+fn interpolated_position(
+    position: f64,
+    since: Instant,
+    duration: f64,
+    speed: f64,
+    advancing: bool,
+) -> f64 {
+    let mut pos = position;
+    if advancing {
+        let rate = if speed.is_finite() && speed > 0. {
+            speed
+        } else {
+            1.
+        };
+        pos += since.elapsed().as_secs_f64() * rate;
+    }
+    if duration > 0. {
+        pos.clamp(0., duration)
+    } else {
+        pos.max(0.)
+    }
+}
+
+fn parse_chapters(json: Option<&str>) -> Vec<Chapter> {
+    let Some(items) = json
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_array().cloned())
+    else {
+        return Vec::new();
+    };
+    let mut chapters: Vec<_> = items
+        .into_iter()
+        .take(512)
+        .filter_map(|item| {
+            let seconds = item["time"].as_f64()?;
+            if !seconds.is_finite() || seconds < 0. {
+                return None;
+            }
+            let start_ms = (seconds * 1000.0).round() as u64;
+            let title = item["title"].as_str().unwrap_or_default().trim().to_owned();
+            Some(Chapter { start_ms, title })
+        })
+        .collect();
+    chapters.sort_by_key(|c| c.start_ms);
+    chapters.dedup_by_key(|c| c.start_ms);
+    chapters
 }
 
 fn cache_ranges(json: Option<&str>, position: f64, duration: f64) -> Vec<(f64, f64)> {

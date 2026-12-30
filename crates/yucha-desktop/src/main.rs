@@ -454,9 +454,6 @@ impl App {
     fn connect(&mut self) {
         self.session = Session::default();
         self.chat.clear();
-        self.quick_chat.clear();
-        self.quick = false;
-        self.quick_timer = None;
         self.pending_local_pause = None;
         self.session.connect(self.store.data(), None, &self.lang);
         self.session.send(Command::Media(self.media()), &self.lang);
@@ -552,13 +549,14 @@ impl App {
             state.palette = self.shown_theme;
         }
         state.lang = self.lang.clone();
-        state.chapters = self
-            .player
-            .youtube()
-            .map(|stream| stream.chapters.clone())
-            .unwrap_or_default();
-        state.position = self.player.position;
+        state.chapters = self.player.chapters().to_vec();
+        state.buffered = self.player.buffered_ranges().to_vec();
+        state.is_youtube = self.is_youtube();
+        state.position = self.player.display_position();
+        state.position_at = Instant::now();
         state.duration = self.player.duration;
+        state.speed = self.player.speed;
+        state.buffering = self.player.is_buffering();
         state.paused = self.player.paused;
         state.muted = self.player.muted;
         state.volume = self.player.volume;
@@ -583,6 +581,9 @@ impl App {
                     } else {
                         self.session.warn(&self.lang, 9109);
                     }
+                }
+                chrome::PipEvent::DisconnectedChat => {
+                    self.session.warn(&self.lang, 9109);
                 }
                 chrome::PipEvent::QuickClosed => {}
                 chrome::PipEvent::Exit => {

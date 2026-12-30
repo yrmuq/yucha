@@ -106,6 +106,7 @@ const PROPERTIES: &[&str] = &[
     "volume",
     "mute",
     "track-list",
+    "chapter-list",
     "video-params",
     "eof-reached",
 ];

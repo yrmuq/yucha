@@ -39,6 +39,7 @@ fn format_megabytes(size: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn chat_input_bar(
     ui: &mut Ui,
     r: Rect,
@@ -47,6 +48,7 @@ pub fn chat_input_bar(
     value: &mut String,
     id_salt: &'static str,
     quick: bool,
+    clear_on_submit: bool,
 ) -> ChatBarEvent {
     ui.painter().rect(
         r,
@@ -83,19 +85,26 @@ pub fn chat_input_bar(
         return ChatBarEvent::None;
     }
     let trimmed = value.trim().to_owned();
-    value.clear();
-    if quick {
-        response.surrender_focus();
-    } else {
-        response.request_focus();
-    }
     if trimmed.is_empty() {
+        value.clear();
         if quick {
+            response.surrender_focus();
             ChatBarEvent::CloseEmpty
         } else {
+            response.request_focus();
             ChatBarEvent::None
         }
     } else {
+        if clear_on_submit {
+            value.clear();
+            if quick {
+                response.surrender_focus();
+            } else {
+                response.request_focus();
+            }
+        } else {
+            response.request_focus();
+        }
         ChatBarEvent::Submit(trimmed)
     }
 }
@@ -942,15 +951,17 @@ impl App {
             &mut self.quick_chat,
             "quick-chat",
             true,
+            self.session.connected,
         ) {
             ChatBarEvent::Submit(msg) => {
                 if self.session.connected {
                     self.session.send(Command::Chat(msg), &self.lang);
+                    self.quick = false;
+                    self.quick_timer = None;
                 } else {
                     self.session.warn(&self.lang, 9109);
+                    self.quick_timer = None;
                 }
-                self.quick = false;
-                self.quick_timer = None;
             }
             ChatBarEvent::CloseEmpty => {
                 self.quick = false;
@@ -974,9 +985,16 @@ impl App {
     }
 
     fn write_message(&mut self, ui: &mut Ui, r: Rect, c: Palette) {
-        if let ChatBarEvent::Submit(msg) =
-            chat_input_bar(ui, r, c, &self.lang, &mut self.chat, "sidebar-chat", false)
-        {
+        if let ChatBarEvent::Submit(msg) = chat_input_bar(
+            ui,
+            r,
+            c,
+            &self.lang,
+            &mut self.chat,
+            "sidebar-chat",
+            false,
+            true,
+        ) {
             self.session.send(Command::Chat(msg), &self.lang);
         }
     }
@@ -1095,5 +1113,56 @@ mod tests {
         assert_eq!(format_megabytes(1024), "< 1 MB");
         assert_eq!(format_megabytes(1_048_576), "1 MB");
         assert_eq!(format_megabytes(1_488_977_920), "1420 MB");
+    }
+
+    #[test]
+    fn disconnected_quick_chat_preserves_typed_text_on_submit() {
+        let ctx = Context::default();
+        let palette = ThemeWatcher::new().update(&ctx, &Default::default());
+        let lang = Catalog::bundled("English");
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(320., 45.));
+        let mut text = "draft message".to_owned();
+        let run = |events: Vec<egui::Event>, text: &mut String, clear: bool| {
+            let mut result = ChatBarEvent::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = chat_input_bar(ui, rect, palette, &lang, text, "q-test", true, clear);
+                },
+            );
+            out.textures_delta.clear();
+            result
+        };
+        assert!(matches!(run(vec![], &mut text, false), ChatBarEvent::None));
+        let enter = vec![
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            },
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Default::default(),
+            },
+        ];
+        assert!(matches!(
+            run(enter.clone(), &mut text, false),
+            ChatBarEvent::Submit(ref msg) if msg == "draft message"
+        ));
+        assert_eq!(text, "draft message");
+        assert!(matches!(
+            run(enter, &mut text, true),
+            ChatBarEvent::Submit(ref msg) if msg == "draft message"
+        ));
+        assert!(text.is_empty());
     }
 }

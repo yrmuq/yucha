@@ -48,6 +48,7 @@ pub enum PipEvent {
     Action(Action),
     SetVolume(f64),
     SendChat(String),
+    DisconnectedChat,
     QuickClosed,
     Exit,
 }
@@ -57,8 +58,13 @@ pub struct PipState {
     pub palette: Option<Palette>,
     pub lang: Catalog,
     pub chapters: Vec<Chapter>,
+    pub buffered: Vec<(f64, f64)>,
+    pub is_youtube: bool,
     pub position: f64,
+    pub position_at: Instant,
     pub duration: f64,
+    pub speed: f64,
+    pub buffering: bool,
     pub paused: bool,
     pub muted: bool,
     pub volume: f64,
@@ -82,8 +88,13 @@ impl PipState {
             palette: None,
             lang,
             chapters: Vec::new(),
+            buffered: Vec::new(),
+            is_youtube: false,
             position: 0.,
+            position_at: Instant::now(),
             duration: 0.,
+            speed: 1.,
+            buffering: false,
             paused: true,
             muted: false,
             volume: 100.,
@@ -98,6 +109,23 @@ impl PipState {
             quick_chat: String::new(),
             quick_timer: None,
             events: Vec::new(),
+        }
+    }
+
+    pub fn display_position(&self) -> f64 {
+        let mut pos = self.position;
+        if !self.paused && !self.buffering {
+            let speed = if self.speed.is_finite() && self.speed > 0. {
+                self.speed
+            } else {
+                1.
+            };
+            pos += self.position_at.elapsed().as_secs_f64() * speed;
+        }
+        if self.duration > 0. {
+            pos.clamp(0., self.duration)
+        } else {
+            pos.max(0.)
         }
     }
 
@@ -837,12 +865,9 @@ impl App {
             colors: c,
             alpha: self.motion.bar_alpha,
             media,
-            chapters: self
-                .player
-                .youtube()
-                .map_or(&[], |stream| stream.chapters.as_slice()),
-            position: self.player.position as u32,
-            duration: self.player.duration as u32,
+            chapters: self.player.chapters(),
+            position: self.player.display_position(),
+            duration: self.player.duration,
             paused: self.player.paused,
             muted: self.player.muted || self.player.volume == 0.,
             room: self.panel,
@@ -1153,6 +1178,7 @@ fn render_pip(ui: &mut Ui, shared: &Arc<Mutex<PipState>>) {
                 .sense(Sense::click()),
         );
         let lang = state.lang.clone();
+        let connected = state.connected;
         match crate::sidebar::chat_input_bar(
             &mut area,
             qrect,
@@ -1161,11 +1187,17 @@ fn render_pip(ui: &mut Ui, shared: &Arc<Mutex<PipState>>) {
             &mut state.quick_chat,
             "pip-quick-chat",
             true,
+            connected,
         ) {
             ChatBarEvent::Submit(msg) => {
-                state.quick_open = false;
-                state.quick_timer = None;
-                state.events.push(PipEvent::SendChat(msg));
+                if connected {
+                    state.quick_open = false;
+                    state.quick_timer = None;
+                    state.events.push(PipEvent::SendChat(msg));
+                } else {
+                    state.quick_timer = None;
+                    state.events.push(PipEvent::DisconnectedChat);
+                }
             }
             ChatBarEvent::CloseEmpty => {
                 state.quick_open = false;
@@ -1286,7 +1318,7 @@ fn pip_controls(ui: &mut Ui, c: Palette, state: &mut PipState) -> bool {
         duration,
         chapters: state.chapters.as_slice(),
     };
-    let mut pos = state.position.min(duration);
+    let mut pos = state.display_position().min(duration);
     let mut seek = None;
     if duration > 0.
         && (hit.dragged() || hit.clicked() || hit.drag_stopped())
@@ -1315,11 +1347,25 @@ fn pip_controls(ui: &mut Ui, c: Palette, state: &mut PipState) -> bool {
     let x = track.left() + track.width() * (pos / duration.max(1.)) as f32;
     ui.painter()
         .hline(track.x_range(), y, Stroke::new(4., c.border));
+    if state.is_youtube && duration > 0. {
+        let project = |t: f64| track.left() + track.width() * (t / duration).clamp(0., 1.) as f32;
+        for &(start, end) in &state.buffered {
+            let from = project(start);
+            let to = project(end);
+            if to > from {
+                ui.painter()
+                    .hline(from..=to, y, Stroke::new(4., C::from_gray(154)));
+            }
+        }
+    }
     ui.painter()
         .hline(track.left()..=x, y, Stroke::new(4., c.accent));
-    timeline.paint(ui.painter(), y, c.surface);
+    timeline.paint(ui.painter(), y, 2.0, c.surface);
     ui.painter()
         .circle_filled(pos2(x, y), 4.5 + motion::hot(&hit) * 1.5, c.accent);
+    if !state.paused && duration > 0. {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
     timeline.hint(hit);
     if let Some(pos) = seek {
         state

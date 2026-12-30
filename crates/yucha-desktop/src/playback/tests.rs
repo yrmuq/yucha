@@ -33,6 +33,39 @@ fn files_and_render_bounds() {
 }
 
 #[test]
+fn parses_local_mpv_chapters_and_interpolates_display_position() {
+    let raw = r#"[
+        {"title": " Part 2 ", "time": 90.5},
+        {"title": "Intro", "time": 0.0},
+        {"title": "Duplicate", "time": 90.5},
+        {"title": "Bad", "time": -5.0},
+        {"time": 180.0}
+    ]"#;
+    let chapters = parse_chapters(Some(raw));
+    assert_eq!(chapters.len(), 3);
+    assert_eq!(chapters[0].start_ms, 0);
+    assert_eq!(chapters[0].title, "Intro");
+    assert_eq!(chapters[1].start_ms, 90_500);
+    assert_eq!(chapters[1].title, "Part 2");
+    assert_eq!(chapters[2].start_ms, 180_000);
+    assert_eq!(chapters[2].title, "");
+    assert!(parse_chapters(None).is_empty());
+    assert!(parse_chapters(Some("not json")).is_empty());
+
+    let mut player = Player::with_client(None);
+    player.loaded = true;
+    player.paused = false;
+    player.duration = 100.;
+    player.position = 10.;
+    player.speed = 2.;
+    player.position_at = Instant::now() - Duration::from_millis(500);
+    let pos = player.display_position();
+    assert!((10.9..=12.0).contains(&pos), "unexpected pos {pos}");
+    player.paused = true;
+    assert_eq!(player.display_position(), 10.);
+}
+
+#[test]
 #[ignore = "set YUCHA_TEST_VIDEO to a short local clip with sound and subtitles, requires libmpv"]
 fn playback() {
     let ctx = Context::default();
