@@ -14,7 +14,7 @@ pub(in crate::youtube) fn client_error(error: ClientError, signed: bool) -> Erro
         ClientError::Blocked => Error::Blocked,
         ClientError::InvalidSession => {
             if signed {
-                Error::Verification
+                Error::Cookies
             } else {
                 Error::LoginRequired
             }
@@ -164,6 +164,14 @@ mod tests {
         data["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
         assert_eq!(read(&data).err(), Some(Error::LoginRequired));
         assert_eq!(read_as(&data, true).err(), Some(Error::Verification));
+        assert_eq!(
+            client_error(ClientError::InvalidSession, true),
+            Error::Cookies
+        );
+        assert_eq!(
+            client_error(ClientError::InvalidSession, false),
+            Error::LoginRequired
+        );
         for status in ["UNPLAYABLE", "ERROR", "CONTENT_CHECK_REQUIRED", ""] {
             data["playabilityStatus"]["status"] = json!(status);
             assert!(read(&data).is_err());

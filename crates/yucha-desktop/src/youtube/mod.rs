@@ -966,10 +966,12 @@ async fn open_source<T, F: Future<Output = Result<T, Error>>>(
         .map_err(|error| retry_error(error, signed))
 }
 
-// Keep a known media error when the signed-in format was unreadable.
+// Keep a known media error when the signed-in format was unreadable, and
+// surface sign-in requirements when a saved session is missing or expired.
 fn retry_error(public: Error, signed: Error) -> Error {
     match (public, signed) {
         (Error::TryLater, _) => Error::TryLater,
+        (Error::LoginRequired | Error::MediaDenied, Error::Cookies | Error::Profile) => public,
         (Error::Playback | Error::MediaDenied, Error::Player) => public,
         _ => signed,
     }
@@ -984,11 +986,18 @@ mod tests {
         for error in [Error::MediaDenied, Error::Playback, Error::TryLater] {
             assert_eq!(retry_error(error, Error::Player), error);
         }
+        for stale in [Error::Cookies, Error::Profile] {
+            assert_eq!(
+                retry_error(Error::LoginRequired, stale),
+                Error::LoginRequired
+            );
+            assert_eq!(retry_error(Error::MediaDenied, stale), Error::MediaDenied);
+            assert_eq!(retry_error(Error::Player, stale), stale);
+        }
         assert_eq!(
             retry_error(Error::LoginRequired, Error::Player),
             Error::Player
         );
-        assert_eq!(retry_error(Error::Player, Error::Cookies), Error::Cookies);
         assert_eq!(
             retry_error(Error::MediaDenied, Error::TryLater),
             Error::TryLater

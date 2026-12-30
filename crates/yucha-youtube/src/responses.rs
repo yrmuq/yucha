@@ -17,6 +17,52 @@ pub(crate) enum Playability {
     Invalid,
 }
 
+fn append_text(value: &Value, out: &mut String) {
+    if out.len() >= 1024 {
+        return;
+    }
+    if let Some(s) = value.as_str() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&s.to_ascii_lowercase());
+        return;
+    }
+    if let Some(s) = value.get("simpleText").and_then(Value::as_str) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&s.to_ascii_lowercase());
+    }
+    if let Some(runs) = value.get("runs").and_then(Value::as_array) {
+        for run in runs {
+            if out.len() >= 1024 {
+                break;
+            }
+            if let Some(s) = run.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&s.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn playability_text(ps: &Value) -> String {
+    let mut text = String::new();
+    append_text(&ps["reason"], &mut text);
+    if let Some(messages) = ps["messages"].as_array() {
+        for msg in messages {
+            append_text(msg, &mut text);
+        }
+    }
+    let renderer = &ps["errorScreen"]["playerErrorMessageRenderer"];
+    append_text(&renderer["reason"], &mut text);
+    append_text(&renderer["subreason"], &mut text);
+    text
+}
+
 pub(crate) fn classify_playability(player: &Value) -> Playability {
     let ps = &player["playabilityStatus"];
     let status = ps["status"].as_str().unwrap_or_default();
@@ -31,10 +77,7 @@ pub(crate) fn classify_playability(player: &Value) -> Playability {
     {
         return Playability::AgeGated;
     }
-    let reason = ps["reason"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let reason = playability_text(ps);
     if ["confirm your age", "age-restricted", "inappropriate"]
         .iter()
         .any(|needle| reason.contains(needle))
@@ -47,10 +90,60 @@ pub(crate) fn classify_playability(player: &Value) -> Playability {
         }
         return Playability::LoginRequired;
     }
+    if [
+        "sign in",
+        "login required",
+        "private video",
+        "this video is private",
+        "members-only",
+        "channel's members",
+        "join this channel",
+    ]
+    .iter()
+    .any(|needle| reason.contains(needle))
+    {
+        return Playability::LoginRequired;
+    }
     if status.is_empty() {
         Playability::Invalid
     } else {
         Playability::Unplayable
+    }
+}
+
+pub(crate) fn has_usable_streams(player: &Value) -> bool {
+    let data = &player["streamingData"];
+    if !data.is_object() || expiry::lifetime(data) == Some(0) {
+        return false;
+    }
+    let has_direct = ["formats", "adaptiveFormats"].iter().any(|field| {
+        data[field].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|item| crate::locations::extract(item).is_some())
+        })
+    });
+    if has_direct {
+        return true;
+    }
+    let clock = expiry::Clock::new();
+    [("hlsManifestUrl", false), ("dashManifestUrl", true)]
+        .iter()
+        .any(|&(key, dash)| {
+            data[key]
+                .as_str()
+                .and_then(|s| segments::manifest_url(s, dash))
+                .is_some_and(|url| clock.fresh(&url))
+        })
+}
+
+fn playability_rank(playability: Playability, usable_streams: bool) -> u8 {
+    match playability {
+        Playability::Ok if usable_streams => 5,
+        Playability::LoginRequired | Playability::GatedCommunity => 4,
+        Playability::AgeGated => 3,
+        Playability::LiveOffline => 2,
+        Playability::Unplayable => 1,
+        Playability::Ok | Playability::Invalid => 0,
     }
 }
 
@@ -123,7 +216,7 @@ fn merge_watch(page: &str, id: &str, responses: Vec<Value>) -> Result<Value, Err
             check_video(&response, id)?;
         }
         if let Some(first) = &mut result {
-            supplement(first, response);
+            supplement(first, response, false);
         } else {
             result = Some(response);
         }
@@ -144,9 +237,11 @@ fn append(target: &mut Value, extra: &mut Value, limit: usize) {
     }
 }
 
-pub(crate) fn supplement(player: &mut Value, mut extra: Value) {
-    if classify_playability(player) != Playability::Ok
-        && classify_playability(&extra) == Playability::Ok
+pub(crate) fn supplement(player: &mut Value, mut extra: Value, prefer_extra_streams: bool) {
+    let player_usable = has_usable_streams(player);
+    let extra_usable = has_usable_streams(&extra);
+    if playability_rank(classify_playability(&extra), extra_usable)
+        > playability_rank(classify_playability(player), player_usable)
     {
         player["playabilityStatus"] = extra["playabilityStatus"].take();
     }
@@ -185,6 +280,9 @@ pub(crate) fn supplement(player: &mut Value, mut extra: Value) {
         } else {
             player["captions"] = extra["captions"].take();
         }
+    }
+    if prefer_extra_streams && extra_usable {
+        std::mem::swap(&mut player["streamingData"], &mut extra["streamingData"]);
     }
     let data = &mut player["streamingData"];
     let additional = &mut extra["streamingData"];

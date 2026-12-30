@@ -83,6 +83,7 @@ impl Services {
         form.retry = Some(watch.to_owned());
         form.media_denied = reason == youtube::Error::MediaDenied;
         self.error = None;
+        self.closing = None;
         self.dialog = Some(Dialog::Youtube(Box::new(form)));
         ctx.request_repaint();
         true

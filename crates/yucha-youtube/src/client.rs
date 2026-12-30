@@ -251,15 +251,13 @@ impl Watch {
         })
     }
 
-    fn add(&mut self, profile: ClientProfile, mut response: Value) {
+    fn add(&mut self, profile: ClientProfile, response: Value) {
         if let Some(initial) = self.player.as_mut() {
-            if matches!(profile, ClientProfile::Tv | ClientProfile::TvDowngraded) {
-                std::mem::swap(
-                    &mut initial["streamingData"],
-                    &mut response["streamingData"],
-                );
-            }
-            responses::supplement(initial, response);
+            responses::supplement(
+                initial,
+                response,
+                matches!(profile, ClientProfile::Tv | ClientProfile::TvDowngraded),
+            );
         } else {
             self.player = Some(response);
         }
@@ -858,7 +856,23 @@ impl YoutubeClient {
             }
         }
 
+        let mut saw_sign_in = false;
+        let mut saw_age_gated = false;
+        let note_playability = |player: &Value, sign_in: &mut bool, age_gated: &mut bool| {
+            match responses::classify_playability(player) {
+                Playability::LoginRequired | Playability::GatedCommunity => *sign_in = true,
+                Playability::AgeGated => *age_gated = true,
+                _ => (),
+            }
+        };
+        let note_error = |err: ClientError, sign_in: &mut bool, age_gated: &mut bool| match err {
+            ClientError::LoginRequired | ClientError::Parse(Error::SignIn) => *sign_in = true,
+            ClientError::Parse(Error::AgeRestricted) => *age_gated = true,
+            _ => (),
+        };
+
         if let Some(initial) = &watch.player {
+            note_playability(initial, &mut saw_sign_in, &mut saw_age_gated);
             if responses::is_live_response(initial) {
                 if !signed {
                     enqueue(&mut queue, &mut scheduled, ClientProfile::Android);
@@ -1002,6 +1016,7 @@ impl YoutubeClient {
                         return Err(ClientError::InvalidSession);
                     }
                     Err(err) => {
+                        note_error(err, &mut saw_sign_in, &mut saw_age_gated);
                         last_error = Some(err);
                     }
                 }
@@ -1052,6 +1067,7 @@ impl YoutubeClient {
                     &mut queue,
                     &mut scheduled,
                 );
+                note_playability(&resp, &mut saw_sign_in, &mut saw_age_gated);
                 if !watch.state.config.supplement(&resp) && signed {
                     for h in speculative_js {
                         h.abort();
@@ -1155,6 +1171,7 @@ impl YoutubeClient {
                 Err(err) => {
                     metrics.clients_tried = metrics.clients_tried.saturating_add(1);
                     metrics.api_fetch += t_api.elapsed();
+                    note_error(err, &mut saw_sign_in, &mut saw_age_gated);
                     last_error = Some(err);
                     continue;
                 }
@@ -1168,6 +1185,7 @@ impl YoutubeClient {
                 &mut queue,
                 &mut scheduled,
             );
+            note_playability(&response, &mut saw_sign_in, &mut saw_age_gated);
             if !watch.state.config.supplement(&response) && signed {
                 return Err(ClientError::InvalidSession);
             }
@@ -1191,17 +1209,39 @@ impl YoutubeClient {
             }
         }
 
-        let player = watch
-            .player
-            .ok_or_else(|| last_error.unwrap_or(ClientError::Parse(Error::InvalidData)))?;
+        let fallback_auth_error = || {
+            if saw_sign_in {
+                Some(ClientError::Parse(Error::SignIn))
+            } else if saw_age_gated {
+                Some(ClientError::Parse(Error::AgeRestricted))
+            } else {
+                None
+            }
+        };
+
+        let player = watch.player.ok_or_else(|| {
+            fallback_auth_error()
+                .or(last_error)
+                .unwrap_or(ClientError::Parse(Error::InvalidData))
+        })?;
 
         let info = match self
             .resolve_manifests(id, player, watch.data, &mut metrics)
             .await
         {
             Ok(info) => info,
-            Err(ClientError::Parse(Error::NoDirectStreams)) => {
-                return Err(last_error.unwrap_or(ClientError::Parse(Error::NoDirectStreams)));
+            Err(
+                err @ ClientError::Parse(
+                    Error::NoDirectStreams | Error::Unavailable | Error::InvalidData,
+                ),
+            ) => {
+                if let Some(auth_err) = fallback_auth_error() {
+                    return Err(auth_err);
+                }
+                if err == ClientError::Parse(Error::NoDirectStreams) {
+                    return Err(last_error.unwrap_or(err));
+                }
+                return Err(err);
             }
             Err(err) => return Err(err),
         };
@@ -1510,6 +1550,107 @@ _result.sig = (input) => "sig_" + input;
                 .as_str()
                 .contains("n=s_tvAudioN")
         );
+    }
+
+    #[tokio::test]
+    async fn empty_ok_and_unplayable_fallbacks_never_mask_sign_in_required() {
+        // Watch HTML says OK (with Web formats cleared in guest mode), Stage 1 clients say
+        // LOGIN_REQUIRED, and fallback clients return either ERROR/UNPLAYABLE or OK with
+        // only PO-token-stripped adaptiveFormats. Must surface SignIn, not NoDirectStreams.
+        let watch_ok = json!({
+            "videoDetails": {"videoId": ID, "title": "Bot Checked"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=137",
+                    "itag": 137
+                }]
+            }
+        });
+        let login_req = json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm you’re not a bot"
+            }
+        });
+        let unavail = json!({
+            "playabilityStatus": {"status": "ERROR", "reason": "This video is unavailable"}
+        });
+        let pot_only_ok = json!({
+            "videoDetails": {"videoId": ID, "title": "Bot Checked"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "url": "https://cdn.googlevideo.com/videoplayback?itag=137",
+                    "itag": 137
+                }]
+            }
+        });
+        let watch_html =
+            format!("{GUEST}<script>var ytInitialPlayerResponse = {watch_ok};</script>");
+        let embed_html = r#"<script>ytcfg.set({"LOGGED_IN":false});</script>"#;
+        let (client, _) = mock([
+            watch_html,
+            login_req.to_string(),
+            unavail.to_string(),
+            login_req.to_string(),
+            pot_only_ok.to_string(),
+            pot_only_ok.to_string(),
+            embed_html.to_owned(),
+            unavail.to_string(),
+            pot_only_ok.to_string(),
+        ]);
+        assert_eq!(
+            client.video_for_playback(ID, None).await.unwrap_err(),
+            ClientError::Parse(Error::SignIn)
+        );
+    }
+
+    #[tokio::test]
+    async fn members_only_and_private_unplayable_responses_require_sign_in() {
+        for response in [
+            json!({
+                "playabilityStatus": {
+                    "status": "UNPLAYABLE",
+                    "reason": "Join this channel to get access to members-only content."
+                }
+            }),
+            json!({
+                "playabilityStatus": {
+                    "status": "ERROR",
+                    "errorScreen": {
+                        "playerErrorMessageRenderer": {
+                            "reason": {"simpleText": "Private video"},
+                            "subreason": {"simpleText": "Sign in if you've been granted access to this video"}
+                        }
+                    }
+                }
+            }),
+        ] {
+            let watch_html =
+                format!("{GUEST}<script>var ytInitialPlayerResponse = {response};</script>");
+            let embed_html = r#"<script>ytcfg.set({"LOGGED_IN":false});</script>"#;
+            let unavail = json!({"playabilityStatus": {"status": "UNPLAYABLE"}});
+            let (client, _) = mock([
+                watch_html,
+                unavail.to_string(),
+                unavail.to_string(),
+                unavail.to_string(),
+                unavail.to_string(),
+                unavail.to_string(),
+                embed_html.to_owned(),
+                unavail.to_string(),
+                unavail.to_string(),
+            ]);
+            assert_eq!(
+                client.video_for_playback(ID, None).await.unwrap_err(),
+                ClientError::Parse(Error::SignIn)
+            );
+        }
     }
 
     #[test]
