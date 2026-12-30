@@ -13,11 +13,6 @@
 
 ---
 
-> [!WARNING]
-> yucha bundles `libmpv`. Redistribution must retain the applicable license and attribution notices and provide corresponding source where required by the GPL. See the [third-party notices](NOTICE).
-
----
-
 yucha is a Linux media player for watching local files and YouTube together. Its Rust client speaks the Syncplay protocol. The egui window combines video, playback controls, the playlist, and room chat.
 
 <table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
