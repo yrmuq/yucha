@@ -280,6 +280,10 @@ impl Player {
         self.client.is_some()
     }
 
+    pub fn is_opengl(&self) -> bool {
+        self.client.as_ref().is_some_and(Client::is_opengl)
+    }
+
     pub fn youtube_source(&self) -> Option<&Stream> {
         self.stream.as_ref()
     }

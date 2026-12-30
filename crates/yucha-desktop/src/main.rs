@@ -259,6 +259,16 @@ impl App {
         if app.store.data().connection.configured() {
             app.connect();
         }
+        app.diagnostics.record(
+            if app.player.is_opengl() {
+                "player OpenGL"
+            } else if app.player.available() {
+                "player software"
+            } else {
+                "player unavailable"
+            },
+            None,
+        );
         app.diagnostics.youtube(app.video.resolver.trace());
         app.add_files(files);
         app

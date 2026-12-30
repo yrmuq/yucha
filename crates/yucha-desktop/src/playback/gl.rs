@@ -240,6 +240,12 @@ impl GlState {
                 }
                 gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
                 gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                let version = gl.version();
+                if version.major > 3
+                    || (version.major == 3 && (version.is_embedded || version.minor >= 3))
+                {
+                    gl.bind_sampler(0, None);
+                }
             }
             // Restore egui's target framebuffer and draw the cached GPU texture with rounded corners.
             gl.bind_framebuffer(glow::FRAMEBUFFER, intermediate_fbo);

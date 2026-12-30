@@ -179,6 +179,17 @@ impl Client {
         gl: &Arc<glow::Context>,
         get_proc_address: GetProcAddress,
     ) -> Result<Self, Error> {
+        match Self::try_open_gl(ctx, gl, get_proc_address) {
+            Ok(client) => Ok(client),
+            Err(err) => Self::open(ctx).or(Err(err)),
+        }
+    }
+
+    fn try_open_gl(
+        ctx: &egui::Context,
+        gl: &Arc<glow::Context>,
+        get_proc_address: GetProcAddress,
+    ) -> Result<Self, Error> {
         let api = API.as_ref().map_err(|&e| e)?;
         let handle = create_handle(api)?;
         let wakeup = Box::new(GlWakeup {
@@ -200,12 +211,27 @@ impl Client {
             },
         };
         client.init_common(true)?;
-        if let Err(err) = client.init_opengl(gl, get_proc_address) {
-            // Fall back to software rendering if OpenGL render context fails to initialize.
-            drop(client);
-            return Self::open(ctx).or(Err(err));
-        }
+        client.init_opengl(gl, get_proc_address)?;
         Ok(client)
+    }
+
+    #[cfg(test)]
+    pub fn check_init_options(opengl: bool) -> Result<(), Error> {
+        let api = API.as_ref().map_err(|&e| e)?;
+        let handle = create_handle(api)?;
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let client = Self {
+            api,
+            handle,
+            backend: Backend::Software {
+                size: [0; 2],
+                surface: Arc::default(),
+                notify: Box::new(tx),
+                worker: None,
+                pip_active: Arc::new(AtomicBool::new(false)),
+            },
+        };
+        client.init_common(opengl)
     }
 
     fn init_common(&self, opengl: bool) -> Result<(), Error> {
@@ -219,8 +245,8 @@ impl Client {
             // Network overrides apply only to an explicit YouTube load.
             ("stream-lavf-o", "http_proxy="),
             ("vo", "libmpv"),
-            // OpenGL rotates on GPU; software output rotates in the filter chain.
-            ("video-rotate", if opengl { "auto" } else { "no" }),
+            // OpenGL honors metadata rotation ("0"); software rotates in the filter chain ("no").
+            ("video-rotate", if opengl { "0" } else { "no" }),
             ("cache-pause-initial", "no"),
             ("cache-pause-wait", "0.5"),
             ("cache", "auto"),

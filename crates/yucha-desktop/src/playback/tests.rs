@@ -68,6 +68,8 @@ fn parses_local_mpv_chapters_and_interpolates_display_position() {
 #[test]
 #[ignore = "set YUCHA_TEST_VIDEO to a short local clip with sound and subtitles, requires libmpv"]
 fn playback() {
+    Client::check_init_options(true).expect("OpenGL mpv init options must be valid");
+    Client::check_init_options(false).expect("software mpv init options must be valid");
     let ctx = Context::default();
     let mut player = Player::new(&ctx);
     assert!(player.available());
