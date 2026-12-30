@@ -3,13 +3,16 @@
 
 //! One embedded player shared by the main window and picture-in-picture.
 
+mod gl;
 mod mpv;
 
 use crate::youtube::{CaptionFile, Stream};
-use egui::{Context, TextureHandle, TextureOptions, Vec2};
-use mpv::{Change, Client};
+use eframe::{egui_glow, glow};
+use egui::{Context, Rect, TextureHandle, TextureOptions, Ui, Vec2};
+use mpv::{Change, Client, GetProcAddress};
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use yucha_core::{config::Appearance, player::Action};
@@ -74,6 +77,7 @@ pub struct Player {
     buffering: Buffering,
     buffered: Vec<(f64, f64)>,
     texture: Option<TextureHandle>,
+    keep_gl_frame: bool,
     ended: bool,
     rotation: i32,
     aspect: Option<f32>,
@@ -216,6 +220,30 @@ impl Player {
         Self::with_client(Client::open(ctx).ok())
     }
 
+    pub fn new_gl(
+        ctx: &Context,
+        gl: Option<&Arc<glow::Context>>,
+        get_proc_address: Option<GetProcAddress>,
+    ) -> Self {
+        let client = match (gl, get_proc_address) {
+            (Some(gl), Some(gpa)) => Client::open_gl(ctx, gl, gpa).ok(),
+            _ => Client::open(ctx).ok(),
+        };
+        Self::with_client(client)
+    }
+
+    pub fn shutdown_gl(&mut self, gl: Option<&glow::Context>) {
+        if let Some(client) = &mut self.client {
+            client.shutdown_gl(gl);
+        }
+    }
+
+    pub fn set_pip_active(&self, active: bool) {
+        if let Some(client) = &self.client {
+            client.set_pip_active(active);
+        }
+    }
+
     fn with_client(client: Option<Client>) -> Self {
         Self {
             client,
@@ -225,6 +253,7 @@ impl Player {
             buffering: Buffering::default(),
             buffered: Vec::new(),
             texture: None,
+            keep_gl_frame: false,
             rotation: 0,
             aspect: None,
             loaded: false,
@@ -263,6 +292,49 @@ impl Player {
         self.texture.as_ref()
     }
 
+    pub fn has_frame(&self) -> bool {
+        if let Some(gl) = self.client.as_ref().and_then(Client::gl_state) {
+            gl.lock().is_ok_and(|s| s.has_frame())
+        } else {
+            self.texture.is_some()
+        }
+    }
+
+    pub fn paint(&self, ui: &Ui, destination: Rect, radius: u8) -> bool {
+        if let Some(gl) = self.client.as_ref().and_then(Client::gl_state) {
+            if !self.loaded && !self.keep_gl_frame {
+                return false;
+            }
+            let callback = egui::PaintCallback {
+                rect: destination,
+                callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                    if let Ok(mut state) = gl.lock() {
+                        state.paint(painter.gl(), info, painter.intermediate_fbo(), radius);
+                    }
+                })),
+            };
+            ui.painter()
+                .with_clip_rect(destination)
+                .add(egui::Shape::Callback(callback));
+            return true;
+        }
+        if let Some(texture) = self.frame() {
+            crate::corners::video(ui, texture.id(), destination);
+            return true;
+        }
+        false
+    }
+
+    pub fn paint_target(&self) -> Option<VideoTarget> {
+        if let Some(gl) = self.client.as_ref().and_then(Client::gl_state) {
+            (self.loaded || self.keep_gl_frame).then_some(VideoTarget(VideoTargetInner::OpenGl(gl)))
+        } else {
+            self.texture
+                .as_ref()
+                .map(|t| VideoTarget(VideoTargetInner::Texture(t.id(), t.resolution_vec2())))
+        }
+    }
+
     pub fn poll(&mut self, ctx: &Context, size: Vec2) -> Vec<Event> {
         let mut events = Vec::new();
         let Some(client) = &mut self.client else {
@@ -274,6 +346,7 @@ impl Player {
             match change {
                 Change::Loaded => {
                     self.loaded = true;
+                    self.keep_gl_frame = false;
                     self.video_failed = false;
                     self.ended = false;
                     read_tracks = true;
@@ -281,8 +354,9 @@ impl Player {
                     let rotation = (number(client, "current-tracks/video/demux-rotation", 0.)
                         as i32)
                         .rem_euclid(360);
-                    if rotation != self.rotation
-                        && client.set("vf", rotation_filter(rotation)).is_ok()
+                    if client.is_opengl()
+                        || (rotation != self.rotation
+                            && client.set("vf", rotation_filter(rotation)).is_ok())
                     {
                         self.rotation = rotation;
                     }
@@ -402,14 +476,16 @@ impl Player {
             "access-references=yes"
         };
         client.command(&["loadfile", stream.source(), "replace", "-1", options])?;
-        // A quality or audio change reopens this video at exactly the current position.
-        let frame = if same_video && position == self.position {
+        let keep_frame = same_video && position == self.position;
+        let frame = if keep_frame {
             self.texture.take()
         } else {
             None
         };
-        self.clear();
+        let aspect = if keep_frame { self.aspect } else { None };
+        self.clear_with(keep_frame);
         self.texture = frame;
+        self.aspect = aspect;
         self.stream = Some(stream.clone());
         self.position = position;
         self.duration = duration;
@@ -418,12 +494,23 @@ impl Player {
     }
 
     fn clear(&mut self) {
+        self.clear_with(false);
+    }
+
+    fn clear_with(&mut self, keep_gl: bool) {
         self.stream = None;
         self.video_failed = false;
         self.buffered.clear();
         self.next_cache_poll = Instant::now();
         self.buffering = Buffering::default();
         self.loaded = false;
+        self.keep_gl_frame = keep_gl;
+        if !keep_gl
+            && let Some(gl) = self.client.as_ref().and_then(Client::gl_state)
+            && let Ok(mut state) = gl.lock()
+        {
+            state.clear_frame();
+        }
         self.aspect = None;
         self.ended = false;
         self.texture = None;
@@ -455,7 +542,6 @@ impl Player {
                 self.clear();
                 self.paused = true;
             }
-            Action::TogglePause if self.ended => return self.apply(&Action::Restart),
             Action::TogglePause => return self.apply(&Action::SetPaused(!self.paused)),
             Action::SetPaused(paused) => {
                 client.set("pause", switch(*paused))?;
@@ -559,6 +645,44 @@ fn number(client: &Client, key: &str, fallback: f64) -> f64 {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(fallback)
+}
+
+#[derive(Clone)]
+pub struct VideoTarget(VideoTargetInner);
+
+#[derive(Clone)]
+enum VideoTargetInner {
+    OpenGl(Arc<std::sync::Mutex<gl::GlState>>),
+    Texture(egui::TextureId, Vec2),
+}
+
+impl VideoTarget {
+    pub fn paint_fitted(&self, ui: &Ui, destination: Rect, radius: u8) {
+        match &self.0 {
+            VideoTargetInner::OpenGl(gl) => {
+                let gl = gl.clone();
+                let callback = egui::PaintCallback {
+                    rect: destination,
+                    callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                        if let Ok(mut state) = gl.lock() {
+                            state.paint(painter.gl(), info, painter.intermediate_fbo(), radius);
+                        }
+                    })),
+                };
+                ui.painter()
+                    .with_clip_rect(destination)
+                    .add(egui::Shape::Callback(callback));
+            }
+            VideoTargetInner::Texture(id, size) => {
+                let k = (destination.width() / size.x).min(destination.height() / size.y);
+                crate::corners::video(
+                    ui,
+                    *id,
+                    Rect::from_center_size(destination.center(), *size * k),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

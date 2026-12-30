@@ -420,3 +420,66 @@ fn material_source_and_brightness_remain_independent_until_saved() {
         "/tmp/фон.png"
     );
 }
+
+#[test]
+fn five_clicks_on_about_logo_toggle_dev_tab() {
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    let tex = ctx.load_texture(
+        "test-logo",
+        egui::ColorImage::filled([32, 32], Color32::WHITE),
+        Default::default(),
+    );
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("about-logo"), tex.id()));
+    let mut dialog = Dialog::default();
+    dialog.open(&Settings::default(), false);
+    frame(&mut dialog, &ctx, vec![]);
+    click(&mut dialog, &ctx, "О программе");
+    settle(&mut dialog, &ctx);
+    let (screen, _) = frame(&mut dialog, &ctx, vec![]);
+    let logo_pos = screen
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill_texture_id() == tex.id() => Some(r.rect.center()),
+            Shape::Mesh(m) if m.texture_id == tex.id() => Some(m.calc_bounds().center()),
+            _ => None,
+        })
+        .expect("About logo");
+    let click_logo = |dialog: &mut Dialog| {
+        let button = |pressed| Event::PointerButton {
+            pos: logo_pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(
+            dialog,
+            &ctx,
+            vec![Event::PointerMoved(logo_pos), button(true)],
+        );
+        frame(dialog, &ctx, vec![button(false)]).1
+    };
+    for _ in 0..4 {
+        assert!(click_logo(&mut dialog).is_none());
+        assert!(!dialog.draft().unwrap().appearance.dev_tab);
+    }
+    assert!(matches!(
+        click_logo(&mut dialog),
+        Some(DialogAction::DevTab(true))
+    ));
+    assert!(dialog.draft().unwrap().appearance.dev_tab);
+    assert_eq!(dialog.tab, Tab::Dev);
+
+    click(&mut dialog, &ctx, "О программе");
+    settle(&mut dialog, &ctx);
+    for _ in 0..4 {
+        assert!(click_logo(&mut dialog).is_none());
+    }
+    assert!(matches!(
+        click_logo(&mut dialog),
+        Some(DialogAction::DevTab(false))
+    ));
+    assert!(!dialog.draft().unwrap().appearance.dev_tab);
+    assert_eq!(dialog.tab, Tab::About);
+}

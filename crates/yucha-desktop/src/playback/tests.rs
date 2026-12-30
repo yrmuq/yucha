@@ -205,7 +205,7 @@ fn online() {
         }
         let start = Instant::now();
         resolver
-            .request(&url, quality, None, None, None, crate::youtube::Mode::Play)
+            .request(&url, quality, None, None, crate::youtube::Mode::Play)
             .unwrap();
         let wait_for_stream = |resolver: &mut crate::youtube::Resolver| loop {
             if let Some(result) = resolver.poll() {
@@ -256,7 +256,7 @@ fn online() {
                     stream.failure()
                 );
                 resolver
-                    .request(&url, stream.height, language, None, None, stream.recovery())
+                    .request(&url, stream.height, language, None, stream.recovery())
                     .unwrap();
                 stream = wait_for_stream(&mut resolver);
                 player

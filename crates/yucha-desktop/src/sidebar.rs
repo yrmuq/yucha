@@ -12,11 +12,93 @@ use egui::{
     Align2, CursorIcon, FontId, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2,
     vec2,
 };
+use std::time::{Duration, Instant};
 use syncplay_client::Command;
+use yucha_core::i18n::Catalog;
 
 pub const MIN_WIDTH: f32 = 240.;
+const QUICK_IDLE: Duration = Duration::from_secs(5);
 const MEDIUM: &str = "Yucha medium";
 const BOLD: &str = "Yucha semibold";
+
+pub enum ChatBarEvent {
+    None,
+    Submit(String),
+    CloseEmpty,
+}
+
+fn format_megabytes(size: u64) -> String {
+    if size == 0 {
+        return String::new();
+    }
+    let mb = (size as f64 / 1_048_576.0).round() as u64;
+    if mb == 0 {
+        "< 1 MB".to_owned()
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+pub fn chat_input_bar(
+    ui: &mut Ui,
+    r: Rect,
+    c: Palette,
+    lang: &Catalog,
+    value: &mut String,
+    id_salt: &'static str,
+    quick: bool,
+) -> ChatBarEvent {
+    ui.painter().rect(
+        r,
+        11,
+        c.raised,
+        Stroke::new(1., if quick { c.accent } else { c.border }),
+        StrokeKind::Inside,
+    );
+    let text_rect = Rect::from_min_max(r.min + vec2(11., 6.), r.max - vec2(42., 6.));
+    let response = ui.put(
+        text_rect,
+        egui::TextEdit::singleline(value)
+            .font(medium(14.))
+            .id_salt(id_salt)
+            .min_size(text_rect.size())
+            .align(Align2::LEFT_CENTER)
+            .char_limit(500)
+            .hint_text(egui::RichText::new(lang.tr(4)).font(medium(14.)))
+            .frame(egui::Frame::NONE),
+    );
+    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if quick {
+        response.request_focus();
+    }
+    let clicked = tool(
+        ui,
+        c,
+        r.right_center() - vec2(21., 0.),
+        "send",
+        &lang.tr(9118),
+    )
+    .clicked();
+    if !(clicked || enter) {
+        return ChatBarEvent::None;
+    }
+    let trimmed = value.trim().to_owned();
+    value.clear();
+    if quick {
+        response.surrender_focus();
+    } else {
+        response.request_focus();
+    }
+    if trimmed.is_empty() {
+        if quick {
+            ChatBarEvent::CloseEmpty
+        } else {
+            ChatBarEvent::None
+        }
+    } else {
+        ChatBarEvent::Submit(trimmed)
+    }
+}
 
 pub fn install_fonts(ctx: &egui::Context) {
     use fontique::{Attributes, Collection, FontWeight, GenericFamily, QueryFamily, SourceCache};
@@ -126,7 +208,8 @@ impl App {
             .draft()
             .unwrap_or_else(|| self.store.data())
             .appearance;
-        let left = a.main_panel == "left";
+        let home_left = a.main_panel == "left";
+        let left = home_left;
         let limit = welcome.map_or_else(
             || (free.width() * 0.49).clamp(266., 900.),
             |center| (center.left() - free.left()).clamp(MIN_WIDTH, 900.),
@@ -138,7 +221,14 @@ impl App {
             self.panel_width
         }
         .clamp(minimum, limit);
-        let h = free.height().clamp(152., 728.);
+        let min_h = 220f32.min(free.height());
+        let max_h = free.height().max(min_h);
+        let h = if self.dialog.draft().is_some() {
+            f32::from(a.panel_height)
+        } else {
+            self.panel_height
+        }
+        .clamp(min_h, max_h);
         let default_pos = pos2(
             if left { free.left() } else { free.right() - w },
             free.center().y - h * 0.5,
@@ -214,10 +304,46 @@ impl App {
                 self.session.warn(&self.lang, 9105);
             }
         }
+        let bottom_grip = Rect::from_center_size(
+            pos2(r.center().x, r.bottom()),
+            vec2((r.width() - 36.).max(24.), 12.),
+        );
+        ui.interact(
+            bottom_grip,
+            ui.scope_id().with("resize-h-bg"),
+            Sense::click(),
+        );
+        let drag_h = ui
+            .interact(bottom_grip, ui.scope_id().with("resize-h"), Sense::drag())
+            .on_hover_cursor(CursorIcon::ResizeVertical);
+        let hot_h = motion::hot(&drag_h);
+        ui.painter().hline(
+            bottom_grip.x_range(),
+            r.bottom(),
+            Stroke::new(2., c.accent.gamma_multiply(hot_h)),
+        );
+        if drag_h.dragged()
+            && let Some(p) = drag_h.interact_pointer_pos()
+        {
+            self.panel_height = if self.motion.panel_pos.is_some() {
+                p.y - r.top()
+            } else {
+                2. * (p.y - free.center().y)
+            }
+            .clamp(min_h, max_h);
+        }
+        if drag_h.drag_stopped() {
+            let mut data = self.store.data().clone();
+            data.appearance.panel_height = self.panel_height.round() as u16;
+            if self.store.save(&data).is_err() {
+                self.session.warn(&self.lang, 9105);
+            }
+        }
         let inner = r.shrink2(vec2(18., if h < 300. { 10. } else { 18. }));
         let y = inner.top();
         let x = inner.left();
         let end = inner.right();
+        let moved = self.motion.panel_pos.is_some();
         let room = if self.session.connected {
             self.session.room.clone()
         } else if !self.store.data().connection.room.is_empty() {
@@ -225,7 +351,10 @@ impl App {
         } else {
             self.lang.tr(16).into_owned()
         };
-        let label = Rect::from_min_max(pos2(x, y), pos2(end - 40., y + 48.));
+        let label = Rect::from_min_max(
+            pos2(x, y),
+            pos2(end - if moved { 78. } else { 40. }, y + 48.),
+        );
         let width = ui
             .painter()
             .layout_no_wrap(room.clone(), medium(font + 5.), c.text)
@@ -305,6 +434,24 @@ impl App {
             action.on_hover_text(crate::chrome::hint_text(&self.lang.tr(16)));
         }
         let linked = self.session.connected || self.session.connecting;
+        if moved {
+            let home_icon = if home_left {
+                "arrow-left"
+            } else {
+                "arrow-right"
+            };
+            if tool(
+                ui,
+                c,
+                pos2(end - 54., y + 22.),
+                home_icon,
+                &self.lang.tr(114),
+            )
+            .clicked()
+            {
+                self.motion.panel_pos = None;
+            }
+        }
         if tool(
             ui,
             c,
@@ -359,7 +506,7 @@ impl App {
             let h = if compact {
                 inner.bottom() - top
             } else {
-                (self.session.users.len().max(1) as f32 * 42. + 6.).min(list_limit)
+                (self.session.users.len().max(1) as f32 * 48. + 6.).min(list_limit)
             };
             self.people(
                 ui,
@@ -444,7 +591,7 @@ impl App {
             );
         }
         if self.session.connected {
-            self.write_message(ui, input, c, false);
+            self.write_message(ui, input, c);
         } else if ui
             .put(
                 input,
@@ -478,6 +625,24 @@ impl App {
         let mut list = ui.new_child(UiBuilder::new().id_salt("people").max_rect(r.shrink(3.)));
         list.set_clip_rect(r);
         let mut command = None;
+        let can_scroll_y = self.session.users.len() as f32 * 48. > r.height();
+        let wheel_delta = ui.ctx().input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::MouseWheel { unit, delta, .. } => {
+                        let scale = match unit {
+                            egui::MouseWheelUnit::Point => 1.,
+                            egui::MouseWheelUnit::Line => 28.,
+                            egui::MouseWheelUnit::Page => 96.,
+                        };
+                        Some(*delta * scale)
+                    }
+                    _ => None,
+                })
+                .fold(egui::Vec2::ZERO, |acc, d| acc + d)
+        });
+        let hover_pos = ui.ctx().pointer_hover_pos();
         ScrollArea::vertical()
             .min_scrolled_height(0.)
             .show(&mut list, |ui| {
@@ -486,8 +651,8 @@ impl App {
                     let me = u.username == self.session.name;
                     let nudge = !me && self.session.nudge && u.features["yuchaNudge"] == true;
                     // Inert rows still consume the click so it cannot dismiss the sidebar.
-                    let (r, b) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
+                    let (row, b) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
                     if b.clicked() {
                         if me {
                             command = Some(Command::ToggleReady);
@@ -495,14 +660,8 @@ impl App {
                             command = Some(Command::Nudge(u.username.clone()));
                         }
                     }
-                    if me || nudge {
-                        let b = b.on_hover_cursor(CursorIcon::PointingHand);
-                        if nudge {
-                            b.on_hover_text(crate::chrome::hint_text(&self.lang.tr(9500)));
-                        }
-                    }
                     let color = person(c, &u.username, &self.session.name);
-                    let center = r.left_center() + vec2(22., 0.);
+                    let center = row.left_center() + vec2(22., 0.);
                     ui.painter()
                         .circle_filled(center, 14., color.gamma_multiply(0.18));
                     ui.painter().text(
@@ -512,30 +671,113 @@ impl App {
                         medium(font - 2.),
                         color,
                     );
-                    let mut name = r;
-                    name.min.x += 44.;
-                    name.max.x -= 108.;
-                    text(ui, name, &u.username, font, c.text);
                     let ready = u.ready == Some(true);
-                    let status = if u.file.is_none() {
-                        self.lang.tr(9117).into_owned()
-                    } else if let Some(video) = u.file.as_ref().and_then(|f| f.youtube.as_ref()) {
-                        format!("{}p", video.height)
+                    let meta = if let Some(file) = &u.file {
+                        if let Some(video) = &file.youtube {
+                            if video.height > 0 {
+                                format!("{}p", video.height)
+                            } else {
+                                "YouTube".to_owned()
+                            }
+                        } else if file.size > 0 {
+                            format_megabytes(file.size)
+                        } else {
+                            self.lang.tr(if ready { 87 } else { 88 }).into_owned()
+                        }
                     } else {
                         self.lang.tr(if ready { 87 } else { 88 }).into_owned()
                     };
+                    let meta_galley =
+                        ui.painter()
+                            .layout_no_wrap(meta.clone(), medium(font - 2.5), c.muted);
+                    let meta_w = meta_galley.size().x.ceil();
+                    let top_row = Rect::from_min_max(
+                        pos2(row.left() + 44., row.top() + 5.),
+                        pos2(
+                            (row.right() - 38. - meta_w - 6.).max(row.left() + 64.),
+                            row.top() + 24.,
+                        ),
+                    );
+                    text(ui, top_row, &u.username, font - 0.5, c.text);
                     ui.painter().text(
-                        r.right_center() - vec2(35., 0.),
+                        pos2(row.right() - 34., top_row.center().y),
                         Align2::RIGHT_CENTER,
-                        status,
-                        medium(font - 2.),
+                        meta,
+                        medium(font - 2.5),
                         c.muted,
                     );
                     ui.painter().circle_filled(
-                        r.right_center() - vec2(16., 0.),
+                        pos2(row.right() - 16., row.center().y),
                         4.5,
                         ready_color(ready, c.dark),
                     );
+                    let file_rect = Rect::from_min_max(
+                        pos2(row.left() + 44., row.top() + 25.),
+                        pos2(row.right() - 30., row.bottom() - 4.),
+                    );
+                    let file_label = u.file.as_ref().map(|f| {
+                        f.youtube
+                            .as_ref()
+                            .map(|yt| yt.title.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(f.name.as_str())
+                    });
+                    let mut show_file_tooltip = false;
+                    if let Some(title) = file_label.filter(|s| !s.is_empty()) {
+                        let file_font = medium((font - 2.5).max(10.));
+                        let full =
+                            ui.painter()
+                                .layout_no_wrap(title.to_owned(), file_font, c.muted);
+                        let overflow = (full.size().x - file_rect.width()).max(0.);
+                        let scroll_id = ui.scope_id().with(("user-file-scroll", &u.username));
+                        let mut offset = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(scroll_id))
+                            .unwrap_or(0.)
+                            .clamp(0., overflow);
+                        let over_file = hover_pos.is_some_and(|p| file_rect.contains(p));
+                        if overflow > 0. && over_file {
+                            show_file_tooltip = true;
+                            let step = if wheel_delta.x != 0. {
+                                -wheel_delta.x
+                            } else if !can_scroll_y && wheel_delta.y != 0. {
+                                -wheel_delta.y
+                            } else {
+                                0.
+                            };
+                            if step != 0. {
+                                offset = (offset + step).clamp(0., overflow);
+                            }
+                        } else if overflow == 0. {
+                            offset = 0.;
+                        }
+                        ui.ctx().data_mut(|d| d.insert_temp(scroll_id, offset));
+                        let start = pos2(
+                            file_rect.left() - offset,
+                            crate::chrome::line_top(&full, file_rect.center().y),
+                        );
+                        ui.painter()
+                            .with_clip_rect(file_rect.intersect(ui.clip_rect()))
+                            .galley(start, full, c.muted);
+                    } else {
+                        text(
+                            ui,
+                            file_rect,
+                            &self.lang.tr(9117),
+                            (font - 2.5).max(10.),
+                            c.muted,
+                        );
+                    }
+                    let b = if me || nudge {
+                        b.on_hover_cursor(CursorIcon::PointingHand)
+                    } else {
+                        b
+                    };
+                    if show_file_tooltip && let Some(title) = file_label {
+                        b.on_hover_text(crate::chrome::hint_text(title));
+                    } else if nudge {
+                        b.on_hover_text(crate::chrome::hint_text(&self.lang.tr(9500)));
+                    }
                 }
             });
         if let Some(command) = command {
@@ -563,95 +805,108 @@ impl App {
             .ctx()
             .pointer_interact_pos()
             .filter(|pos| r.contains(*pos));
-        ScrollArea::vertical().min_scrolled_height(0.).show_rows(
-            &mut list,
-            32.,
-            self.queue.entries().len(),
-            |ui, range| {
-                for index in range {
-                    let entry = &self.queue.entries()[index];
-                    let selected = self.queue.current() == Some(entry);
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
-                    let (body, remove) = row.split_left_right_at_x(row.right() - 30.);
-                    let item = ui
-                        .interact(
-                            body,
-                            ui.scope_id().with(("file", index)),
-                            Sense::click_and_drag(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if item.drag_started() {
-                        self.motion.drag_from = Some(index);
-                    }
-                    if item.dragged() {
-                        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-                    }
-                    let alpha = if selected {
-                        0.15
-                    } else {
-                        motion::hot(&item) * 0.1
-                    };
-                    ui.painter()
-                        .rect_filled(row, 8, c.accent.gamma_multiply(alpha));
-                    if self.motion.drag_from.is_some()
-                        && let Some(drop) = drop_point
-                        && row.expand2(vec2(0., 2.)).contains(drop)
-                    {
-                        let after = drop.y > row.center().y;
-                        slot = Some(index + usize::from(after));
-                        ui.painter().hline(
-                            row.x_range(),
-                            if after { row.bottom() } else { row.top() },
-                            Stroke::new(2., c.accent),
-                        );
-                    }
-                    if selected {
-                        icons::paint(
-                            ui.painter(),
-                            "wave",
-                            body.left_center() + vec2(16., 0.),
-                            17.,
-                            c.accent,
-                        );
-                    } else {
-                        ui.painter().text(
-                            body.left_center() + vec2(16., 0.),
-                            Align2::CENTER_CENTER,
-                            format!("{:02}", index + 1),
-                            medium(13.),
-                            c.muted,
-                        );
-                    }
-                    text(
-                        ui,
-                        Rect::from_min_max(body.min + vec2(32., 0.), body.max),
-                        &entry.name,
-                        font,
-                        if selected { c.accent_text() } else { c.text },
+        let current_path = self.queue.current().map(|e| e.path.as_str());
+        let current_index = self
+            .queue
+            .current()
+            .and_then(|cur| self.queue.entries().iter().position(|e| e == cur));
+        let jump = if self.motion.last_playlist_current.as_deref() != current_path {
+            self.motion.last_playlist_current = current_path.map(str::to_owned);
+            current_index.map(|i| {
+                let pitch = 32. + list.spacing().item_spacing.y;
+                ((i as f32 + 0.5) * pitch - r.shrink(4.).height() * 0.5).max(0.)
+            })
+        } else {
+            None
+        };
+        let mut scroll = ScrollArea::vertical().min_scrolled_height(0.);
+        if let Some(offset) = jump {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show_rows(&mut list, 32., self.queue.entries().len(), |ui, range| {
+            for index in range {
+                let entry = &self.queue.entries()[index];
+                let selected = self.queue.current() == Some(entry);
+                let (row, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+                let (body, remove) = row.split_left_right_at_x(row.right() - 30.);
+                let item = ui
+                    .interact(
+                        body,
+                        ui.scope_id().with(("file", index)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if item.drag_started() {
+                    self.motion.drag_from = Some(index);
+                }
+                if item.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                }
+                let alpha = if selected {
+                    0.15
+                } else {
+                    motion::hot(&item) * 0.1
+                };
+                ui.painter()
+                    .rect_filled(row, 8, c.accent.gamma_multiply(alpha));
+                if self.motion.drag_from.is_some()
+                    && let Some(drop) = drop_point
+                    && row.expand2(vec2(0., 2.)).contains(drop)
+                {
+                    let after = drop.y > row.center().y;
+                    slot = Some(index + usize::from(after));
+                    ui.painter().hline(
+                        row.x_range(),
+                        if after { row.bottom() } else { row.top() },
+                        Stroke::new(2., c.accent),
                     );
-                    let x = ui
-                        .interact(
-                            remove,
-                            ui.scope_id().with(("remove", index)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(crate::chrome::hint_text(&self.lang.tr(9128)));
+                }
+                if selected {
                     icons::paint(
                         ui.painter(),
-                        "x",
-                        remove.center(),
-                        15.,
-                        if x.hovered() { c.accent } else { c.muted },
+                        "wave",
+                        body.left_center() + vec2(16., 0.),
+                        17.,
+                        c.accent,
                     );
-                    if item.clicked() || item.secondary_clicked() || x.clicked() {
-                        choice = Some((index, x.clicked() || item.secondary_clicked()));
-                    }
-                    crate::chrome::hint(item, &entry.name);
+                } else {
+                    ui.painter().text(
+                        body.left_center() + vec2(16., 0.),
+                        Align2::CENTER_CENTER,
+                        format!("{:02}", index + 1),
+                        medium(13.),
+                        c.muted,
+                    );
                 }
-            },
-        );
+                text(
+                    ui,
+                    Rect::from_min_max(body.min + vec2(32., 0.), body.max),
+                    &entry.name,
+                    font,
+                    if selected { c.accent_text() } else { c.text },
+                );
+                let x = ui
+                    .interact(
+                        remove,
+                        ui.scope_id().with(("remove", index)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(crate::chrome::hint_text(&self.lang.tr(9128)));
+                icons::paint(
+                    ui.painter(),
+                    "x",
+                    remove.center(),
+                    15.,
+                    if x.hovered() { c.accent } else { c.muted },
+                );
+                if item.clicked() || item.secondary_clicked() || x.clicked() {
+                    choice = Some((index, x.clicked() || item.secondary_clicked()));
+                }
+                crate::chrome::hint(item, &entry.name);
+            }
+        });
         if ui.input(|i| i.pointer.primary_released())
             && let Some(src) = self.motion.drag_from.take()
             && let Some(dest) = slot
@@ -679,53 +934,50 @@ impl App {
                 .max_rect(r)
                 .sense(Sense::click()),
         );
-        self.write_message(&mut area, r, c, true);
-    }
-    fn write_message(&mut self, ui: &mut Ui, r: Rect, c: Palette, quick: bool) {
-        ui.painter().rect(
+        match chat_input_bar(
+            &mut area,
             r,
-            11,
-            c.raised,
-            Stroke::new(1., if quick { c.accent } else { c.border }),
-            StrokeKind::Inside,
-        );
-        let text = Rect::from_min_max(r.min + vec2(11., 6.), r.max - vec2(42., 6.));
-        let response = ui.put(
-            text,
-            egui::TextEdit::singleline(&mut self.chat)
-                .font(medium(14.))
-                .id_salt("chat")
-                .min_size(text.size())
-                .align(Align2::LEFT_CENTER)
-                .char_limit(500)
-                .hint_text(egui::RichText::new(self.lang.tr(4)).font(medium(14.)))
-                .frame(egui::Frame::NONE),
-        );
-        let send = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if quick {
-            response.request_focus();
-        }
-        if tool(
-            ui,
             c,
-            r.right_center() - vec2(21., 0.),
-            "send",
-            &self.lang.tr(9118),
-        )
-        .clicked()
-            || send
+            &self.lang,
+            &mut self.quick_chat,
+            "quick-chat",
+            true,
+        ) {
+            ChatBarEvent::Submit(msg) => {
+                if self.session.connected {
+                    self.session.send(Command::Chat(msg), &self.lang);
+                } else {
+                    self.session.warn(&self.lang, 9109);
+                }
+                self.quick = false;
+                self.quick_timer = None;
+            }
+            ChatBarEvent::CloseEmpty => {
+                self.quick = false;
+                self.quick_timer = None;
+            }
+            ChatBarEvent::None => {
+                if self.quick_chat.is_empty() {
+                    let start = self.quick_timer.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= QUICK_IDLE {
+                        self.quick = false;
+                        self.quick_timer = None;
+                    } else {
+                        ui.ctx()
+                            .request_repaint_after(QUICK_IDLE.saturating_sub(start.elapsed()));
+                    }
+                } else {
+                    self.quick_timer = None;
+                }
+            }
+        }
+    }
+
+    fn write_message(&mut self, ui: &mut Ui, r: Rect, c: Palette) {
+        if let ChatBarEvent::Submit(msg) =
+            chat_input_bar(ui, r, c, &self.lang, &mut self.chat, "sidebar-chat", false)
         {
-            if !self.chat.trim().is_empty() {
-                self.session
-                    .send(Command::Chat(self.chat.trim().to_owned()), &self.lang);
-            }
-            self.chat.clear();
-            self.quick = false;
-            if !quick {
-                response.request_focus();
-            } else {
-                response.surrender_focus();
-            }
+            self.session.send(Command::Chat(msg), &self.lang);
         }
     }
 }
@@ -796,11 +1048,13 @@ mod tests {
             ("A", "A long sentence that wraps. ".repeat(6)),
             ("Лена", "Готово!".to_owned()),
         ] {
+            let now = std::time::Instant::now();
             session.chat.push_back(Message {
                 name: name.into(),
                 text,
                 icon: "",
-                at: std::time::Instant::now(),
+                born: now,
+                at: now,
             });
         }
         let palette = ThemeWatcher::new().update(&ctx, &Default::default());
@@ -833,5 +1087,13 @@ mod tests {
             clip.expand(1.).contains_rect(line),
             "{line:?} outside {clip:?}"
         );
+    }
+
+    #[test]
+    fn formats_local_file_sizes_in_megabytes() {
+        assert_eq!(format_megabytes(0), "");
+        assert_eq!(format_megabytes(1024), "< 1 MB");
+        assert_eq!(format_megabytes(1_048_576), "1 MB");
+        assert_eq!(format_megabytes(1_488_977_920), "1420 MB");
     }
 }

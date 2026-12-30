@@ -9,13 +9,11 @@ mod corners;
 mod desktop;
 mod diagnostics;
 mod drop_files;
-mod engine;
 mod fit;
 mod icons;
 mod instance;
 mod join;
 mod motion;
-mod network;
 mod overlay;
 mod palette;
 #[allow(unsafe_code)]
@@ -32,15 +30,16 @@ mod youtube;
 
 use egui::{Context, Key, Ui, ViewportCommand};
 use std::{
+    collections::VecDeque,
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-use syncplay_client::{Command, Event, Playback};
+use syncplay_client::{Command, Event, Playback, PlayerAction};
 use yucha_core::{
     config::{Channel, ConfigStore, Settings},
     i18n::Catalog,
-    player::{Action, Key as Shortcut, Shortcuts, clock},
+    player::{Action, Shortcuts, clock},
     playlist::{Playlist, video_url},
 };
 
@@ -127,16 +126,24 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Pick {
     Logs,
     Media,
     Image,
+    DropFolder(Vec<String>),
+    DropFiles,
 }
 
 struct Picker {
     kind: Pick,
     result: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+struct AutoPip {
+    seen_away: bool,
+    restore_maximized: bool,
+    restore_fullscreen: bool,
 }
 
 struct App {
@@ -159,12 +166,22 @@ struct App {
     queue: Playlist,
     logo: egui::TextureHandle,
     picker: Option<Picker>,
+    pending_drop_folders: VecDeque<(PathBuf, Vec<String>)>,
+    pending_drop_choose: bool,
+    last_drop_dir: Option<PathBuf>,
     panel: bool,
     panel_width: f32,
+    panel_height: f32,
     popup: bar::Control,
     quick: bool,
+    quick_chat: String,
+    quick_timer: Option<Instant>,
     chat: String,
+    pending_local_pause: Option<bool>,
     pip: bool,
+    auto_pip: Option<AutoPip>,
+    reminimize_for_pip: bool,
+    pip_state: Arc<Mutex<chrome::PipState>>,
     last_move: Instant,
     last_sample: Instant,
     eof: bool,
@@ -196,6 +213,8 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("about-logo"), logo.id()));
         let mut diagnostics = diagnostics::Diagnostics::default();
         diagnostics.enable(a.debug_mode);
+        let lang = Catalog::bundled(&a.language);
+        let pip_state = Arc::new(Mutex::new(chrome::PipState::new(lang.clone())));
         let mut app = Self {
             diagnostics,
             motion: motion::Motion::default(),
@@ -205,11 +224,12 @@ impl App {
             instance,
             drops: drop_files::Drops::default(),
             language: a.language.clone(),
-            lang: Catalog::bundled(&a.language),
+            lang,
             panel_width: a.panel_width.into(),
+            panel_height: a.panel_height.into(),
             dialog: Dialog::default(),
             theme: ThemeWatcher::new(),
-            player: Player::new(ctx),
+            player: Player::new_gl(ctx, cc.gl.as_ref(), cc.get_proc_address.clone()),
             fit_on_load: false,
             session: Session::default(),
             joining: join::Joining::default(),
@@ -217,11 +237,20 @@ impl App {
             store,
             logo,
             picker: None,
+            pending_drop_folders: VecDeque::new(),
+            pending_drop_choose: false,
+            last_drop_dir: None,
             chat: String::new(),
+            quick_chat: String::new(),
+            quick_timer: None,
+            pending_local_pause: None,
             panel: false,
             popup: bar::Control::None,
             quick: false,
             pip: false,
+            auto_pip: None,
+            reminimize_for_pip: false,
+            pip_state,
             last_move: Instant::now(),
             last_sample: Instant::now(),
             eof: false,
@@ -258,29 +287,40 @@ impl App {
         self.video.check_next = Instant::now();
     }
     fn choose(&mut self, ctx: &Context, image: bool) {
-        self.pick(ctx, if image { Pick::Image } else { Pick::Media });
+        self.pick(ctx, if image { Pick::Image } else { Pick::Media }, None);
     }
-    fn pick(&mut self, ctx: &Context, kind: Pick) {
+    fn pick(&mut self, ctx: &Context, kind: Pick, initial_dir: Option<PathBuf>) {
         if self.picker.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let title = self
-            .lang
-            .tr(match kind {
-                Pick::Image => 9102,
-                Pick::Media => 9135,
-                Pick::Logs => 198,
-            })
-            .into_owned();
+        let title = match &kind {
+            Pick::Image => self.lang.tr(9102).into_owned(),
+            Pick::Media => self.lang.tr(9135).into_owned(),
+            Pick::Logs => self.lang.tr(198).into_owned(),
+            Pick::DropFolder(_) => {
+                let label = initial_dir
+                    .as_ref()
+                    .and_then(|d| d.file_name().or(Some(d.as_os_str())))
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.lang.trf(169, &[&label])
+            }
+            Pick::DropFiles => self.lang.tr(170).into_owned(),
+        };
+        let is_folder = matches!(kind, Pick::Logs | Pick::DropFolder(_));
+        let is_image = kind == Pick::Image;
         let ctx = ctx.clone();
         let result = std::thread::Builder::new()
             .name("file-dialog".into())
             .spawn(move || {
-                let dialog = rfd::FileDialog::new().set_title(&title);
-                let files = if kind == Pick::Logs {
+                let mut dialog = rfd::FileDialog::new().set_title(&title);
+                if let Some(dir) = initial_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let files = if is_folder {
                     dialog.pick_folder().into_iter().collect()
-                } else if kind == Pick::Image {
+                } else if is_image {
                     dialog
                         .add_filter(&title, &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
                         .pick_file()
@@ -298,11 +338,32 @@ impl App {
             self.session.warn(&self.lang, 9132);
         }
     }
+    fn pump_drop_fallback(&mut self, ctx: &Context) {
+        if self.picker.is_some() {
+            return;
+        }
+        if let Some((folder, names)) = self.pending_drop_folders.pop_front() {
+            self.pick(ctx, Pick::DropFolder(names), Some(folder));
+        } else if std::mem::take(&mut self.pending_drop_choose) {
+            let dir = self.last_drop_dir.take();
+            self.pick(ctx, Pick::DropFiles, dir);
+        }
+    }
     fn file_events(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let mut image = self.dialog.theme_open();
         let mut files = match self.drops.poll(ctx, frame, image) {
             _ if self.modal_open() && !image => Vec::new(),
-            Ok(files) => files,
+            Ok(batch) => {
+                if !image {
+                    if !batch.sandbox_folders.is_empty() {
+                        self.pending_drop_folders.extend(batch.sandbox_folders);
+                    }
+                    if batch.choose_files {
+                        self.pending_drop_choose = true;
+                    }
+                }
+                batch.files
+            }
             Err(message) => {
                 self.session.warn(&self.lang, message);
                 Vec::new()
@@ -311,22 +372,55 @@ impl App {
         if let Some(picker) = &self.picker {
             match picker.result.try_recv() {
                 Ok(picked) => {
-                    let kind = picker.kind;
+                    let kind = picker.kind.clone();
                     self.picker = None;
-                    if kind == Pick::Logs {
-                        if let Some(dir) = picked.first()
-                            && self.store.data().appearance.debug_mode
-                        {
-                            let text = match self.diagnostics.export(dir) {
-                                Ok(file) => self.lang.trf(199, &[&file.to_string_lossy()]),
-                                Err(_) => format!("{} (YUCHA-200)", self.lang.tr(9518)),
-                            };
-                            self.services.message(text);
+                    match kind {
+                        Pick::Logs => {
+                            if let Some(dir) = picked.first()
+                                && self.store.data().appearance.debug_mode
+                            {
+                                let text = match self.diagnostics.export(dir) {
+                                    Ok(file) => self.lang.trf(199, &[&file.to_string_lossy()]),
+                                    Err(_) => format!("{} (YUCHA-200)", self.lang.tr(9518)),
+                                };
+                                self.services.message(text);
+                            }
+                            return;
                         }
-                        return;
+                        Pick::DropFolder(names) => {
+                            if let Some(dir) = picked.first() {
+                                self.last_drop_dir = Some(dir.clone());
+                                let mut resolved = Vec::new();
+                                for name in names {
+                                    let path = dir.join(&name);
+                                    if path.is_file() {
+                                        resolved.push(path);
+                                    } else {
+                                        self.pending_drop_choose = true;
+                                    }
+                                }
+                                files.extend(resolved);
+                            }
+                            image = false;
+                        }
+                        Pick::DropFiles => {
+                            let accessible: Vec<_> =
+                                picked.iter().filter(|p| p.is_file()).cloned().collect();
+                            if accessible.len() != picked.len() {
+                                self.session.warn(&self.lang, 172);
+                            }
+                            files.extend(accessible);
+                            image = false;
+                        }
+                        Pick::Image => {
+                            files = picked;
+                            image = true;
+                        }
+                        Pick::Media => {
+                            files = picked;
+                            image = false;
+                        }
                     }
-                    files = picked;
-                    image = kind == Pick::Image;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.session.warn(&self.lang, 9132);
@@ -340,7 +434,8 @@ impl App {
                 self.dialog.image_chosen(path.to_owned())
             }
         } else {
-            self.add_files(files)
+            self.add_files(files);
+            self.pump_drop_fallback(ctx);
         }
     }
 
@@ -359,15 +454,11 @@ impl App {
     fn connect(&mut self) {
         self.session = Session::default();
         self.chat.clear();
-        if self.services.starting(true) {
-            self.services.connect_after_start = true;
-            return;
-        }
-        let Ok(proxy) = self.services.proxy(true) else {
-            self.session.warn(&self.lang, 9124);
-            return;
-        };
-        self.session.connect(self.store.data(), proxy, &self.lang);
+        self.quick_chat.clear();
+        self.quick = false;
+        self.quick_timer = None;
+        self.pending_local_pause = None;
+        self.session.connect(self.store.data(), None, &self.lang);
         self.session.send(Command::Media(self.media()), &self.lang);
     }
     fn apply(&mut self, action: Action) {
@@ -375,7 +466,6 @@ impl App {
             self.session.send(Command::Media(None), &self.lang);
             self.fit_on_load = matches!(action, Action::Load { .. });
             self.eof = false;
-            self.services.video_after_start = None;
             self.video.clear();
             if let Action::Load {
                 ref path, paused, ..
@@ -392,6 +482,135 @@ impl App {
                 let _ = self.player.apply(&Action::Stop);
             }
             self.player_error(e);
+        }
+    }
+    pub(crate) fn has_media(&self) -> bool {
+        self.player.loaded || self.player.has_frame() || self.video_busy()
+    }
+    pub(crate) fn enter_pip(&mut self, auto: bool, ctx: &Context) {
+        if self.pip || !self.has_media() {
+            return;
+        }
+        self.pip = true;
+        self.panel = false;
+        self.popup = bar::Control::None;
+        self.quick = false;
+        self.quick_timer = None;
+        self.player.set_pip_active(true);
+        if auto {
+            let (maximized, fullscreen) = ctx.input(|i| {
+                let v = i.viewport();
+                (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false))
+            });
+            self.auto_pip = Some(AutoPip {
+                seen_away: false,
+                restore_maximized: maximized,
+                restore_fullscreen: fullscreen,
+            });
+            self.reminimize_for_pip = true;
+        } else {
+            self.auto_pip = None;
+        }
+        if let Ok(mut state) = self.pip_state.lock() {
+            state.reset_interaction();
+        }
+        self.sync_pip();
+        ctx.request_repaint();
+    }
+    pub(crate) fn leave_pip(&mut self, ctx: &Context) {
+        if !self.pip {
+            return;
+        }
+        self.pip = false;
+        self.reminimize_for_pip = false;
+        self.last_move = Instant::now();
+        self.player.set_pip_active(false);
+        if let Ok(mut state) = self.pip_state.lock() {
+            state.reset_interaction();
+        }
+        ctx.send_viewport_cmd_to(chrome::pip_viewport_id(), ViewportCommand::Close);
+        if let Some(auto) = self.auto_pip.take() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            if auto.restore_fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            } else if auto.restore_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+    pub(crate) fn sync_pip(&mut self) {
+        if !self.pip {
+            return;
+        }
+        let Ok(mut state) = self.pip_state.lock() else {
+            return;
+        };
+        state.target = self.player.paint_target();
+        if self.shown_theme.is_some() {
+            state.palette = self.shown_theme;
+        }
+        state.lang = self.lang.clone();
+        state.chapters = self
+            .player
+            .youtube()
+            .map(|stream| stream.chapters.clone())
+            .unwrap_or_default();
+        state.position = self.player.position;
+        state.duration = self.player.duration;
+        state.paused = self.player.paused;
+        state.muted = self.player.muted;
+        state.volume = self.player.volume;
+        state.volume_max = f64::from(self.store.data().appearance.volume_ceiling());
+        state.volume_overlay = self.store.data().appearance.volume_overlay.clone();
+        state.connected = self.session.connected;
+        state.ready = self.session.ready();
+    }
+    fn drain_pip_events(&mut self, ctx: &Context) {
+        let events = if let Ok(mut state) = self.pip_state.lock() {
+            std::mem::take(&mut state.events)
+        } else {
+            return;
+        };
+        for event in events {
+            match event {
+                chrome::PipEvent::Action(action) => self.local(action, ctx),
+                chrome::PipEvent::SetVolume(value) => self.change_volume(value),
+                chrome::PipEvent::SendChat(msg) => {
+                    if self.session.connected {
+                        self.session.send(Command::Chat(msg), &self.lang);
+                    } else {
+                        self.session.warn(&self.lang, 9109);
+                    }
+                }
+                chrome::PipEvent::QuickClosed => {}
+                chrome::PipEvent::Exit => {
+                    self.leave_pip(ctx);
+                    break;
+                }
+            }
+        }
+    }
+    fn update_auto_pip(&mut self, ctx: &Context) {
+        let (minimized, focused) = ctx.input(|i| (i.viewport().minimized, i.focused));
+        if !self.pip {
+            if minimized == Some(true) && self.has_media() {
+                self.enter_pip(true, ctx);
+                // Temporarily un-minimize for one pass so App::ui spawns the deferred PiP viewport.
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            }
+            return;
+        }
+        if self.reminimize_for_pip {
+            return;
+        }
+        if let Some(auto) = &mut self.auto_pip {
+            if minimized == Some(true) || !focused {
+                auto.seen_away = true;
+            } else if auto.seen_away && (focused || minimized == Some(false)) {
+                self.leave_pip(ctx);
+            }
         }
     }
     fn player_error(&mut self, e: playback::Error) {
@@ -415,15 +634,18 @@ impl App {
         };
         match action {
             Action::EnterChat => {
-                if self.session.connected {
-                    self.quick = true;
-                    self.popup = bar::Control::None;
-                } else {
-                    self.dialog.room(self.store.data());
-                }
+                self.quick = true;
+                self.quick_timer = Some(Instant::now());
+                self.popup = bar::Control::None;
             }
             Action::SetReady(ready) => self.session.send(Command::Ready(ready), &self.lang),
-            Action::TogglePip => self.pip = !self.pip,
+            Action::TogglePip => {
+                if self.pip {
+                    self.leave_pip(ctx);
+                } else {
+                    self.enter_pip(false, ctx);
+                }
+            }
             Action::CycleRepeat => {
                 self.queue.cycle_repeat();
             }
@@ -431,32 +653,34 @@ impl App {
             Action::TogglePause if !self.player.loaded && !self.eof && self.is_youtube() => {
                 self.resolve_video(self.store.data().appearance.youtube_quality, false)
             }
-            Action::TogglePause if !self.player.loaded && !self.eof => self.choose(ctx, false),
-            Action::TogglePause if self.eof => {
+            Action::TogglePause if !self.player.loaded && !self.eof => {}
+            Action::TogglePause if self.eof && self.queue.entries().len() == 1 => {
                 self.eof = false;
                 self.apply(Action::Restart);
-                self.session.send(Command::Seek(0.), &self.lang);
-                self.session.send(Command::Pause(false), &self.lang);
+                if self.session.connected {
+                    self.session.send(Command::Seek(0.), &self.lang);
+                    self.session.send(Command::Pause(false), &self.lang);
+                }
             }
             Action::TogglePause => {
                 let paused = !self.player.paused;
                 if self.session.connected {
+                    self.pending_local_pause = Some(paused);
                     self.session.send(Command::Pause(paused), &self.lang);
                 } else {
                     self.apply(Action::SetPaused(paused));
+                    self.session
+                        .playback_note(&name, paused, self.player.position, &self.lang);
                 }
-                self.session
-                    .playback_note(&name, paused, self.player.position, &self.lang);
             }
             Action::SeekRelative(v) => {
                 self.local(Action::SeekAbsolute(self.player.position + v), ctx)
             }
             Action::SeekAbsolute(v) if self.player.loaded => {
                 let destination = v.clamp(0., self.player.duration.max(0.));
-                self.session.say(
+                self.session.say_seek(
                     &name,
                     format!("{} → {}", clock(self.player.position), clock(destination)),
-                    "seek",
                 );
                 self.eof = false;
                 if self.session.connected {
@@ -515,7 +739,7 @@ impl App {
                 }
             }
         }
-        if self.video.waiting_for_frame && self.player.loaded && self.player.frame().is_some() {
+        if self.video.waiting_for_frame && self.player.loaded && self.player.has_frame() {
             self.video.waiting_for_frame = false;
             self.diagnostics.record("YouTube first frame", None);
         }
@@ -546,11 +770,25 @@ impl App {
                 self.desktop.notify(user, text);
             }
             match event {
-                Event::Player(_) => {
+                Event::Player(player_action) => {
+                    let was_paused = self.player.paused;
                     if self.player.loaded
                         && let Some(action) = self.queue.room_action(&event)
                     {
                         self.apply(action);
+                        if let PlayerAction::Pause(paused) = player_action
+                            && self.pending_local_pause.take() == Some(paused)
+                            && was_paused != paused
+                        {
+                            let name = self.session.name.clone();
+                            self.session.note_local_pause(paused);
+                            self.session.playback_note(
+                                &name,
+                                paused,
+                                self.player.position,
+                                &self.lang,
+                            );
+                        }
                     }
                 }
                 Event::Nudge(user) => {
@@ -574,7 +812,31 @@ impl App {
                         self.session.warn(&self.lang, 204);
                     }
                 }
-                _ => self.session.changed(event, &self.lang),
+                other => {
+                    if matches!(
+                        other,
+                        Event::Disconnected
+                            | Event::Room(_)
+                            | Event::State { .. }
+                            | Event::Ready { .. }
+                    ) {
+                        self.pending_local_pause = None;
+                    }
+                    let outcome = self.session.changed(other, &self.lang);
+                    if outcome.start_playback && self.player.loaded && self.player.paused {
+                        self.pending_local_pause = Some(false);
+                        self.session.send(Command::Pause(false), &self.lang);
+                    }
+                    if !ctx.input(|i| i.focused) {
+                        if outcome.connected_now {
+                            self.desktop
+                                .notify(CHANNEL.display_name(), &self.lang.tr(6));
+                        }
+                        if let Some(note) = outcome.join_notice {
+                            self.desktop.notify(CHANNEL.display_name(), &note);
+                        }
+                    }
+                }
             }
         }
         if self.session.connected
@@ -598,10 +860,11 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.quick {
                 self.quick = false;
+                self.quick_timer = None;
             } else if self.popup != bar::Control::None {
                 self.popup = bar::Control::None;
             } else if self.pip {
-                self.pip = false;
+                self.leave_pip(ctx);
             } else if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             } else {
@@ -630,30 +893,28 @@ impl App {
         });
         for (k, repeat, mods) in key_events {
             self.last_move = Instant::now();
-            if mods.command {
-                match k {
-                    Key::O => self.choose(ctx, false),
-                    Key::L => self.add_link(),
-                    Key::Comma | Key::T => self.dialog.open(self.store.data(), k == Key::T),
-                    _ => {}
+            if mods.command && !mods.alt && !mods.shift {
+                if !repeat {
+                    match k {
+                        Key::O => self.choose(ctx, false),
+                        Key::L => self.add_link(),
+                        Key::Comma | Key::T => self.dialog.open(self.store.data(), k == Key::T),
+                        _ => {}
+                    }
                 }
                 continue;
             }
-            let key = match k {
-                Key::Space => Shortcut::Space,
-                Key::Enter => Shortcut::Enter,
-                Key::ArrowUp => Shortcut::Up,
-                Key::ArrowDown => Shortcut::Down,
-                Key::ArrowLeft => Shortcut::Left,
-                Key::ArrowRight => Shortcut::Right,
-                Key::P => Shortcut::P,
-                Key::R => Shortcut::R,
-                Key::M => Shortcut::M,
-                Key::F11 => {
+            if mods.any() {
+                continue;
+            }
+            if k == Key::F11 {
+                if !repeat {
                     chrome::fullscreen(ctx);
-                    continue;
                 }
-                _ => continue,
+                continue;
+            }
+            let Some(key) = chrome::map_shortcut_key(k) else {
+                continue;
             };
             let shortcuts = Shortcuts {
                 connected: self.session.connected,
@@ -686,6 +947,7 @@ impl App {
         self.session
             .send(Command::Update(data.sync_options()), &self.lang);
         self.panel_width = data.appearance.panel_width.into();
+        self.panel_height = data.appearance.panel_height.into();
         if self.player.loaded
             && let Err(e) = self.player.subtitles(&data.appearance)
         {
@@ -702,14 +964,20 @@ impl eframe::App for App {
         [0.; 4]
     }
 
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.diagnostics
             .enable(self.store.data().appearance.debug_mode);
         self.diagnostics.youtube(self.video.resolver.trace());
-        self.file_events(&ctx, frame);
-        self.events(&ctx);
-        self.poll_join(&ctx);
+        self.file_events(ctx, frame);
+        self.events(ctx);
+        self.poll_join(ctx);
+        self.drain_pip_events(ctx);
+        self.update_auto_pip(ctx);
+        self.sync_pip();
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.keys(&ctx);
         let a = &self
             .dialog
@@ -743,7 +1011,7 @@ impl eframe::App for App {
         ) {
             Some(DialogAction::Logs) => {
                 if self.store.data().appearance.debug_mode {
-                    self.pick(&ctx, Pick::Logs);
+                    self.pick(&ctx, Pick::Logs, None);
                 } else {
                     self.services.message(self.lang.tr(9517).into_owned());
                 }
@@ -751,9 +1019,15 @@ impl eframe::App for App {
             Some(DialogAction::PickImage) => self.choose(&ctx, true),
             Some(DialogAction::Save(draft)) => self.save_settings(*draft),
             Some(DialogAction::Room(choice)) => self.room_choice(choice),
-            Some(DialogAction::Proxy) => self.services.open_proxy(),
             Some(DialogAction::Youtube) => self.services.open_youtube(&ctx),
             Some(DialogAction::Update) => self.services.update(&ctx),
+            Some(DialogAction::DevTab(enabled)) => {
+                let mut data = self.store.data().clone();
+                data.appearance.dev_tab = enabled;
+                if self.store.save(&data).is_err() {
+                    self.session.warn(&self.lang, 9105);
+                }
+            }
             Some(DialogAction::ResetDev) => {
                 if self.store.reset_dev().is_err() {
                     self.dialog.retry(self.store.data().clone(), true);
@@ -764,11 +1038,20 @@ impl eframe::App for App {
                     self.dialog.retry(self.store.data().clone(), true);
                 } else {
                     self.panel_width = self.store.data().appearance.panel_width.into();
+                    self.panel_height = self.store.data().appearance.panel_height.into();
                 }
             }
             None => {}
         }
         self.service_dialogs(&ctx);
         self.room_editor(&ctx, colors);
+        if self.reminimize_for_pip {
+            self.reminimize_for_pip = false;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.player.shutdown_gl(gl);
     }
 }

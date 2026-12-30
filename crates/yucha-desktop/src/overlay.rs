@@ -341,8 +341,9 @@ impl App {
         let mut y = area.top();
         for (index, (m, galley, dims)) in lines.into_iter().rev().enumerate() {
             let age = now.saturating_duration_since(m.at);
+            let born_age = now.saturating_duration_since(m.born);
             let alpha = if animated {
-                edge(age, NOTICE).min((age.as_secs_f32() / 0.14).clamp(0., 1.))
+                edge(age, NOTICE).min((born_age.as_secs_f32() / 0.14).clamp(0., 1.))
             } else {
                 1.
             };

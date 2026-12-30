@@ -16,7 +16,6 @@ type Check = tokio::sync::oneshot::Receiver<Result<Verified, Error>>;
 pub(super) fn error_id(error: Error) -> u32 {
     match error {
         Error::Cookies => 9304,
-        Error::Proxy => 9310,
         Error::Unavailable => 9347,
         Error::Timeout => 9306,
         _ => 133,
@@ -426,8 +425,8 @@ mod tests {
         assert!(form.candidate() == Some(&profile));
         let (tx, rx) = tokio::sync::oneshot::channel();
         form.checking = Some(rx);
-        assert!(tx.send(Err(Error::Proxy)).is_ok());
-        assert!(matches!(form.checked(), Some(Err(9310))));
+        assert!(tx.send(Err(Error::Unavailable)).is_ok());
+        assert!(matches!(form.checked(), Some(Err(9347))));
         assert!(form.saved == Some(saved));
     }
 }

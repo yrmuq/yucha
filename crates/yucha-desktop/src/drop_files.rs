@@ -28,7 +28,7 @@ fn preferred(has: impl Fn(&str) -> bool) -> Option<&'static str> {
     order.into_iter().find(|mime| has(mime))
 }
 
-fn local(text: &str) -> Option<PathBuf> {
+fn raw_local(text: &str) -> Option<PathBuf> {
     if text.contains('\0') {
         return None;
     }
@@ -41,13 +41,66 @@ fn local(text: &str) -> Option<PathBuf> {
     } else {
         PathBuf::from(text)
     };
-    (path.is_absolute() && path.to_str().is_some() && path.is_file()).then_some(path)
+    (path.is_absolute() && path.to_str().is_some()).then_some(path)
 }
 
+#[cfg(test)]
+fn local(text: &str) -> Option<PathBuf> {
+    raw_local(text).filter(|p| p.is_file())
+}
+
+pub(super) struct DropBatch {
+    pub files: Vec<PathBuf>,
+    /// Unreadable paths dropped into a Flatpak sandbox, grouped by parent folder.
+    pub sandbox_folders: Vec<(PathBuf, Vec<String>)>,
+    pub choose_files: bool,
+}
+
+fn collect_paths(raw_list: impl IntoIterator<Item = PathBuf>) -> DropBatch {
+    let sandbox = std::path::Path::new("/.flatpak-info").exists();
+    let docs = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .map(|d| d.join("doc"));
+    let mut files = Vec::new();
+    let mut folders: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+    let mut choose_files = false;
+    for path in raw_list {
+        if path.is_file() {
+            files.push(path);
+        } else if sandbox
+            && !docs.as_ref().is_some_and(|d| path.starts_with(d))
+            && !path.starts_with("/run/flatpak/doc")
+            && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Some(name) = name.to_str()
+            && !name.is_empty()
+        {
+            folders
+                .entry(parent.to_path_buf())
+                .or_default()
+                .push(name.to_owned());
+        } else {
+            choose_files = true;
+        }
+    }
+    DropBatch {
+        files,
+        sandbox_folders: folders.into_iter().collect(),
+        choose_files,
+    }
+}
+
+#[cfg(test)]
 fn paths(data: &[u8]) -> Vec<PathBuf> {
+    raw_paths(data)
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn raw_paths(data: &[u8]) -> Vec<PathBuf> {
     data.split(|b| *b == b'\n')
         .filter_map(|line| std::str::from_utf8(line).ok())
-        .filter_map(|s| local(s.trim_end_matches(['\r', '\0'])))
+        .filter_map(|s| raw_local(s.trim_end_matches(['\r', '\0'])))
         .collect()
 }
 
@@ -84,7 +137,7 @@ fn portal_paths(data: &[u8]) -> Option<Vec<PathBuf>> {
             .ok()
             .flatten()
     })?;
-    Some(files.iter().filter_map(|file| local(file)).collect())
+    Some(files.iter().filter_map(|file| raw_local(file)).collect())
 }
 
 enum Payload {
@@ -121,7 +174,7 @@ impl Payload {
         }
         match mime {
             PORTAL => portal_paths(&data).unwrap_or_default(),
-            URI | KDE => paths(&data),
+            URI | KDE => raw_paths(&data),
             _ => Vec::new(),
         }
     }
@@ -244,20 +297,20 @@ impl Drops {
         ctx: &egui::Context,
         frame: &eframe::Frame,
         image: bool,
-    ) -> Result<Vec<PathBuf>, u32> {
+    ) -> Result<DropBatch, u32> {
         let events = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        let mut files = events
+        let mut raw = events
             .iter()
-            .filter_map(|f| f.path().to_str().and_then(local))
+            .filter_map(|f| f.path().to_str().and_then(raw_local))
             .collect::<Vec<_>>();
-        if !events.is_empty() && files.is_empty() {
+        if !events.is_empty() && raw.is_empty() {
             return Err(172);
         }
         let Some(listener) = self
             .listener
             .get_or_init(|| Listener::start(Backend::new(frame)?, ctx.clone()))
         else {
-            return Ok(files);
+            return Ok(collect_paths(raw));
         };
         if let Ok((payload, mime)) = listener.incoming.try_recv() {
             let (sender, receiver) = mpsc::channel();
@@ -278,20 +331,20 @@ impl Drops {
             let mut received = match pending.receiver.try_recv() {
                 Ok(batch) => batch,
                 Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
-                Err(mpsc::TryRecvError::Empty) => return Ok(files),
+                Err(mpsc::TryRecvError::Empty) => return Ok(collect_paths(raw)),
             };
             let accepted = pending.image == image && !received.is_empty();
             let warning = if pending.mime == PORTAL { 171 } else { 172 };
             if accepted {
-                files.append(&mut received);
+                raw.append(&mut received);
             }
             let _ = listener.done.send(Some(accepted));
             self.pending = None;
-            if !accepted && files.is_empty() {
+            if !accepted && raw.is_empty() {
                 return Err(warning);
             }
         }
-        Ok(files)
+        Ok(collect_paths(raw))
     }
 }
 
@@ -759,5 +812,16 @@ mod tests {
         assert!(portal_paths(b"").is_none());
         assert!(portal_paths(b"invalid\nkey").is_none());
         assert!(Payload::Bytes(vec![0; LIMIT + 1]).files(URI).is_empty());
+    }
+
+    #[test]
+    fn collect_paths_separates_readable_files_from_unreadable_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("clip.mkv");
+        std::fs::write(&existing, []).unwrap();
+        let missing = temp.path().join("missing.mkv");
+        let batch = collect_paths([existing.clone(), missing]);
+        assert_eq!(batch.files, vec![existing]);
+        assert!(batch.choose_files || !batch.sandbox_folders.is_empty());
     }
 }

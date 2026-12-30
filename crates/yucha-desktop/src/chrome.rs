@@ -6,13 +6,109 @@ use crate::{
     bar::{self, Control},
     corners, icons, motion,
     palette::Palette,
+    playback::VideoTarget,
+    sidebar::ChatBarEvent,
+    youtube::Chapter,
 };
 use egui::{
-    Align2, Color32 as C, Context, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
+    Align2, Color32 as C, Context, CursorIcon, FontId, Key, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, ViewportCommand as Window, pos2, vec2,
 };
-use std::time::{Duration, Instant};
-use yucha_core::player::{Action, clock};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use yucha_core::{
+    i18n::Catalog,
+    player::{Action, Key as Shortcut, Shortcuts, clock},
+};
+
+const PIP_QUICK_IDLE: Duration = Duration::from_secs(5);
+
+pub fn pip_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("pip")
+}
+
+pub fn map_shortcut_key(k: Key) -> Option<Shortcut> {
+    Some(match k {
+        Key::Space => Shortcut::Space,
+        Key::Enter => Shortcut::Enter,
+        Key::ArrowUp => Shortcut::Up,
+        Key::ArrowDown => Shortcut::Down,
+        Key::ArrowLeft => Shortcut::Left,
+        Key::ArrowRight => Shortcut::Right,
+        Key::P => Shortcut::P,
+        Key::R => Shortcut::R,
+        Key::M => Shortcut::M,
+        _ => return None,
+    })
+}
+
+pub enum PipEvent {
+    Action(Action),
+    SetVolume(f64),
+    SendChat(String),
+    QuickClosed,
+    Exit,
+}
+
+pub struct PipState {
+    pub target: Option<VideoTarget>,
+    pub palette: Option<Palette>,
+    pub lang: Catalog,
+    pub chapters: Vec<Chapter>,
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub muted: bool,
+    pub volume: f64,
+    pub volume_max: f64,
+    pub volume_overlay: String,
+    pub connected: bool,
+    pub ready: bool,
+    pub volume_flash: Option<Instant>,
+    pub active_at: Option<Instant>,
+    pub menu_at: Option<Instant>,
+    pub quick_open: bool,
+    pub quick_chat: String,
+    pub quick_timer: Option<Instant>,
+    pub events: Vec<PipEvent>,
+}
+
+impl PipState {
+    pub fn new(lang: Catalog) -> Self {
+        Self {
+            target: None,
+            palette: None,
+            lang,
+            chapters: Vec::new(),
+            position: 0.,
+            duration: 0.,
+            paused: true,
+            muted: false,
+            volume: 100.,
+            volume_max: 100.,
+            volume_overlay: "horizontal".to_owned(),
+            connected: false,
+            ready: false,
+            volume_flash: None,
+            active_at: None,
+            menu_at: None,
+            quick_open: false,
+            quick_chat: String::new(),
+            quick_timer: None,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn reset_interaction(&mut self) {
+        self.active_at = None;
+        self.menu_at = None;
+        self.quick_open = false;
+        self.quick_timer = None;
+        self.events.clear();
+    }
+}
 
 pub(crate) fn welcome_rect(free: Rect) -> Rect {
     // Leave room for a docked panel on either side, independent of its visibility.
@@ -497,10 +593,9 @@ impl App {
         }
         let mut free = r.shrink2(vec2(if r.width() < 870. { 12. } else { 26. }, 10.));
         let welcome = if self.pip {
-            self.picture_in_picture(ui, c);
+            self.picture_in_picture_placeholder(ui, c);
             None
-        } else if let Some(texture) = self.player.frame() {
-            corners::video(ui, texture.id(), r);
+        } else if self.player.paint(ui, r, corners::radius(&ctx)) {
             None
         } else {
             let group = welcome_rect(free);
@@ -553,6 +648,10 @@ impl App {
         if !modal {
             resize_edges(ui, r);
         }
+        if self.pip {
+            self.sync_pip();
+            self.show_pip_viewport(&ctx);
+        }
     }
 
     fn drag_window(&mut self, ctx: &Context) {
@@ -597,7 +696,13 @@ impl App {
             .clicked()
             {
                 match i {
-                    0 => ctx.send_viewport_cmd(Window::Minimized(true)),
+                    0 => {
+                        if !self.pip && self.has_media() {
+                            self.enter_pip(true, ctx);
+                        } else {
+                            ctx.send_viewport_cmd(Window::Minimized(true));
+                        }
+                    }
                     1 => maximize(ctx),
                     _ => ctx.send_viewport_cmd(Window::Close),
                 }
@@ -667,7 +772,7 @@ impl App {
         }
     }
 
-    fn picture_in_picture(&mut self, ui: &mut Ui, c: Palette) {
+    fn picture_in_picture_placeholder(&mut self, ui: &mut Ui, c: Palette) {
         let center = ui.max_rect().center();
         ui.painter().text(
             center,
@@ -683,12 +788,14 @@ impl App {
             )
             .clicked()
         {
-            self.pip = false;
-            return;
+            self.leave_pip(ui.ctx());
         }
-        let mut back = false;
-        ui.ctx().show_viewport_immediate(
-            egui::ViewportId::from_hash_of("pip"),
+    }
+
+    pub(crate) fn show_pip_viewport(&self, ctx: &Context) {
+        let shared = self.pip_state.clone();
+        ctx.show_viewport_deferred(
+            pip_viewport_id(),
             egui::ViewportBuilder::default()
                 .with_title(CHANNEL.display_name())
                 .with_app_id(crate::wayland_icon::app_id())
@@ -697,192 +804,8 @@ impl App {
                 .with_always_on_top()
                 .with_transparent(true)
                 .with_decorations(false),
-            |ui, _| {
-                let r = ui.max_rect();
-                ui.painter()
-                    .rect_filled(r, corners::radius(ui.ctx()), C::BLACK);
-                if let Some(texture) = self.player.frame() {
-                    let size = texture.resolution_vec2();
-                    let k = (r.width() / size.x).min(r.height() / size.y);
-                    corners::video(
-                        ui,
-                        texture.id(),
-                        Rect::from_center_size(r.center(), size * k),
-                    );
-                }
-                let drag = ui.interact(r, ui.scope_id().with("pip-drag"), Sense::click_and_drag());
-                if drag.drag_started() {
-                    start_drag(ui.ctx());
-                }
-                let ctx = ui.ctx().clone();
-                if drag.secondary_clicked() {
-                    ctx.send_viewport_cmd(Window::Focus);
-                    self.motion.pip_menu = Some(Instant::now());
-                }
-                if let Some(at) = self.motion.pip_menu {
-                    if ctx.input(|i| i.focused) {
-                        self.motion.pip_menu = None;
-                        pip_window_menu();
-                    } else if at.elapsed() < Duration::from_millis(450) {
-                        ctx.request_repaint_after(Duration::from_millis(24));
-                    } else {
-                        self.motion.pip_menu = None;
-                    }
-                }
-                if drag.hovered() {
-                    self.scroll_volume(ui);
-                }
-                let last = self.motion.pip_active.get_or_insert_with(Instant::now);
-                if pointer_moved(&ctx) {
-                    *last = Instant::now();
-                }
-                let visible = last.elapsed() < Duration::from_secs(3) || self.player.paused;
-                if visible && !self.player.paused {
-                    ctx.request_repaint_after(
-                        Duration::from_secs(3).saturating_sub(last.elapsed()),
-                    );
-                }
-                let fade = motion::ease(&ctx, ui.scope_id().with("pip-controls"), visible, 0.16);
-                if fade > 0. {
-                    let mut controls =
-                        ui.new_child(UiBuilder::new().id_salt("pip-tools").max_rect(r));
-                    if !visible {
-                        controls.disable();
-                    }
-                    controls.set_opacity(fade);
-                    back = self.pip_controls(&mut controls, c);
-                } else {
-                    ctx.set_cursor_icon(CursorIcon::None);
-                }
-                back |= drag.double_clicked()
-                    || ctx.input(|i| {
-                        i.viewport().close_requested()
-                            || i.key_pressed(egui::Key::P)
-                            || i.key_pressed(egui::Key::Escape)
-                    });
-                if !ctx.text_edit_focused() {
-                    for (key, action) in [
-                        (egui::Key::Space, Action::TogglePause),
-                        (egui::Key::ArrowLeft, Action::SeekRelative(-5.)),
-                        (egui::Key::ArrowRight, Action::SeekRelative(5.)),
-                        (egui::Key::ArrowUp, Action::VolumeStep(10)),
-                        (egui::Key::ArrowDown, Action::VolumeStep(-10)),
-                        (egui::Key::M, Action::ToggleMute),
-                    ] {
-                        if ctx.input(|i| i.key_pressed(key)) {
-                            self.local(action, &ctx);
-                        }
-                    }
-                }
-                self.volume_panel(&ctx, c, r.center_bottom() - vec2(0., 54.), false);
-                resize_edges(ui, r);
-            },
+            move |ui, _| render_pip(ui, &shared),
         );
-        if back {
-            self.pip = false;
-            self.last_move = Instant::now();
-        }
-    }
-
-    fn pip_controls(&mut self, ui: &mut Ui, c: Palette) -> bool {
-        let r = ui.max_rect();
-        let close = r.right_top() + vec2(-28., 28.);
-        card(ui, Rect::from_center_size(close, vec2(38., 38.)), c, 11);
-        let mut back = tool(ui, c, close, "x", &self.lang.tr(140)).clicked();
-        let rect = Rect::from_center_size(
-            r.center_bottom() - vec2(0., 47.),
-            vec2((r.width() - 24.).min(392.), 72.),
-        );
-        ui.interact(rect, ui.scope_id().with("pip-controls-bg"), Sense::click());
-        card(ui, rect, c, 14);
-        let y = rect.top() + 24.;
-        let start = rect.center().x - 84.;
-        for (index, (icon, id)) in [
-            ("back", 162),
-            if self.player.paused {
-                ("play", 102)
-            } else {
-                ("pause", 9131)
-            },
-            ("forward", 163),
-            ("pip", 158),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = pos2(start + index as f32 * 56., y);
-            if index == 1 {
-                ui.painter()
-                    .circle_filled(at, 17., c.accent.gamma_multiply(0.24));
-            }
-            if tool(ui, c, at, icon, &self.lang.tr(id)).clicked() {
-                match index {
-                    0 => self.local(Action::SeekRelative(-10.), ui.ctx()),
-                    1 => self.local(Action::TogglePause, ui.ctx()),
-                    2 => self.local(Action::SeekRelative(10.), ui.ctx()),
-                    _ => back = true,
-                }
-            }
-        }
-        let line = rect.with_min_y(rect.bottom() - 28.).shrink2(vec2(12., 0.));
-        let duration = self.player.duration.max(0.);
-        let width = if duration >= 3600. { 56. } else { 42. };
-        let track = line.shrink2(vec2(width + 7., 0.));
-        let hit = ui
-            .interact(
-                track,
-                ui.scope_id().with("pip-seek"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let timeline = bar::Timeline {
-            left: track.left(),
-            right: track.right(),
-            duration,
-            chapters: self
-                .player
-                .youtube()
-                .map_or(&[], |stream| stream.chapters.as_slice()),
-        };
-        let mut pos = self.player.position.min(duration);
-        let mut seek = None;
-        if duration > 0.
-            && (hit.dragged() || hit.clicked() || hit.drag_stopped())
-            && let Some(pt) = hit.interact_pointer_pos()
-        {
-            pos = timeline.target(pt.x, hit.clicked(), timeline.seconds(pt.x));
-            if hit.clicked() || hit.drag_stopped() {
-                seek = Some(pos);
-            }
-        }
-        let y = line.center().y - 2.;
-        ui.painter().text(
-            pos2(line.left(), y),
-            Align2::LEFT_CENTER,
-            clock(pos),
-            crate::sidebar::medium(12.),
-            c.text,
-        );
-        ui.painter().text(
-            pos2(line.right(), y),
-            Align2::RIGHT_CENTER,
-            clock(duration),
-            crate::sidebar::medium(12.),
-            c.text,
-        );
-        let x = track.left() + track.width() * (pos / duration.max(1.)) as f32;
-        ui.painter()
-            .hline(track.x_range(), y, Stroke::new(4., c.border));
-        ui.painter()
-            .hline(track.left()..=x, y, Stroke::new(4., c.accent));
-        timeline.paint(ui.painter(), y, c.surface);
-        ui.painter()
-            .circle_filled(pos2(x, y), 4.5 + motion::hot(&hit) * 1.5, c.accent);
-        timeline.hint(hit);
-        if let Some(pos) = seek {
-            self.local(Action::SeekAbsolute(pos), ui.ctx());
-        }
-        back
     }
 
     fn controls(&mut self, ui: &mut Ui, c: Palette) {
@@ -1092,6 +1015,320 @@ impl App {
     }
 }
 
+fn render_pip(ui: &mut Ui, shared: &Arc<Mutex<PipState>>) {
+    let Ok(mut state) = shared.lock() else {
+        return;
+    };
+    let Some(c) = state.palette else {
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let r = ui.max_rect();
+    let radius = corners::radius(&ctx);
+    ui.painter().rect_filled(r, radius, C::BLACK);
+    if let Some(target) = &state.target {
+        target.paint_fitted(ui, r, radius);
+    }
+    let drag = ui.interact(r, ui.scope_id().with("pip-drag"), Sense::click_and_drag());
+    if drag.drag_started() {
+        start_drag(&ctx);
+    }
+    if drag.clicked() && state.quick_open {
+        state.quick_open = false;
+        state.quick_timer = None;
+        state.events.push(PipEvent::QuickClosed);
+    }
+    if drag.secondary_clicked() {
+        ctx.send_viewport_cmd(Window::Focus);
+        state.menu_at = Some(Instant::now());
+    }
+    if let Some(at) = state.menu_at {
+        if ctx.input(|i| i.focused) {
+            state.menu_at = None;
+            pip_window_menu();
+        } else if at.elapsed() < Duration::from_millis(450) {
+            ctx.request_repaint_after(Duration::from_millis(24));
+        } else {
+            state.menu_at = None;
+        }
+    }
+    if drag.hovered() {
+        let delta = wheel(&ctx);
+        if delta != 0. {
+            let next = (state.volume + delta).clamp(0., state.volume_max);
+            state.volume = next;
+            state.muted = false;
+            state.volume_flash = Some(Instant::now());
+            state.events.push(PipEvent::SetVolume(next));
+        }
+    }
+    let mut back = false;
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if state.quick_open {
+            state.quick_open = false;
+            state.quick_timer = None;
+            state.events.push(PipEvent::QuickClosed);
+        } else {
+            back = true;
+        }
+    } else if !ctx.text_edit_focused() && !state.quick_open {
+        let key_events = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } => Some((physical_key.unwrap_or(*key), *repeat, *modifiers)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        for (k, repeat, mods) in key_events {
+            if mods.any() {
+                continue;
+            }
+            let Some(shortcut) = map_shortcut_key(k) else {
+                continue;
+            };
+            let shortcuts = Shortcuts {
+                connected: state.connected,
+                ready: state.ready,
+                ..Default::default()
+            };
+            match shortcuts.press(shortcut, repeat) {
+                Some(Action::TogglePip) => back = true,
+                Some(Action::EnterChat) => {
+                    state.quick_open = true;
+                    state.quick_timer = Some(Instant::now());
+                    state.active_at = Some(Instant::now());
+                }
+                Some(Action::VolumeStep(step)) => {
+                    let next = (state.volume + f64::from(step)).clamp(0., state.volume_max);
+                    state.volume = next;
+                    state.muted = false;
+                    state.volume_flash = Some(Instant::now());
+                    state
+                        .events
+                        .push(PipEvent::Action(Action::VolumeStep(step)));
+                }
+                Some(action) => state.events.push(PipEvent::Action(action)),
+                None => {}
+            }
+        }
+    }
+    let elapsed = {
+        let last = state.active_at.get_or_insert_with(Instant::now);
+        if pointer_moved(&ctx) {
+            *last = Instant::now();
+        }
+        last.elapsed()
+    };
+    let visible = elapsed < Duration::from_secs(3) || state.paused || state.quick_open;
+    if visible && !state.paused && !state.quick_open {
+        ctx.request_repaint_after(Duration::from_secs(3).saturating_sub(elapsed));
+    }
+    let fade = motion::ease(&ctx, ui.scope_id().with("pip-controls"), visible, 0.16);
+    if fade > 0. {
+        let mut controls = ui.new_child(UiBuilder::new().id_salt("pip-tools").max_rect(r));
+        if !visible {
+            controls.disable();
+        }
+        controls.set_opacity(fade);
+        back |= pip_controls(&mut controls, c, &mut state);
+    } else {
+        ctx.set_cursor_icon(CursorIcon::None);
+    }
+    if state.quick_open {
+        let at = pos2(r.center().x, (r.bottom() - 114.).max(r.top() + 34.));
+        let qrect = Rect::from_center_size(at, vec2((r.width() - 24.).min(392.), 42.));
+        let mut area = ui.new_child(
+            UiBuilder::new()
+                .id_salt("pip-quick")
+                .max_rect(qrect)
+                .sense(Sense::click()),
+        );
+        let lang = state.lang.clone();
+        match crate::sidebar::chat_input_bar(
+            &mut area,
+            qrect,
+            c,
+            &lang,
+            &mut state.quick_chat,
+            "pip-quick-chat",
+            true,
+        ) {
+            ChatBarEvent::Submit(msg) => {
+                state.quick_open = false;
+                state.quick_timer = None;
+                state.events.push(PipEvent::SendChat(msg));
+            }
+            ChatBarEvent::CloseEmpty => {
+                state.quick_open = false;
+                state.quick_timer = None;
+                state.events.push(PipEvent::QuickClosed);
+            }
+            ChatBarEvent::None => {
+                if state.quick_chat.is_empty() {
+                    let start = state.quick_timer.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= PIP_QUICK_IDLE {
+                        state.quick_open = false;
+                        state.quick_timer = None;
+                        state.events.push(PipEvent::QuickClosed);
+                    } else {
+                        ctx.request_repaint_after(PIP_QUICK_IDLE.saturating_sub(start.elapsed()));
+                    }
+                } else {
+                    state.quick_timer = None;
+                }
+            }
+        }
+    }
+    let setting = state.volume_overlay.clone();
+    let lang = state.lang.clone();
+    let volume = state.volume;
+    let volume_max = state.volume_max;
+    let muted = state.muted;
+    let quick_open = state.quick_open;
+    let (new_vol, toggle_mute) = crate::volume::show_pip_volume(
+        &ctx,
+        c,
+        &lang,
+        volume,
+        volume_max,
+        muted,
+        &setting,
+        quick_open,
+        &mut state.volume_flash,
+        r.center_bottom() - vec2(0., if quick_open { 142. } else { 54. }),
+    );
+    if toggle_mute {
+        state.muted = !state.muted;
+        state.events.push(PipEvent::Action(Action::ToggleMute));
+    }
+    if let Some(v) = new_vol {
+        state.volume = v;
+        state.muted = false;
+        state.events.push(PipEvent::SetVolume(v));
+    }
+    back |= drag.double_clicked() || ctx.input(|i| i.viewport().close_requested());
+    if back {
+        state.events.push(PipEvent::Exit);
+    }
+    if !state.events.is_empty() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    resize_edges(ui, r);
+}
+
+fn pip_controls(ui: &mut Ui, c: Palette, state: &mut PipState) -> bool {
+    let r = ui.max_rect();
+    let close = r.right_top() + vec2(-28., 28.);
+    card(ui, Rect::from_center_size(close, vec2(38., 38.)), c, 11);
+    let mut back = tool(ui, c, close, "x", &state.lang.tr(140)).clicked();
+    let rect = Rect::from_center_size(
+        r.center_bottom() - vec2(0., 47.),
+        vec2((r.width() - 24.).min(392.), 72.),
+    );
+    ui.interact(rect, ui.scope_id().with("pip-controls-bg"), Sense::click());
+    card(ui, rect, c, 14);
+    let y = rect.top() + 24.;
+    let start = rect.center().x - 84.;
+    for (index, (icon, id)) in [
+        ("back", 162),
+        if state.paused {
+            ("play", 102)
+        } else {
+            ("pause", 9131)
+        },
+        ("forward", 163),
+        ("pip", 158),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = pos2(start + index as f32 * 56., y);
+        if index == 1 {
+            ui.painter()
+                .circle_filled(at, 17., c.accent.gamma_multiply(0.24));
+        }
+        if tool(ui, c, at, icon, &state.lang.tr(id)).clicked() {
+            match index {
+                0 => state
+                    .events
+                    .push(PipEvent::Action(Action::SeekRelative(-10.))),
+                1 => state.events.push(PipEvent::Action(Action::TogglePause)),
+                2 => state
+                    .events
+                    .push(PipEvent::Action(Action::SeekRelative(10.))),
+                _ => back = true,
+            }
+        }
+    }
+    let line = rect.with_min_y(rect.bottom() - 28.).shrink2(vec2(12., 0.));
+    let duration = state.duration.max(0.);
+    let width = if duration >= 3600. { 56. } else { 42. };
+    let track = line.shrink2(vec2(width + 7., 0.));
+    let hit = ui
+        .interact(
+            track,
+            ui.scope_id().with("pip-seek"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let timeline = bar::Timeline {
+        left: track.left(),
+        right: track.right(),
+        duration,
+        chapters: state.chapters.as_slice(),
+    };
+    let mut pos = state.position.min(duration);
+    let mut seek = None;
+    if duration > 0.
+        && (hit.dragged() || hit.clicked() || hit.drag_stopped())
+        && let Some(pt) = hit.interact_pointer_pos()
+    {
+        pos = timeline.target(pt.x, hit.clicked(), timeline.seconds(pt.x));
+        if hit.clicked() || hit.drag_stopped() {
+            seek = Some(pos);
+        }
+    }
+    let y = line.center().y - 2.;
+    ui.painter().text(
+        pos2(line.left(), y),
+        Align2::LEFT_CENTER,
+        clock(pos),
+        crate::sidebar::medium(12.),
+        c.text,
+    );
+    ui.painter().text(
+        pos2(line.right(), y),
+        Align2::RIGHT_CENTER,
+        clock(duration),
+        crate::sidebar::medium(12.),
+        c.text,
+    );
+    let x = track.left() + track.width() * (pos / duration.max(1.)) as f32;
+    ui.painter()
+        .hline(track.x_range(), y, Stroke::new(4., c.border));
+    ui.painter()
+        .hline(track.left()..=x, y, Stroke::new(4., c.accent));
+    timeline.paint(ui.painter(), y, c.surface);
+    ui.painter()
+        .circle_filled(pos2(x, y), 4.5 + motion::hot(&hit) * 1.5, c.accent);
+    timeline.hint(hit);
+    if let Some(pos) = seek {
+        state
+            .events
+            .push(PipEvent::Action(Action::SeekAbsolute(pos)));
+    }
+    back
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,5 +1509,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pip_shortcuts_match_main_window_and_open_inline_quick_chat() {
+        let ctx = Context::default();
+        let lang = Catalog::bundled("English");
+        let palette = crate::palette::ThemeWatcher::new().update(&ctx, &Default::default());
+        let shared = Arc::new(Mutex::new(PipState {
+            palette: Some(palette),
+            connected: true,
+            ready: false,
+            ..PipState::new(lang)
+        }));
+        let key = |k: Key, pressed: bool, repeat: bool, modifiers: Modifiers| Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let step = |events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 325.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| render_pip(ui, &shared),
+            );
+            out.textures_delta.clear();
+            std::mem::take(&mut shared.lock().unwrap().events)
+        };
+
+        // Space when connected & unready sets Ready first; key repeat is ignored.
+        let events = step(vec![
+            key(Key::Space, true, false, Modifiers::NONE),
+            key(Key::Space, true, true, Modifiers::NONE),
+            key(Key::Space, false, false, Modifiers::NONE),
+        ]);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            PipEvent::Action(Action::SetReady(true))
+        ));
+
+        // Modifiers on single-key shortcuts are ignored.
+        assert!(
+            step(vec![
+                key(Key::Space, true, false, Modifiers::ALT),
+                key(Key::Space, false, false, Modifiers::ALT),
+                key(Key::P, true, false, Modifiers::SHIFT),
+                key(Key::P, false, false, Modifiers::SHIFT),
+                key(Key::R, true, false, Modifiers::CTRL),
+                key(Key::R, false, false, Modifiers::CTRL),
+            ])
+            .is_empty()
+        );
+
+        // Ready user toggling Space -> TogglePause; R -> CycleRepeat.
+        shared.lock().unwrap().ready = true;
+        let events = step(vec![
+            key(Key::Space, true, false, Modifiers::NONE),
+            key(Key::Space, false, false, Modifiers::NONE),
+            key(Key::R, true, false, Modifiers::NONE),
+            key(Key::R, true, true, Modifiers::NONE),
+            key(Key::R, false, false, Modifiers::NONE),
+        ]);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], PipEvent::Action(Action::TogglePause)));
+        assert!(matches!(events[1], PipEvent::Action(Action::CycleRepeat)));
+
+        // Enter opens quick chat directly over PiP without exiting PiP.
+        let events = step(vec![
+            key(Key::Enter, true, false, Modifiers::NONE),
+            key(Key::Enter, false, false, Modifiers::NONE),
+        ]);
+        assert!(events.is_empty());
+        assert!(shared.lock().unwrap().quick_open);
+
+        // Escape closes PiP quick chat first; second Escape exits PiP.
+        let events = step(vec![
+            key(Key::Escape, true, false, Modifiers::NONE),
+            key(Key::Escape, false, false, Modifiers::NONE),
+        ]);
+        assert!(matches!(events.as_slice(), [PipEvent::QuickClosed]));
+        assert!(!shared.lock().unwrap().quick_open);
+        let events = step(vec![
+            key(Key::Escape, true, false, Modifiers::NONE),
+            key(Key::Escape, false, false, Modifiers::NONE),
+        ]);
+        assert!(matches!(events.as_slice(), [PipEvent::Exit]));
     }
 }

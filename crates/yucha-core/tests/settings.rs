@@ -18,7 +18,7 @@ fn existing_config_round_trips_and_keeps_private_permissions() {
         "connection": {"host":"syncplay.pl", "name":"Игрок", "password":" padded ", "room":"Кино", "port":"8999"},
         "appearance": {"chatFontSize":18, "language":"Russian", "youtubeQuality":1440, "mainPanel":"left",
                        "accentColor2":"#ABCDEF", "fastforwardOnDesync":false, "slowOnDesync":false,
-                       "devTab":true, "dev":{"alfa":{"size":18}, "panel_drag":false}, "future": {"key":1}},
+                       "devTab":true, "dev":{"bar_alpha":75, "panel_drag":false}, "future": {"key":1}},
         "extension": [1,2,3]
     });
     fs::write(&path, previous.to_string()).unwrap();
@@ -83,42 +83,32 @@ fn malformed_fields_do_not_discard_valid_neighbors() {
     assert_eq!(a.sub_font, "DejaVu Sans");
     assert_eq!(a.chat_color, "#A47B10");
     assert_eq!(a.theme, "dark");
-    assert_eq!(a.style, "modern");
     assert_eq!(a.main_panel, "right");
     assert_eq!(a.youtube_quality, 720);
     assert_eq!(a.volume_ceiling(), 155);
     assert!(a.autoplay_next && !a.check_updates);
     assert_eq!(
         serde_json::to_value(a).unwrap()["dev"],
-        json!({
-            "bar":160, "settings_w":580, "panel_alpha":0, "gamma":96, "bar_min":3840,
-            "chat_max":2160, "panel_center":true, "alfa":{"size":96, "family":"Demo Sans"},
-            "bar_buttons":{"volume":false}
-        })
+        json!({ "panel_alpha": 0 })
     );
 }
 
 #[test]
-fn dev_edits_are_sparse_and_inherit_regular_preferences() {
+fn dev_edits_are_sparse_and_drop_defaults() {
     let mut look = Appearance::default();
-    look.ui_font_size = 16;
-    look.sub_color = "#89ABCD".into();
-    let seed = look.dev_values("Demo Sans");
-    assert_eq!(seed["ui"]["size"], 16);
-    assert_eq!(seed["sub"]["dark"], "#89ABCD");
-    look.edit_dev("Demo Sans", &seed);
+    let seed = look.dev_values();
+    assert_eq!(seed["bar_alpha"], 90);
+    assert_eq!(seed["panel_drag"], true);
+    look.edit_dev(&seed);
     assert_eq!(serde_json::to_value(&look).unwrap()["dev"], json!({}));
-    let patch = json!({"gamma":18, "alfa":{"bold":true}, "face":{"border":{"dark":"#123456"}}});
-    look.edit_dev("Demo Sans", &patch);
+    let patch = json!({"bar_alpha": 75, "panel_drag": false});
+    look.edit_dev(&patch);
     assert_eq!(serde_json::to_value(&look).unwrap()["dev"], patch);
-    look.edit_dev("Demo Sans", &json!({"gamma":10}));
+    look.edit_dev(&json!({"bar_alpha": 90}));
     let saved = serde_json::to_value(&look).unwrap();
-    assert!(saved["dev"].get("gamma").is_none());
-    assert_eq!(saved["dev"]["alfa"]["bold"], true);
-    assert_eq!(
-        look.dev_values("Demo Sans")["face"]["border"]["light"],
-        "#D9D3C7"
-    );
+    assert!(saved["dev"].get("bar_alpha").is_none());
+    assert_eq!(saved["dev"]["panel_drag"], false);
+    assert_eq!(look.dev_values()["osd_alpha"], 90);
 }
 
 #[test]
@@ -133,7 +123,7 @@ fn resets_commit_immediately_without_writing_dialog_previews_or_erasing_room_log
     draft.appearance.slow_on_desync = false;
     draft.appearance.fastforward_on_desync = false;
     draft.appearance.ui_font_size = 16;
-    draft.appearance.edit_dev("Sans", &json!({"gamma": 18}));
+    draft.appearance.edit_dev(&json!({"bar_alpha": 70}));
     store.save(&draft).unwrap();
     draft.connection.host = "unsaved".into();
     draft.appearance.ui_font_size = 15;

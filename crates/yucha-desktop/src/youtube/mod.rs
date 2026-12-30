@@ -21,16 +21,13 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-use syncplay_client::{Proxy, ProxyKind};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle, time::timeout};
-use url::Url;
 use yucha_core::playlist::video_url;
 use yucha_youtube::{ClientOptions, YoutubeClient, challenge::ChallengeSolver};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     InvalidUrl,
-    Proxy,
     Unavailable,
     LoginRequired,
     Verification,
@@ -94,53 +91,20 @@ pub(crate) fn self_test() -> bool {
 #[derive(Clone, PartialEq, Eq)]
 struct Request {
     watch: String,
-    proxy: Option<Url>,
     session: Option<browser::Session>,
 }
 
-pub(crate) fn route(settings: Proxy) -> Result<Url, Error> {
-    let protocol = match settings.kind {
-        ProxyKind::Http => "http",
-        ProxyKind::Https => "https",
-        ProxyKind::Socks5 => "socks5h",
-        ProxyKind::Blocked => return Err(Error::Proxy),
-    };
-    let host = settings.host.trim();
-    if settings.port == 0 || host.is_empty() || host.contains(['/', '?', '#', '@', '\\']) {
-        return Err(Error::Proxy);
-    }
-    let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-        format!("[{ip}]")
-    } else {
-        host.to_owned()
-    };
-    let mut url =
-        Url::parse(&format!("{protocol}://{host}:{}", settings.port)).map_err(|_| Error::Proxy)?;
-    if !settings.username.is_empty() || !settings.password.is_empty() {
-        url.set_username(&settings.username)
-            .map_err(|_| Error::Proxy)?;
-        url.set_password(Some(&settings.password))
-            .map_err(|_| Error::Proxy)?;
-    }
-    Ok(url)
-}
-
-fn client(proxy: Option<&Url>) -> Result<ClientBuilder, Error> {
-    let mut builder = Client::builder()
+fn client() -> Result<ClientBuilder, Error> {
+    Ok(Client::builder()
         .no_proxy()
         .https_only(true)
         .tcp_nodelay(true)
         .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(6))
         .read_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(reqwest::Proxy::all(proxy.clone()).map_err(|_| Error::Proxy)?);
-    } else {
+        .redirect(reqwest::redirect::Policy::none())
         // Keep metadata and both tracks on the same address family, as in v0.18.1.
-        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    }
-    Ok(builder)
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)))
 }
 
 // File identity and timestamps only. Cached URLs must not survive a replaced cookie export.
@@ -193,7 +157,6 @@ const LIFETIME: Duration = Duration::from_secs(30 * 60);
 // A checked login can be used once to reopen the exact video that prompted it.
 pub struct Verified {
     pub session: browser::Session,
-    proxy: Option<Url>,
     cookies: String,
 }
 
@@ -207,28 +170,17 @@ impl Verified {
     pub(crate) fn fixture(session: browser::Session) -> Self {
         Self {
             session,
-            proxy: None,
             cookies: String::new(),
         }
     }
-}
-
-struct MediaConnection {
-    proxy: Option<Url>,
-    client: Client,
-}
-
-struct ExtractorConnection {
-    proxy: Option<Url>,
-    client: YoutubeClient,
 }
 
 #[derive(Clone)]
 struct Cache {
     solver: ChallengeSolver,
     trace: crate::diagnostics::Trace,
-    extractor: Arc<Mutex<Option<ExtractorConnection>>>,
-    media: Arc<Mutex<Option<MediaConnection>>>,
+    extractor: Arc<Mutex<Option<YoutubeClient>>>,
+    media: Arc<Mutex<Option<Client>>>,
     entries: Arc<Mutex<VecDeque<Cached>>>,
 }
 
@@ -263,44 +215,31 @@ fn player_cache_dir() -> Option<std::path::PathBuf> {
 }
 
 impl Cache {
-    // Reuse HTTP/2 connections and player JS cache per route. Cookies are passed per call.
-    fn extractor(&self, proxy: &Option<Url>) -> Result<YoutubeClient, Error> {
+    // Reuse HTTP/2 connections and player JS cache. Cookies are passed per call.
+    fn extractor(&self) -> Result<YoutubeClient, Error> {
         let mut current = self.extractor.lock().map_err(|_| Error::Network)?;
-        if let Some(conn) = current.as_ref()
-            && conn.proxy == *proxy
-        {
-            return Ok(conn.client.clone());
+        if let Some(client) = current.as_ref() {
+            return Ok(client.clone());
         }
-        let options = ClientOptions {
-            proxy: proxy.clone(),
-            ..Default::default()
-        };
-        let client = YoutubeClient::with_shared_solver(options, self.solver.clone())
-            .map_err(|e| formats::client_error(e, false))?;
-        *current = Some(ExtractorConnection {
-            proxy: proxy.clone(),
-            client: client.clone(),
-        });
+        let client =
+            YoutubeClient::with_shared_solver(ClientOptions::default(), self.solver.clone())
+                .map_err(|e| formats::client_error(e, false))?;
+        *current = Some(client.clone());
         Ok(client)
     }
 
-    // Reuse idle media connections on this route. Never store account headers here.
-    fn media(&self, proxy: &Option<Url>) -> Result<Client, Error> {
+    // Reuse idle media connections. Never store account headers here.
+    fn media(&self) -> Result<Client, Error> {
         let mut current = self.media.lock().map_err(|_| Error::Network)?;
-        if let Some(media) = current.as_ref()
-            && media.proxy == *proxy
-        {
-            return Ok(media.client.clone());
+        if let Some(client) = current.as_ref() {
+            return Ok(client.clone());
         }
-        let client = client(proxy.as_ref())?
+        let client = client()?
             .referer(false)
             .redirect(relay::media_redirects())
             .build()
             .map_err(|_| Error::Unavailable)?;
-        *current = Some(MediaConnection {
-            proxy: proxy.clone(),
-            client: client.clone(),
-        });
+        *current = Some(client.clone());
         Ok(client)
     }
 
@@ -494,16 +433,14 @@ impl Resolver {
     pub fn check_profile(
         &mut self,
         session: browser::Session,
-        proxy: Option<Proxy>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Verified, Error>>, Error> {
-        let proxy = proxy.map(route).transpose()?;
         let (mut sender, receiver) = tokio::sync::oneshot::channel();
         let ctx = self.ctx.clone();
         self.runtime()?.spawn(async move {
             tokio::select! {
                 _ = sender.closed() => (),
                 result = timeout(Duration::from_secs(30), auth::cookies(&session)) => {
-                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|cookies| Verified { session, proxy, cookies }));
+                    let _ = sender.send(result.unwrap_or(Err(Error::Timeout)).map(|cookies| Verified { session, cookies }));
                     ctx.request_repaint();
                 }
             }
@@ -516,7 +453,7 @@ impl Resolver {
     }
 
     /// Pre-warm the embedded QuickJS-NG worker and cached player script without
-    /// making any network request or touching cookies or proxy settings.
+    /// making any network request or touching cookies.
     pub fn warm_link(&mut self, _height: u16) {
         let solver = self.cache.solver.clone();
         if let Ok(runtime) = self.runtime() {
@@ -541,11 +478,9 @@ impl Resolver {
     pub fn prepare_added(
         &mut self,
         height: u16,
-        proxy: Option<Proxy>,
         session: Option<browser::Session>,
         local: impl Fn(&str) -> bool,
     ) -> Option<(String, String)> {
-        let proxy = proxy.map(route).transpose().ok()?;
         let mut update = None;
         if let Some(extra) = &mut self.extra {
             let watch = extra.request.watch.clone();
@@ -553,7 +488,6 @@ impl Resolver {
                 && extra.matches(
                     &Request {
                         watch: watch.clone(),
-                        proxy: proxy.clone(),
                         session: session.clone(),
                     },
                     height,
@@ -572,17 +506,7 @@ impl Resolver {
         }
         while let Some(watch) = self.queued.pop_front() {
             if local(&watch) {
-                self.extra = self
-                    .prepare(
-                        Request {
-                            watch,
-                            proxy,
-                            session,
-                        },
-                        height,
-                        0,
-                    )
-                    .ok();
+                self.extra = self.prepare(Request { watch, session }, height, 0).ok();
                 break;
             }
         }
@@ -593,17 +517,11 @@ impl Resolver {
         &mut self,
         watch: &str,
         height: u16,
-        proxy: Option<Proxy>,
         session: Option<browser::Session>,
     ) -> Result<Option<String>, Error> {
         let watch = video_url(watch).ok_or(Error::InvalidUrl)?;
-        let proxy = proxy.map(route).transpose()?;
         self.queued.retain(|url| url != &watch);
-        let request = Request {
-            watch,
-            proxy,
-            session,
-        };
+        let request = Request { watch, session };
         if self
             .extra
             .as_ref()
@@ -683,14 +601,12 @@ impl Resolver {
         watch: &str,
         height: u16,
         audio: Option<String>,
-        proxy: Option<Proxy>,
         session: Option<browser::Session>,
         mode: Mode,
     ) -> Result<(), Error> {
         self.cancel();
         let request = Request {
             watch: video_url(watch).ok_or(Error::InvalidUrl)?,
-            proxy: proxy.map(route).transpose()?,
             session,
         };
         self.start(request, height, audio, mode)
@@ -700,17 +616,11 @@ impl Resolver {
         &mut self,
         watch: &str,
         height: u16,
-        proxy: Option<Proxy>,
         verified: Verified,
         audio: Option<String>,
     ) -> Result<(), Error> {
-        let proxy = proxy.map(route).transpose()?;
-        if proxy != verified.proxy {
-            return Err(Error::Proxy);
-        }
         let request = Request {
             watch: video_url(watch).ok_or(Error::InvalidUrl)?,
-            proxy,
             session: Some(verified.session),
         };
         self.cancel();
@@ -830,7 +740,7 @@ async fn resolve(
     mode: Mode,
     progress: Option<&watch::Sender<Progress>>,
 ) -> Result<Stream, Error> {
-    let media = cache.media(&request.proxy)?;
+    let media = cache.media()?;
     if matches!(&mode, Mode::Recover(r) if r.limited()) {
         return Err(Error::TryLater);
     }
@@ -941,17 +851,13 @@ async fn fetch_source(
         }
         (None, _) => None,
     };
-    cache.trace.record(if source.proxy.is_some() {
-        "YouTube via proxy"
-    } else {
-        "YouTube direct"
-    });
+    cache.trace.record("YouTube direct");
     cache.trace.record(if cookies.is_some() {
         "YouTube session"
     } else {
         "YouTube guest"
     });
-    let extractor = cache.extractor(&source.proxy)?;
+    let extractor = cache.extractor()?;
     let opening = matches!(mode, Mode::Play | Mode::AfterLogin(_));
     let signed = cookies.is_some();
     let (info, metrics) = match extractor
@@ -1105,7 +1011,6 @@ mod tests {
     fn request(index: usize) -> Request {
         Request {
             watch: format!("https://www.youtube.com/watch?v={index:011}"),
-            proxy: None,
             session: None,
         }
     }
@@ -1142,11 +1047,9 @@ mod tests {
     async fn stale_profile_uses_public_playback_without_repeating_the_signed_request() {
         let mut req = request(0);
         req.session = Some(browser::Session::Imported("fixture".into()));
-        req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
         for cause in [Error::Profile, Error::Cookies] {
             let calls = std::cell::RefCell::new(Vec::new());
             open_source(&req, &Mode::Switch, async |source| {
-                assert_eq!(source.proxy, req.proxy);
                 calls.borrow_mut().push(source.session.is_some());
                 if source.session.is_some() {
                     Err(cause)
@@ -1233,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn format_cache_is_lru_expires_and_isolates_profiles_and_routes() {
+    fn format_cache_is_lru_expires_and_isolates_profiles() {
         let cache = Cache::default();
         for index in 0..MAX_CACHED {
             seed(&cache, request(index));
@@ -1244,9 +1147,6 @@ mod tests {
         assert!(cache.get(&request(1)).is_none());
         assert!(Arc::ptr_eq(&hit, &cache.get(&first).unwrap()));
         let mut other = first.clone();
-        other.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
-        assert!(cache.get(&other).is_none());
-        other.proxy = None;
         other.session = Some(browser::Session::Imported("test".into()));
         assert!(cache.get(&other).is_none());
         cache.remove(&request(2));
@@ -1405,7 +1305,7 @@ mod tests {
             task,
         });
         sender.send(Some(Ok("ready".to_owned()))).unwrap();
-        let title = resolver.prepare_next(&req.watch, 720, None, None).unwrap();
+        let title = resolver.prepare_next(&req.watch, 720, None).unwrap();
         assert_eq!(title.as_deref(), Some("ready"));
         assert!(!resolver.pending());
         resolver.invalidate();
@@ -1415,14 +1315,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_saved_profile_keeps_the_public_fallback_on_the_same_proxy() {
+    async fn missing_saved_profile_falls_back_to_public() {
         let temp = tempfile::tempdir().unwrap();
         let mut req = request(42);
         req.session = Some(browser::Session::Browser {
             key: "firefox",
             path: temp.path().join("missing"),
         });
-        req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
         let public = open_source(&req, &Mode::Play, async |source| {
             if let Some(session) = &source.session {
                 auth::cookies(session).await?;
@@ -1432,7 +1331,6 @@ mod tests {
         .await
         .unwrap();
         assert!(public.session.is_none());
-        assert_eq!(public.proxy, req.proxy);
         assert_eq!(public.watch, req.watch);
     }
 
@@ -1440,7 +1338,6 @@ mod tests {
     async fn recovery_discards_stale_sources_before_requesting_new_formats() {
         let mut req = request(42);
         req.watch = "invalid".into();
-        req.proxy = Some(Url::parse("http://127.0.0.1:8080").unwrap());
         let cache = Cache::default();
         seed(&cache, req.clone());
         let result = resolve(
@@ -1457,59 +1354,13 @@ mod tests {
     }
 
     #[test]
-    fn guest_connections_are_isolated_by_proxy_and_never_used_for_changed_logins() {
-        let cache = Cache::default();
-        cache.media(&None).unwrap();
-        let other = Some(Url::parse("http://127.0.0.1:8080").unwrap());
-        cache.media(&other).unwrap();
-        assert_eq!(cache.media.lock().unwrap().as_ref().unwrap().proxy, other);
+    fn reject_invalid_urls_before_starting_any_resolver() {
         let mut resolver = Resolver::new(&egui::Context::default());
-        let mut login = Verified::fixture(browser::Session::Imported("fixture".into()));
-        login.proxy = other;
         assert_eq!(
-            resolver.after_login(&request(1).watch, 720, None, login, None),
-            Err(Error::Proxy)
-        );
-        assert!(!resolver.pending());
-    }
-
-    #[test]
-    fn reject_bad_routes_before_starting_any_resolver() {
-        let mut proxy = Proxy {
-            kind: ProxyKind::Blocked,
-            host: "::1".into(),
-            port: 1080,
-            username: "test user".into(),
-            password: String::new(),
-        };
-        let mut resolver = Resolver::new(&egui::Context::default());
-        let video = "https://youtu.be/aqz-KE-bpKQ";
-        assert!(matches!(
-            resolver.check_profile(
-                browser::Session::Imported("missing".into()),
-                Some(proxy.clone())
-            ),
-            Err(Error::Proxy)
-        ));
-        assert!(resolver.runtime.is_none());
-        assert_eq!(
-            resolver.request(video, 720, None, Some(proxy.clone()), None, Mode::Play),
-            Err(Error::Proxy)
-        );
-        assert_eq!(
-            resolver.request("https://example.com/", 720, None, None, None, Mode::Play),
+            resolver.request("https://example.com/", 720, None, None, Mode::Play),
             Err(Error::InvalidUrl)
         );
+        assert!(resolver.runtime.is_none());
         assert!(!resolver.pending());
-        proxy.kind = ProxyKind::Socks5;
-        let endpoint = route(proxy.clone()).unwrap();
-        assert_eq!(endpoint.scheme(), "socks5h");
-        assert_eq!(endpoint.host_str(), Some("[::1]"));
-        assert_eq!(endpoint.username(), "test%20user");
-        proxy.host = "valid.example@other.example".into();
-        assert_eq!(route(proxy.clone()), Err(Error::Proxy));
-        proxy.host = "valid.example".into();
-        proxy.port = 0;
-        assert_eq!(route(proxy), Err(Error::Proxy));
     }
 }

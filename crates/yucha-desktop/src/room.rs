@@ -17,7 +17,15 @@ pub struct Message {
     pub name: String,
     pub text: String,
     pub icon: &'static str,
+    pub born: Instant,
     pub at: Instant,
+}
+
+#[derive(Default)]
+pub struct RoomOutcome {
+    pub start_playback: bool,
+    pub join_notice: Option<String>,
+    pub connected_now: bool,
 }
 
 #[derive(Default)]
@@ -73,11 +81,13 @@ impl Session {
 
     fn status(&mut self, name: &str, text: String) {
         if !text.trim().is_empty() {
+            let now = Instant::now();
             self.history(Message {
                 name: name.into(),
                 text,
                 icon: "info",
-                at: Instant::now(),
+                born: now,
+                at: now,
             });
         }
     }
@@ -86,17 +96,52 @@ impl Session {
         if text.trim().is_empty() {
             return;
         }
+        let now = Instant::now();
         let message = Message {
             name: name.into(),
             text,
             icon,
-            at: Instant::now(),
+            born: now,
+            at: now,
         };
         self.history(message.clone());
         if self.notices.len() >= 6 {
             self.notices.pop_front();
         }
         self.notices.push_back(message);
+    }
+
+    /// Update the newest visible seek toast instead of stacking rapid seeks.
+    pub fn say_seek(&mut self, name: &str, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let message = Message {
+            name: name.into(),
+            text: text.clone(),
+            icon: "seek",
+            born: now,
+            at: now,
+        };
+        self.history(message.clone());
+        if let Some(last) = self.notices.back_mut()
+            && last.icon == "seek"
+            && now.saturating_duration_since(last.at) < NOTICE
+        {
+            last.name = name.into();
+            last.text = text;
+            last.at = now;
+            return;
+        }
+        if self.notices.len() >= 6 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(message);
+    }
+
+    pub fn note_local_pause(&mut self, paused: bool) {
+        self.paused = Some(paused);
     }
 
     fn enter_room(&mut self, room: String, lang: &Catalog) {
@@ -122,7 +167,8 @@ impl Session {
                 .iter()
                 .any(|u| u.username == self.name && u.ready == Some(true))
     }
-    pub fn changed(&mut self, event: Event, lang: &Catalog) {
+    pub fn changed(&mut self, event: Event, lang: &Catalog) -> RoomOutcome {
+        let mut outcome = RoomOutcome::default();
         match event {
             Event::Connecting { .. } => self.connecting = true,
             Event::Connected {
@@ -132,6 +178,7 @@ impl Session {
                 features,
                 ..
             } => {
+                outcome.connected_now = !self.connected;
                 self.connecting = false;
                 self.connected = true;
                 self.nudge = features.nudge;
@@ -214,11 +261,13 @@ impl Session {
                         .map(|u| (u.username.as_str(), u.ready == Some(true))),
                 );
                 if let Some(note) = updates.join_notice(lang) {
-                    self.say("", note, "users");
+                    self.say("", note.clone(), "users");
+                    outcome.join_notice = Some(note);
                 }
                 if updates.alone_on_entry {
                     self.say("", lang.tr(110).into_owned(), "users");
                 }
+                outcome.start_playback = updates.start_playback;
                 self.ready_since.retain(|n, _| {
                     users
                         .iter()
@@ -248,7 +297,7 @@ impl Session {
                     && name != self.name
                 {
                     if seek {
-                        self.say(&name, lang.trf(9604, &[&clock(playback.position)]), "seek");
+                        self.say_seek(&name, lang.trf(9604, &[&clock(playback.position)]));
                     } else if changed {
                         self.playback_note(&name, playback.paused, playback.position, lang);
                     }
@@ -266,6 +315,7 @@ impl Session {
             }
             _ => {}
         }
+        outcome
     }
     pub fn playback_note(&mut self, name: &str, paused: bool, position: f64, lang: &Catalog) {
         if paused {
@@ -351,5 +401,62 @@ mod tests {
         assert_eq!(s.ready_since["A"], at);
         s.changed(Event::Disconnected, &lang);
         assert!(s.ready_since.is_empty() && s.users.is_empty());
+    }
+
+    #[test]
+    fn rapid_seek_toasts_replace_in_place_without_resetting_born() {
+        let mut s = Session::default();
+        s.say_seek("A", "0:10 → 0:15".into());
+        assert_eq!(s.notices.len(), 1);
+        let born = s.notices[0].born;
+        std::thread::sleep(Duration::from_millis(5));
+        s.say_seek("A", "0:15 → 0:20".into());
+        assert_eq!(s.notices.len(), 1);
+        assert_eq!(s.notices[0].text, "0:15 → 0:20");
+        assert_eq!(s.notices[0].born, born);
+        assert!(s.notices[0].at >= born);
+        assert_eq!(s.chat.len(), 2);
+
+        s.say("A", "hello".into(), "");
+        s.say_seek("A", "0:20 → 0:25".into());
+        assert_eq!(s.notices.len(), 3);
+    }
+
+    #[test]
+    fn room_outcome_signals_autoplay_on_all_ready_and_join_notices() {
+        let lang = Catalog::bundled("English");
+        let mut s = Session {
+            name: "Me".into(),
+            ..Default::default()
+        };
+        let me_unready = User {
+            username: "Me".into(),
+            ready: Some(false),
+            ..Default::default()
+        };
+        let out = s.changed(Event::Users(vec![me_unready]), &lang);
+        assert!(!out.start_playback);
+        assert!(out.join_notice.is_none());
+
+        let me_ready = User {
+            username: "Me".into(),
+            ready: Some(true),
+            ..Default::default()
+        };
+        let out = s.changed(Event::Users(vec![me_ready.clone()]), &lang);
+        assert!(out.start_playback);
+
+        let friend_unready = User {
+            username: "Friend".into(),
+            ready: Some(false),
+            ..Default::default()
+        };
+        let out = s.changed(Event::Users(vec![me_ready.clone(), friend_unready]), &lang);
+        assert!(!out.start_playback);
+        assert_eq!(out.join_notice.as_deref(), Some("Friend joined"));
+
+        // Departure must not trigger autoplay even if remaining user is ready.
+        let out = s.changed(Event::Users(vec![me_ready]), &lang);
+        assert!(!out.start_playback);
     }
 }

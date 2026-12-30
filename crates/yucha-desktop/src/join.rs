@@ -54,10 +54,11 @@ impl App {
     }
 
     fn leave_session(&mut self) {
-        self.services.connect_after_start = false;
         self.session = Session::default();
         self.chat.clear();
+        self.quick_chat.clear();
         self.quick = false;
+        self.quick_timer = None;
     }
 
     pub fn room_choice(&mut self, choice: Choice) {
@@ -200,16 +201,8 @@ impl App {
                 requested: false,
             }
         } else {
-            if self.services.starting(true) {
-                form.error = Some(191);
-                return;
-            }
-            let Ok(proxy) = self.services.proxy(true) else {
-                form.error = Some(9124);
-                return;
-            };
             let mut session = Box::<Session>::default();
-            session.connect(&next, proxy, &self.lang);
+            session.connect(&next, None, &self.lang);
             if session.client.is_none() {
                 form.error = Some(8);
                 return;
@@ -242,7 +235,6 @@ impl App {
             self.session = *session;
         }
         self.session.send(Command::Media(self.media()), &self.lang);
-        self.services.connect_after_start = false;
         self.chat.clear();
         self.joining.dismiss();
     }

@@ -6,7 +6,6 @@
 use super::{Error, Resolver, client};
 use reqwest::{Client, StatusCode};
 use std::{fmt::Write as _, io::Write as _, time::Duration};
-use syncplay_client::Proxy;
 use tempfile::NamedTempFile;
 use tokio::sync::oneshot;
 use url::Url;
@@ -145,10 +144,8 @@ impl Caption {
         Ok(data)
     }
 
-    async fn download(self, proxy: Option<Url>) -> Result<CaptionFile, Error> {
-        let http = client(proxy.as_ref())?
-            .build()
-            .map_err(|_| Error::Unavailable)?;
+    async fn download(self) -> Result<CaptionFile, Error> {
+        let http = client()?.build().map_err(|_| Error::Unavailable)?;
         for delay in [0, 350, 700] {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -414,14 +411,13 @@ pub struct CaptionFile {
 pub type CaptionJob = oneshot::Receiver<Result<CaptionFile, Error>>;
 
 impl Resolver {
-    pub fn caption(&mut self, caption: Caption, proxy: Option<Proxy>) -> Result<CaptionJob, Error> {
-        let proxy = proxy.map(super::route).transpose()?;
+    pub fn caption(&mut self, caption: Caption) -> Result<CaptionJob, Error> {
         let (mut sender, receiver) = oneshot::channel();
         let ctx = self.ctx.clone();
         self.runtime()?.spawn(async move {
             tokio::select! {
                 _ = sender.closed() => (),
-                result = caption.download(proxy) => {
+                result = caption.download() => {
                     let _ = sender.send(result);
                     ctx.request_repaint();
                 }

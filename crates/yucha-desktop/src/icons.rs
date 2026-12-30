@@ -296,9 +296,13 @@ pub fn paint(p: &Painter, name: &str, center: Pos2, size: f32, color: Color32) {
             }
         }
         "play" => path(&[(6., 4.), (19., 12.), (6., 20.), (6., 4.)]),
-        "seek" => {
+        "seek" | "arrow-right" => {
             path(&[(4., 12.), (20., 12.)]);
             path(&[(13., 5.), (20., 12.), (13., 19.)]);
+        }
+        "arrow-left" => {
+            path(&[(20., 12.), (4., 12.)]);
+            path(&[(11., 5.), (4., 12.), (11., 19.)]);
         }
         _ => {}
     }
