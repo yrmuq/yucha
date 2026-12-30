@@ -28,4 +28,4 @@ jobs:
       commit: ${{ inputs.commit || '' }}
       tag: ${{ github.event.workflow_run.display_title || '' }}
     secrets:
-      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
+      FLATPAK_GPG_KEY: ${{ secrets.YUCHA_FLATPAK_GPG_KEY }}

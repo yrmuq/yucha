@@ -9,34 +9,36 @@
 ---
 
 > [!NOTE]
-> yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving the `Room` connection. Both Reset buttons save immediately; `Cancel` does not undo a reset.
+> AppImage and Flatpak builds from this branch run the Rust desktop. Development builds use a separate profile. You can try them alongside your stable player without changing its settings or room.
+>
+> yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving saved rooms. Both Reset buttons save immediately. `Cancel` does not undo a reset.
 
 ---
 
 > [!WARNING]
-> yucha incorporates an unmodified `Syncplay` client and bundles `libmpv`. Redistribution must retain the applicable license and attribution notices and provide corresponding source where required by the GPL. See the [third-party notices](NOTICE).
+> yucha bundles `libmpv`. Redistribution must retain the applicable license and attribution notices and provide corresponding source where required by the GPL. See the [third-party notices](NOTICE).
 
 ---
 
-yucha is a Linux media player for synchronized viewing of local files and YouTube videos. It embeds `libmpv` for playback and the `Syncplay` client for rooms, playlists, and chat, keeping playback and room controls in one Qt window.
+yucha is a Linux media player for watching local files and YouTube together. Its Rust client speaks the Syncplay protocol. The egui window combines video, playback controls, the playlist, and room chat.
 
-<p align="center">
-  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
-</p>
+<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
 
 ---
 
 ## Features
 
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
-- Shared playlist, chat, readiness states, and playback synchronization in one window.
-- YouTube quality selection from `480p`, audio-language selection, and subtitles in the system language and English.
-- Browser-session import for YouTube; imported cookies are stored locally and can be removed.
-- Buffered YouTube ranges displayed in gray on the seek bar.
-- Optional proxy for YouTube, update checks and room connections. If the selected proxy fails, requests routed through it stop. Manual HTTP and HTTPS proxies are checked with a CONNECT request to `www.youtube.com:443`.
+- Share YouTube links in a room, chat, signal readiness, and synchronize playback.
+- Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Choose audio and subtitle tracks on local files and YouTube videos when available. YouTube lists English and system-language subtitles, preferring authored tracks to automatic ones. Only the selected track downloads. Click a chapter mark in the main window or Picture-in-Picture to jump to its start.
+- Yucha prioritizes the new position after a seek. Opening the link dialog warms the embedded QuickJS-NG solver and cached player script without making network requests or reading cookies. Playback takes priority over background lookups. If a track is slow to respond, the player tries another encoding while the first one is still loading. Your selected language and manual quality setting stay in effect. When you add YouTube links, Yucha starts looking up their tracks and buffers the start of the next video. It uses your imported session for links you add yourself. You can open that video as soon as its track list arrives, while audio and video are still loading. Yucha can reuse links for up to 30 minutes and refreshes them on demand if YouTube sets an earlier expiry. Importing a new copy of your YouTube cookies invalidates cached links.
+- The player uses hardware decoding when supported and switches to software if needed.
+- Yucha opens YouTube videos natively in Rust using yt-dlp's client profiles and bundled `yt-dlp-ejs` challenge solver running inside embedded QuickJS-NG. It queries clients in parallel, compresses API and player transfers, caches preprocessed player scripts per channel on disk and keeps compiled solver functions warm in memory. It supports direct files and unencrypted on-demand HLS and static DASH streams, including separate audio. It loads the next parts in parallel and can switch to another available stream after an interruption, keeping the quality, language, playback position and pause state. After 15 seconds of steady playback, it can recover again if another interruption occurs. No Python or external JavaScript executable is required.
+- Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
 - Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
-- Persistent appearance settings, system/light/dark themes, and system or manual interface language selection.
-- Background notifications and prevention of automatic sleep during playback.
+- Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
+- Desktop notifications for background chat and sleep inhibition during playback.
+- Toggle animations and Material You in Theme. On KDE Plasma, Material You samples the active wallpaper on the primary display independently of the desktop accent. The selected theme controls brightness. Drop an image on the Theme tab to use it instead, or choose Desktop wallpaper to follow wallpaper changes again.
 
 ---
 
@@ -45,30 +47,61 @@ yucha is a Linux media player for synchronized viewing of local files and YouTub
 
 | Input | Action |
 | --- | --- |
-| `Drag & Drop` / `Open With` / playlist `+` | Add local media. The first item opens paused; later additions leave playback unchanged. |
-| Playlist link icon | Add a YouTube URL. Each room participant needs the same video. |
-| Share icon | Send the current YouTube link to the room. Incoming links open paused in an empty playlist and leave existing playback unchanged. |
+| `Drag & Drop` / `Open With` / playlist `+` | Add local media on Wayland or X11. The first item opens paused. Later additions leave playback unchanged. |
+| `Ctrl+L` / playlist link icon | Right-click the link field to replace its contents with the clipboard text. Press `Enter` or click the add button to add the video. |
+| Click another participant in `Users` | Send a private desktop alert when the server and recipient support Yucha alerts. Sound follows desktop notification settings. Standard Syncplay servers ignore the click. |
+| Share icon | Send the current YouTube link to the room. Joining or reconnecting does not import the room’s previous video. A newly shared link opens paused if your playlist is empty. Otherwise it goes into the playlist and leaves playback unchanged. If someone in the room is already watching it, playback joins them at their position. |
 | `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
 | `Right Click` on main video / playback button | Toggle playback. |
 | `Right Click` on Picture-in-Picture | Open the KDE window menu, including `Keep Above`. |
 | Physical `P` key / minimize with media open | Move the video into a separate frameless window. Drag the video to move it; drag any edge or corner to resize it. Controls appear on hover and remain visible for three seconds. Press `P`, double-click the video, use the up-arrow button, or close the small window to return. Playback and the room connection continue. |
 | Click / drag the PiP progress thumb | Seek to that position. |
 | `Double Click` | Toggle fullscreen outside Picture-in-Picture. |
+| Left-drag the video, the bare background of the empty player or the title area | Move the window and hide the side panel. |
+| Drag the Settings heading | Move the whole player window. Tabs and window buttons keep their own actions. |
 | `Left` / `Right` | Seek backward / forward by 5 seconds. |
-| `Up` / `Down` / wheel over video | Adjust volume. |
+| `Up` / `Down` / wheel over video | Adjust volume and unmute. The volume display follows your horizontal or vertical preference. |
+| Speaker icon | Open a vertical slider with the current level and a mute button. Left-click anywhere outside to close it. |
 | Physical `M` / `R` keys | Toggle mute / cycle repeat: episode, playlist, off. |
-| `Enter` | Open chat; send the message on the next press. |
-| Tracks icon / quality label | Choose audio language, subtitles, or YouTube quality. |
+| `Enter` | Open chat and press again to send. The side panel keeps the last 300 chat messages and room notices. Each message starts with the sender’s name on the same line. |
+| Tracks icon / quality label | Choose subtitles, audio or YouTube quality. Track labels show the language and identify originals, automated tracks, dubs and translations when known. |
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
-| `Settings` → `Room` → `Connect YouTube` | Import cookies from a detected browser or selected profile; remove the imported copy with `Remove session`. |
+| `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
+| `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
+| `Settings` → `Room` → `YouTube` → `Configure` | Select a browser profile or a Netscape `cookies.txt` file. Click `Import` to check for YouTube account cookies or `Clear cookies` to forget your choice. |
+| `Settings` → `Room` → `Proxy` → `Configure` | Choose a protocol and enter the server and port or paste the proxy URL in the server field. For Xray and sing-box, switch between a link and JSON without losing the other input. |
+| `Settings` → `Theme` → `Subtitles` | Choose an installed font, size and color. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
 | Fullscreen screen edge | Toggle the side panel. |
 
-Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. YouTube session import does not verify access to a particular video. If YouTube reports that the saved session has expired or was rejected, import cookies again through `Connect YouTube`. Imported cookies and saved configuration use `0600` permissions.
+In a floating window, opening a file or YouTube link adjusts the window to the video proportions while keeping roughly the same area where space permits. Maximized windows and fullscreen stay as they are. Cards, panels and controls keep their own mouse actions. Settings → About links to the six main components. Hover over a name for version and license details when available.
 
-When Flatpak needs permission to open a dropped video, choose its folder in the system dialog. If the file manager did not provide a usable path, select the video in the file chooser.
+Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube and proxy dialogs save independently of the appearance preview.
 
-Update controls are in `About`. Click its logo five times to show or hide `Dev`, which contains `Forward if behind` and `Slow if ahead`. `Dev` stores explicit overrides only; its `Reset` clears those overrides and restores the advanced synchronization switches without changing ordinary appearance settings.
+With the built-in proxy off, YouTube and update checks use the first available manual proxy from the environment, GNOME or KDE. The player reads these settings at startup and when you save proxy settings. System proxies do not apply to room connections.
+
+**YouTube access**
+
+Yucha gives each initial lookup 40 seconds and retries transient network errors automatically, while stopping immediately on explicit access refusals or rate limits.
+
+If YouTube asks for sign-in or refuses the video or audio, choose a profile or file and click `Import`. When it finds account cookies, Yucha retries the selected video once. If playback had already started, Yucha requests the last position and selected audio language and keeps the pause state and subtitles. Cancelling leaves the video in the playlist.
+
+After you import a profile or file, Yucha uses that session first for videos you open, including a new room link that opens in an empty playlist. YouTube cookies stay in memory for YouTube requests only and never touch your browser profile or source file. Media servers receive only the stream requests. If the saved profile is missing or expired, Yucha can still open public videos as a guest. If the playlist already contains a video, Yucha prepares incoming links as a guest until you open them. Other participants never receive your cookies.
+
+- Choose an accessible Firefox, Chrome, Chromium, Brave or Edge profile. Yucha also looks for portable profiles beside browser AppImages without launching the browser. Chrome and related browsers may need access to the desktop keyring.
+- For Opera, Vivaldi or a profile Yucha cannot read, use `Choose cookies.txt` and select your own YouTube cookies file in Netscape format. This also works when the Flatpak sandbox hides your browser profile. Keep the file private.
+
+When you click `Import`, Yucha checks for account cookies locally. It saves a private copy of the YouTube cookies from either source in its configuration folder. Once the import succeeds you can move or delete the exported file. To use newer cookies, import them again. YouTube checks session validity when you open a video. If your session expires, sign in again or select an updated file, then click `Import` and reopen the video.
+
+Yucha can still read profile selections and file paths from earlier versions. If an earlier version only saved the path, import the file again before deleting it. `Clear cookies` forgets the selection and deletes any old copy stored by Yucha. Your browser profile and the file you chose stay intact.
+
+**Rooms and player settings**
+
+Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the room name to open Room. Right-click the side panel header to reset its position after dragging. Drag the inner edge to adjust its width.
+
+If a file manager cannot pass a dropped file to Flatpak, open it with `Ctrl+O` using the system file picker.
+
+In `About`, check for updates, toggle automatic checks or enable the `Dev` tab. Save `Debug mode` in `Dev` to keep the last 512 connection and playback events in memory. Use `Save log` to export them. For YouTube lookups, the `YouTube opening` line shows total lookup time broken down into watch-page download, parsing, API requests, optional player/manifest fetches, client count, and exact embedded QuickJS-NG wall time, CPU time and cache state (`warm cache`, `disk cache`, `cold preprocess`, `result cache` or `not needed`). Background lookups appear separately. Turning debug mode off clears the in-memory log. Resetting `Dev` also clears advanced synchronization and display overrides while preserving ordinary appearance settings.
 
 </details>
 
@@ -94,7 +127,7 @@ Feature releases use `X.Y.0`. Weekly automated dependency and security releases 
 
 ### AppImage
 
-Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage requires `glibc 2.43` or newer and working OpenGL graphics drivers. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
+Download `Yucha-x86_64.AppImage` and import it into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever). Its embedded update information points Gear Lever to the stable `.zsync` file. The AppImage requires `glibc 2.43` or newer, working OpenGL graphics drivers, and the system libraries for JACK, PipeWire and libusb 1.0. Ubuntu 26.04 and Fedora 45 are the CI smoke-test targets.
 
 <details>
 <summary>Terminal launch and systems without FUSE</summary>
@@ -121,13 +154,10 @@ yucha is distributed under `GPL-3.0-or-later`. See the [license](LICENSE), [thir
 | Component | Upstream | License | Integration Details |
 | --- | --- | --- | --- |
 | `libmpv` | [mpv-player/mpv](https://github.com/mpv-player/mpv) | `GPL-2.0-or-later` | Copied from the build machine. `third_party/mpv` is not built or shipped. |
-| `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` | Unmodified source snapshot in `third_party/syncplay` (including `ISC`, `BSD`, and `MIT` submodules). |
-| `yt-dlp` / `yt-dlp-ejs` | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp), [yt-dlp/ejs](https://github.com/yt-dlp/ejs) | `Unlicense` | Resolve YouTube streams and their available tracks. |
-| `CPython` | [python/cpython](https://github.com/python/cpython) | `PSF-2.0` | Bundled interpreter from python-build-standalone. |
-| `PySide6_Essentials` | [pyside/pyside-setup](https://github.com/pyside/pyside-setup) | `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only` | Qt widgets and embedded OpenGL rendering. |
-| `python-mpv` | [jaseg/python-mpv](https://github.com/jaseg/python-mpv) | `GPL-2.0-or-later OR LGPL-2.1-or-later` | Python binding to libmpv. |
-| `Jeepney` | [takluyver/jeepney](https://gitlab.com/takluyver/jeepney) | `MIT` | Desktop notifications and sleep inhibition over D-Bus. |
-| `Twisted` | [twisted/twisted](https://github.com/twisted/twisted) | `MIT` | Syncplay networking and TLS. |
-| `Node.js` | [nodejs/node](https://github.com/nodejs/node) | `MIT` and bundled notices | Runs the YouTube challenge solver. |
+| `Syncplay` | [Syncplay/syncplay](https://github.com/Syncplay/syncplay) | `Apache-2.0` and upstream component notices | Protocol reference and preserved source snapshot. |
+| `egui` and `eframe` | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Native window and interface. |
+| `yt-dlp` 2026.12.12 | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12) | Unlicense and bundled component licenses | YouTube links, metadata and track selection. |
+| `QuickJS-NG` 0.19.0 | [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs/releases/tag/v0.19.0) | MIT | JavaScript runtime used by yt-dlp. |
+| `cookie-scoop` 0.3.0 | [jimmystridh/cookie-scoop](https://github.com/jimmystridh/cookie-scoop) | `MIT` | Reads YouTube cookies from the browser profile you select. |
 
 *Copyright (C) 2026 yrmuq.*

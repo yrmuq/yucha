@@ -21,6 +21,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from yucha import PROFILE
 from yucha.configstore import boolean, config_dir, runtime_dir
 from yucha.diagnostics import diag, sanitize_url
 from yucha.i18n import tr, tr_error
@@ -33,7 +34,7 @@ SUPPORTED_SCHEMES = ("vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic
 def data_dir():
     base = os.environ.get("XDG_DATA_HOME")
     root = Path(base) if base else Path.home() / ".local/share"
-    path = root / "yucha"
+    path = root / PROFILE
     path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path, 0o700)

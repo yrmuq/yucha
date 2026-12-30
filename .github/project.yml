@@ -1,12 +1,26 @@
 profile: desktop
 name: Yucha
 id: org.yqhome.yucha
-ecosystem: python
+ecosystem: cargo
 architectures: [x86_64]
 formats: [appimage, flatpak]
-versions: [VERSION]
+versions: [VERSION, Cargo.toml, Cargo.lock]
 inputs:
-  - requirements.txt
+  - Cargo.toml
+  - Cargo.lock
+  - rust-toolchain.toml
+  - crates/syncplay-client/Cargo.toml
+  - crates/yucha-core/Cargo.toml
+  - crates/yucha-desktop/Cargo.toml
+  - crates/yucha-media/Cargo.toml
+  - crates/yucha-youtube/Cargo.toml
+  - packaging/appimage/bundle.py
+  - packaging/appimage/AppRun
+  - packaging/appimage/yucha.desktop
+  - packaging/appimage/BUNDLED.txt
+  - packaging/tests/native-flatpak.sh
+  - packaging/tests/profile.sh
+  - tests/test_appimage.py
   - packaging/appimage/build.sh
   - packaging/flatpak/build.sh
   - packaging/flatpak/org.yqhome.yucha.json
@@ -21,10 +35,15 @@ commands:
   upgrade: sh packaging/flatpak/check.sh
   gear: sh packaging/install-deps.sh && node packaging/tests/gear-lever.mjs
 desktop:
+  numbered_dev: true
   title: yucha
   manifest: packaging/flatpak/org.yqhome.yucha.json
   remote: yucha
   key: yucha.gpg
-  key_sha256: 7bcf13da786e24c2511c55cd6821f464e5c1a5bc0878d590bdd793fa1b7d0d3b
+  key_sha256: 0c31f17eafd23661ae47119ed9e9c0d9773f74fa5f13529c741f1160accf2362
+  key_transition:
+    from: v0.18.1
+    to: v1.0.0
+    ref_sha256: 00316645521f686a0fd3ab3853220a3f99aa3e9c98984a2ad663cf8edd7314c8
   url: https://yrmuq.github.io/yucha/
   config: yucha/config.json

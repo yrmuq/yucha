@@ -135,6 +135,9 @@ exec fc-list : file
 
     def test_closing_the_window_after_dns_exits_the_process(self):
         script = """
+import faulthandler
+faulthandler.dump_traceback_later(40, exit=True)
+
 from pathlib import Path
 from socket import getaddrinfo
 from unittest.mock import Mock, patch
@@ -150,6 +153,8 @@ def make_window(_app):
     window.video = Mock()
     window.set_player = Mock()
     window.accept_files = Mock()
+    # Keep the ten-second DNS and shutdown deadline independent of cold imports.
+    faulthandler.dump_traceback_later(10, exit=True)
     threads.deferToThread(getaddrinfo, "localhost", 8999).addCallback(lambda _: window.close())
     return window
 
@@ -161,8 +166,10 @@ with patch.object(app, "App", return_value=instance), patch.object(app, "launch_
     app.main()
 instance.client.stop.assert_called_once_with(True)
 """
-        result = subprocess.run([sys.executable, "-c", script], cwd=ROOT,
-                                capture_output=True, text=True, timeout=10)
+        # A headless DNS shutdown check must not wait for the host desktop portal.
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "DBUS_SESSION_BUS_ADDRESS": "disabled:"}
+        result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=55)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

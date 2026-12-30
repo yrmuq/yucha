@@ -21,6 +21,7 @@ from jeepney.low_level import MessageFlag
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtDBus import QDBus, QDBusConnection, QDBusMessage
 
+from yucha import APP_NAME
 from yucha.i18n import tr, trf
 
 
@@ -255,7 +256,7 @@ class SleepInhibit(object):
         self._want = playing
         if playing:
             try:
-                self._held = bool(self._backend.acquire("yucha", tr(53)))
+                self._held = bool(self._backend.acquire(APP_NAME, tr(53)))
             except Exception:
                 self._held = False
             return
@@ -342,7 +343,7 @@ class Notifier(object):
         self._bus.call(
             "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
             "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
-            "yucha", 0, self.icon, summary, body, [], {}, 5000, wait=False,
+            APP_NAME, 0, self.icon, summary, body, [], {}, 5000, wait=False,
         )
 
 

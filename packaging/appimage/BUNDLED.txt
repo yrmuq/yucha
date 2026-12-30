@@ -1,52 +1,25 @@
-Yucha AppImage
+Yucha desktop for Linux
 Copyright (C) 2026 yrmuq
 SPDX-License-Identifier: GPL-3.0-or-later
 
-License and attribution are in LICENSE and NOTICE beside this file.
+The native Rust desktop, room client and playback core are distributed
+under GPL-3.0-or-later. See LICENSE and NOTICE beside this file.
+Source is available at https://github.com/yrmuq/yucha.
 
-What this image contains:
+The desktop uses egui and eframe. The rust directory lists the packages
+compiled by Cargo and contains their license and font notices. Common
+license texts are included under /usr/share/common-licenses relative
+to the application directory.
 
-  yucha
-    Source: https://github.com/yrmuq/yucha
-    License: GPL-3.0-or-later
+The embedded media player is libmpv, distributed under GPL-2.0-or-later.
+Source is available at https://github.com/mpv-player/mpv. Media libraries
+come from Ubuntu packages. The file ubuntu-packages.txt lists the package
+versions and corresponding Ubuntu source packages. Their copyright and
+license notices are in the adjacent directories under usr/share/doc.
+Source packages are available at https://launchpad.net/ubuntu.
 
-  Syncplay 1.7.7 client, unmodified
-    Source: https://github.com/Syncplay/syncplay
-            and third_party/syncplay in the yucha repository
-    License: Apache-2.0, plus the per-file ISC, BSD, and MIT notices
-            that stay on those files. Syncplay's license is
-            third_party/syncplay/LICENSE. Its third-party notices are
-            third_party/syncplay/syncplay/resources/third-party-notices.txt.
-    yucha does not patch these files and does not open Syncplay's window.
-
-  CPython
-    Build: https://github.com/astral-sh/python-build-standalone
-    Exact archive and checksum: PY_URL and PY_SHA in packaging/appimage/build.sh
-    License: Python Software Foundation License
-
-  libmpv
-    Copied from the build machine's libmpv package, with the libraries
-    it needs. This is the engine that draws the picture. It does not
-    open a window. Upstream is the same mpv project.
-    License: GPL-2.0-or-later
-    Syncplay asks a program named mpv for its version. The image
-    answers with a stub that prints this package's version. No second
-    mpv program is bundled.
-
-  yt-dlp and yt-dlp-ejs wheels
-    Sources: https://github.com/yt-dlp/yt-dlp and https://github.com/yt-dlp/ejs
-    License: Unlicense. Package license files stay with the wheels.
-    libmpv uses yt-dlp to obtain streams, audio tracks, and subtitles.
-
-  Node.js
-    Source: https://github.com/nodejs/node
-    Exact archive and checksum: NODE_URL and NODE_SHA in packaging/appimage/build.sh
-    License: MIT, with third-party notices in LICENSE.node.
-    Runs yt-dlp's YouTube challenge solver.
-
-Python dependencies (Twisted, its TLS stack, PySide6 Essentials, and
-python-mpv) are installed from PyPI into the bundled interpreter. Their
-licenses stay with those packages. PySide6 Essentials is the Qt for
-Python bindings that the window uses, LGPL. The WebEngine, add-on, and
-PDF modules are not installed. python-mpv is GPL-2.0-or-later or
-LGPL-2.1-or-later, same terms as libmpv.
+YouTube playback uses the native Rust extractor in crates/yucha-youtube,
+adapted from yt-dlp 2026.12.12 with the bundled yt-dlp-ejs 0.9.0 challenge
+solver running inside embedded QuickJS-NG 0.18.0 (rquickjs). No Python or
+external JavaScript runtime is required. See NOTICE and the rust directory
+for the corresponding licenses and attributions.

@@ -2,15 +2,9 @@
 # Copyright (C) 2026 yrmuq
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
-HERE="$(dirname "$(readlink -f "$0")")"
-if [ -f "$HERE/payload/.draft" ]; then
-    export YUCHA_CHANNEL=draft
+here="$(dirname "$(readlink -f "$0")")"
+if [ -L "$here/usr/bin/yucha-dev" ]; then
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}/yucha-dev"
 fi
-export YUCHA_MPV="${YUCHA_MPV:-$HERE/mpv-launch}"
-export YUCHA_LIBMPV="${YUCHA_LIBMPV:-$HERE/usr/lib/yucha/libmpv.so.2}"
-export LD_LIBRARY_PATH="$HERE/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PATH="$HERE/usr/bin${PATH:+:$PATH}"
-export PYTHONPATH="$HERE/payload${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONNOUSERSITE=1
-export PYTHONDONTWRITEBYTECODE=1
-exec "$HERE/python/bin/python3" -m yucha "$@"
+export LD_LIBRARY_PATH="$here/usr/lib/yucha${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$here/usr/bin/yucha-desktop" "$@"

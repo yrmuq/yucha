@@ -1,0 +1,10 @@
+[package]
+name = "yucha-media"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Shared media identities for the local player and Syncplay rooms"
+
+[dependencies]
+url = "=2.5.9"

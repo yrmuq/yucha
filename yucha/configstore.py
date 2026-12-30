@@ -7,6 +7,8 @@ import math
 import os
 from pathlib import Path
 
+from yucha import PROFILE
+
 YOUTUBE_QUALITIES = (480, 720, 1080, 1440, 2160)
 
 
@@ -17,7 +19,7 @@ def youtube_quality(value):
 def config_dir():
     base = os.environ.get("XDG_CONFIG_HOME")
     root = Path(base) if base else Path.home() / ".config"
-    path = root / "yucha"
+    path = root / PROFILE
     path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path, 0o700)
@@ -174,7 +176,7 @@ def _hsv_rgb(hue, sat, val):
 def runtime_dir():
     base = os.environ.get("XDG_RUNTIME_DIR")
     root = Path(base) if base else config_dir()
-    path = root / "yucha"
+    path = root / PROFILE
     path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path, 0o700)

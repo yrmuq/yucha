@@ -26,5 +26,5 @@ jobs:
       bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
       fixes_only: ${{ inputs.fixes_only || false }}
     secrets:
-      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
+      FLATPAK_GPG_KEY: ${{ secrets.YUCHA_FLATPAK_GPG_KEY }}
       RELEASE_PUSH_TOKEN: ${{ secrets.YUCHA_RELEASE_TOKEN }}

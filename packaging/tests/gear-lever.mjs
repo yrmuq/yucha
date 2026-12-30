@@ -76,7 +76,6 @@ async function smokeStart(binary) {
             APPIMAGE_EXTRACT_AND_RUN: '1',
             LIBGL_ALWAYS_SOFTWARE: '1',
             XDG_SESSION_TYPE: 'x11',
-            QT_QPA_PLATFORM: 'xcb',
         },
         stdio: 'ignore',
     });
