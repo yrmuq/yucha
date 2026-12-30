@@ -70,7 +70,7 @@
 | YUCHA-9351 | YouTube rejected the connection or restricted access in the current region. |
 | YUCHA-9352 | YouTube temporarily limited requests or asked the player to try again later. |
 | YUCHA-9353 | Yucha could not read the YouTube player response or recover a usable direct stream for the selected video. |
-| YUCHA-9357 | YouTube refused the available video or audio streams. For a manually selected video, try a verified profile or open the link in your browser. |
+| YUCHA-9357 | YouTube refused the available video or audio streams. For a manually selected video, try a verified profile. |
 | YUCHA-9410 | Another saved profile already has the same server, port, username and room. |
 | YUCHA-9411 | The server did not confirm the new session or room switch within 20 seconds. |
 

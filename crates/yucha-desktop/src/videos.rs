@@ -412,7 +412,7 @@ impl App {
             && self.video.login_position.is_none()
             && !self.dialog.visible()
             && let Some(item) = self.queue.current()
-            && self.services.prompt_login(ctx, &item.path, error, position)
+            && self.services.prompt_login(ctx, &item.path, error)
         {
             if broken {
                 let (height, paused) = (self.video.height, self.player.paused);

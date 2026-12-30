@@ -31,7 +31,6 @@ pub(super) struct YouTube {
     file: Option<Session>,
     pub checking: Option<Check>,
     pub retry: Option<String>,
-    pub position: f64,
     pub media_denied: bool,
     found: Discovery,
     browser: usize,
@@ -69,14 +68,6 @@ impl YouTube {
     pub fn retry_target(&self, current: Option<&yucha_core::playlist::Entry>) -> Option<&str> {
         let item = current?;
         self.retry.as_deref().filter(|watch| *watch == item.path)
-    }
-
-    fn browser_link(&self, watch: &str) -> String {
-        if self.position.is_finite() && self.position >= 1. {
-            format!("{watch}&t={}s", self.position as u64)
-        } else {
-            watch.to_owned()
-        }
     }
 
     pub fn candidate(&self) -> Option<&Session> {
@@ -174,10 +165,9 @@ impl YouTube {
                 self.profile = p;
             }
         }
-        if let Some(watch) = &self.retry {
+        if self.retry.is_some() {
             let message = if self.media_denied { 9358 } else { 9355 };
             ui.label(RichText::new(tr(message)).color(view.p.text));
-            ui.hyperlink_to(tr(9356).as_ref(), self.browser_link(watch));
         }
         self.poll_picker(error);
         if self.checking.is_some() {
@@ -316,14 +306,101 @@ mod tests {
         assert!(form.retry_target(queue.current()).is_none());
         form.retry = Some(queue.current().unwrap().path.clone());
         let watch = form.retry_target(queue.current()).unwrap().to_owned();
-        assert_eq!(form.browser_link(&watch), watch);
-        form.position = 86.9;
-        assert_eq!(form.browser_link(&watch), format!("{watch}&t=86s"));
         assert_eq!(form.retry_target(queue.current()), Some(watch.as_str()));
         queue.add(["https://youtu.be/abcdefghijl"]);
         queue.select(1);
         assert!(form.retry_target(queue.current()).is_none());
         assert!(form.retry_target(None).is_none());
+    }
+
+    #[test]
+    fn retry_prompt_omits_browser_link_across_themes_and_locales() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (dark, width, scale, language, media_denied) in [
+            (true, 240., 1.7, "Russian", false),
+            (false, 240., 1.7, "Russian", true),
+            (true, 500., 1.0, "English", false),
+            (false, 500., 1.0, "English", true),
+        ] {
+            let ctx = Context::default();
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            ctx.set_pixels_per_point(scale);
+            let palette = crate::palette::Palette {
+                bg: egui::Color32::BLACK,
+                sidebar: egui::Color32::DARK_GRAY,
+                button: egui::Color32::GRAY,
+                surface: egui::Color32::DARK_GRAY,
+                raised: egui::Color32::GRAY,
+                border: egui::Color32::GRAY,
+                text: egui::Color32::WHITE,
+                muted: egui::Color32::LIGHT_GRAY,
+                accent: egui::Color32::GOLD,
+                on_accent: egui::Color32::BLACK,
+                secondary: egui::Color32::LIGHT_BLUE,
+                dark,
+                rose: false,
+            };
+            let lang = yucha_core::i18n::Catalog::bundled(language);
+            let view = View {
+                p: &palette,
+                lang: &lang,
+            };
+            let mut form = YouTube {
+                retry: Some("https://www.youtube.com/watch?v=abcdefghijk".into()),
+                media_denied,
+                ..YouTube::default()
+            };
+            let mut error = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(width);
+                    form.show(ui, &view, &mut error);
+                },
+            );
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            let expected = lang.tr(if media_denied { 9358 } else { 9355 });
+            assert!(
+                texts.iter().any(|t| t == expected.as_ref()),
+                "missing prompt text for {language} (media_denied={media_denied})"
+            );
+            for forbidden in [
+                "Open in browser",
+                "Открыть в браузере",
+                "in your browser",
+                "в браузере",
+                "youtube.com/watch",
+            ] {
+                assert!(
+                    !texts.iter().any(|t| t.contains(forbidden)),
+                    "unexpected {forbidden:?} in {texts:?}"
+                );
+            }
+        }
     }
 
     #[test]

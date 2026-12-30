@@ -84,7 +84,7 @@ With the built-in proxy off, YouTube and update checks use the first available m
 
 Yucha gives each initial lookup 40 seconds and retries transient network errors automatically, while stopping immediately on explicit access refusals or rate limits.
 
-If YouTube asks for sign-in or refuses the video or audio, choose a profile or file and click `Import`. When it finds account cookies, Yucha retries the selected video once. If playback had already started, Yucha requests the last position and selected audio language and keeps the pause state and subtitles. `Open in browser` links to the same point on YouTube. Cancelling leaves the video in the playlist.
+If YouTube asks for sign-in or refuses the video or audio, choose a profile or file and click `Import`. When it finds account cookies, Yucha retries the selected video once. If playback had already started, Yucha requests the last position and selected audio language and keeps the pause state and subtitles. Cancelling leaves the video in the playlist.
 
 After you import a profile or file, Yucha uses that session first for videos you open, including a new room link that opens in an empty playlist. YouTube cookies stay in memory for YouTube requests only and never touch your browser profile or source file. Media servers receive only the stream requests. If the saved profile is missing or expired, Yucha can still open public videos as a guest. If the playlist already contains a video, Yucha prepares incoming links as a guest until you open them. Other participants never receive your cookies.
 
