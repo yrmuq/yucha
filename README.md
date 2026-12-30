@@ -9,8 +9,6 @@
 ---
 
 > [!NOTE]
-> AppImage and Flatpak builds from this branch run the Rust desktop. Development builds use a separate profile. You can try them alongside your stable player without changing its settings or room.
->
 > yucha is under active development. Behavior can change, bugs may occur, and saved settings may become outdated. `Settings` → `General` → `Reset` restores appearance and general defaults while preserving saved rooms. Both Reset buttons save immediately. `Cancel` does not undo a reset.
 
 ---
