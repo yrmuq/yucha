@@ -24,7 +24,14 @@ use tokio::{
 };
 
 const MAX_PART: usize = 32 * 1024 * 1024;
+const LOOKAHEAD: usize = 3;
+const SEGMENT_STALL: Duration = Duration::from_secs(5);
+const SEGMENT_MIN_RATE: u64 = 8192;
 type Bytes = Arc<Vec<u8>>;
+
+fn transient_segment_error(error: Error) -> bool {
+    matches!(error, Error::Network | Error::Timeout | Error::Playback)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -250,7 +257,6 @@ impl Pool {
         let mut request = self
             .http
             .get(file.url.clone())
-            .timeout(Duration::from_secs(10))
             .headers(self.headers.clone())
             .header(ACCEPT_ENCODING, "identity");
         if let Some((lo, hi)) = file.range {
@@ -259,7 +265,10 @@ impl Pool {
             }
             request = request.header(RANGE, format!("bytes={lo}-{hi}"));
         }
-        let mut response = request.send().await.map_err(|_| Error::Network)?;
+        let mut response = timeout(Duration::from_secs(10), request.send())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Network)?;
         let expected = match response.status() {
             StatusCode::TOO_MANY_REQUESTS => return Err(Error::TryLater),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Error::MediaDenied),
@@ -285,11 +294,25 @@ impl Pool {
             return Err(Error::Playback);
         }
         let mut bytes = Vec::with_capacity(expected.unwrap_or_default() as usize);
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+        let mut checkpoint = (tokio::time::Instant::now(), 0usize);
+        loop {
+            let next = timeout(SEGMENT_STALL, response.chunk())
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(|_| Error::Network)?;
+            let Some(chunk) = next else { break };
             if chunk.len() > limit as usize - bytes.len() {
                 return Err(Error::Playback);
             }
             bytes.extend_from_slice(&chunk);
+            let elapsed = checkpoint.0.elapsed();
+            if elapsed >= SEGMENT_STALL {
+                let gained = (bytes.len() - checkpoint.1) as u64;
+                if gained < SEGMENT_MIN_RATE * elapsed.as_secs() {
+                    return Err(Error::Timeout);
+                }
+                checkpoint = (tokio::time::Instant::now(), bytes.len());
+            }
         }
         if expected.is_some_and(|n| n != bytes.len() as u64) || !kind.accepts(&bytes) {
             return Err(Error::Playback);
@@ -357,13 +380,25 @@ impl Media {
     }
 
     fn part(&self, index: Option<usize>) -> Option<Arc<Part>> {
+        self.part_with(index, false)
+    }
+
+    fn part_with(&self, index: Option<usize>, retry_transient: bool) -> Option<Arc<Part>> {
         let file = match index {
             None => self.timeline.init.as_ref()?,
             Some(i) => &self.timeline.segments.get(i)?.file,
         };
         let mut cache = self.cache.lock().ok()?;
-        if let Some(entry) = cache.iter().find(|p| p.index == index) {
-            return Some(entry.clone());
+        if let Some(pos) = cache.iter().position(|p| p.index == index) {
+            let replace = retry_transient
+                && matches!(
+                    cache[pos].ready.borrow().as_ref(),
+                    Some(Err(err)) if transient_segment_error(*err)
+                );
+            if !replace {
+                return Some(cache[pos].clone());
+            }
+            cache.remove(pos);
         }
         let (sender, ready) = watch::channel(None);
         let (pool, failure, file, kind) = (
@@ -380,12 +415,17 @@ impl Media {
             let _ = sender.send_replace(Some(result));
         });
         let part = Arc::new(Part { index, ready, task });
-        // Keep initialization, the current part and the next one. Readers pin their own part.
-        if let Some(current) = index {
-            cache.retain(|p| p.index.is_none_or(|i| current.abs_diff(i) == 1));
-        }
         cache.push_back(part.clone());
         Some(part)
+    }
+
+    fn prune_around(&self, anchor: usize) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|p| {
+                p.index
+                    .is_none_or(|i| i + 1 >= anchor && i <= anchor.saturating_add(LOOKAHEAD))
+            });
+        }
     }
 
     async fn prime(&mut self, audio: bool) -> Result<(), Error> {
@@ -412,7 +452,13 @@ impl Media {
     }
 
     async fn prefetch(&self, check_next: bool) -> Result<(), Error> {
-        if let Some(second) = self.part(Some(1))
+        let second = self.part(Some(1));
+        if !check_next {
+            for ahead in 2..=LOOKAHEAD {
+                let _ = self.part(Some(ahead));
+            }
+        }
+        if let Some(second) = second
             && check_next
         {
             second.bytes().await?;
@@ -433,9 +479,12 @@ impl Media {
                 .ok_or(Error::InvalidUrl)?;
             Some(n)
         };
-        let part = self.part(index).ok_or(Error::InvalidUrl)?;
+        let part = self.part_with(index, true).ok_or(Error::InvalidUrl)?;
         if let Some(n) = index {
-            let _ = self.part(Some(n + 1));
+            self.prune_around(n);
+            for ahead in 1..=LOOKAHEAD {
+                let _ = self.part(Some(n + ahead));
+            }
         }
         let data = part.bytes().await.inspect_err(|error| {
             let _ = self.failure.set(*error);
@@ -743,5 +792,61 @@ mod tests {
             &media.part(Some(0)).unwrap(),
             &media.part(Some(0)).unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn lookahead_keeps_sliding_window_and_retries_transient_speculative_errors() {
+        let mut timeline = example();
+        let template = timeline.segments[0].clone();
+        while timeline.segments.len() < 6 {
+            timeline.segments.push(template.clone());
+        }
+        let pool = Arc::new(Pool {
+            headers: HeaderMap::new(),
+            http: Client::builder().no_proxy().build().unwrap(),
+            slots: Semaphore::new(0),
+        });
+        let media = Media::new(pool, timeline).unwrap();
+        let mut ts = vec![0; 188];
+        ts[0] = 0x47;
+        let ready_bytes = Arc::new(ts);
+        let (_, ready) = watch::channel(Some(Ok(ready_bytes.clone())));
+        media.cache.lock().unwrap().push_back(Arc::new(Part {
+            index: Some(1),
+            ready,
+            task: tokio::spawn(async {}),
+        }));
+        let (data, _) = media.resource("1.ts").await.unwrap();
+        assert_eq!(data, ready_bytes);
+        let cached: Vec<_> = media
+            .cache
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.index)
+            .collect();
+        assert_eq!(cached, vec![1, 2, 3, 4]);
+
+        // A transient error on a speculative part is replaced when playback requests it,
+        // while a rate limit stays sticky.
+        let (_, failed_tx) = watch::channel(Some(Err(Error::Timeout)));
+        let stale = Arc::new(Part {
+            index: Some(5),
+            ready: failed_tx,
+            task: tokio::spawn(async {}),
+        });
+        media.cache.lock().unwrap().push_back(stale.clone());
+        let refreshed = media.part_with(Some(5), true).unwrap();
+        assert!(!Arc::ptr_eq(&stale, &refreshed));
+
+        let (_, limited_tx) = watch::channel(Some(Err(Error::TryLater)));
+        let limited = Arc::new(Part {
+            index: Some(0),
+            ready: limited_tx,
+            task: tokio::spawn(async {}),
+        });
+        media.cache.lock().unwrap().push_back(limited.clone());
+        let kept = media.part_with(Some(0), true).unwrap();
+        assert!(Arc::ptr_eq(&limited, &kept));
     }
 }

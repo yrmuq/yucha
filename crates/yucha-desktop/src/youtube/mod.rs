@@ -229,15 +229,26 @@ impl Cache {
         Ok(client)
     }
 
-    // Reuse idle media connections. Never store account headers here.
+    // Use independent HTTP/1.1 connections so parallel media ranges do not share one
+    // throttled HTTP/2 socket and stalled transfers drop cleanly on retry.
     fn media(&self) -> Result<Client, Error> {
         let mut current = self.media.lock().map_err(|_| Error::Network)?;
         if let Some(client) = current.as_ref() {
             return Ok(client.clone());
         }
-        let client = client()?
+        let client = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .tcp_nodelay(true)
+            .http1_only()
+            .pool_max_idle_per_host(6)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(6))
+            .read_timeout(Duration::from_secs(15))
             .referer(false)
             .redirect(relay::media_redirects())
+            // Keep metadata and both tracks on the same address family, as in v0.18.1.
+            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
             .build()
             .map_err(|_| Error::Unavailable)?;
         *current = Some(client.clone());

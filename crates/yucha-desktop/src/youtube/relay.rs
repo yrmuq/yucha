@@ -34,10 +34,23 @@ static DOWNLOADS: Semaphore = Semaphore::const_new(6);
 const CACHE_BLOCKS: usize = 64;
 const STALL: Duration = Duration::from_secs(5);
 const MIN_RATE: u64 = 8192;
-const RETRIES_MS: [u64; 4] = [0, 100, 300, 700];
+const VIDEO_MIN_RATE: u64 = 24 * 1024;
+const RETRIES_MS: [u64; 5] = [0, 150, 400, 900, 1500];
 
 fn budget(total: u64) -> (usize, usize) {
     if total <= 25 * BLOCK { (2, 4) } else { (3, 8) }
+}
+
+fn min_rate(total: Option<u64>) -> u64 {
+    if total.is_some_and(|size| size > 25 * BLOCK) {
+        VIDEO_MIN_RATE
+    } else {
+        MIN_RATE
+    }
+}
+
+fn transient_block_error(error: Error) -> bool {
+    matches!(error, Error::Playback | Error::Network | Error::Timeout)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,7 +184,8 @@ impl Track {
                 }
                 let elapsed = checkpoint.0.elapsed();
                 if elapsed >= STALL {
-                    if offset - checkpoint.1 < MIN_RATE * elapsed.as_secs() {
+                    let floor = min_rate(size.get().copied().or(self.length));
+                    if offset - checkpoint.1 < floor * elapsed.as_secs() {
                         break;
                     }
                     checkpoint = (Instant::now(), offset);
@@ -459,7 +473,18 @@ impl Scheduler {
         {
             start = offset;
         }
-        let progress = cache.block(start).data.subscribe();
+        let block = cache.block(start);
+        // Retry transient speculative failures when active playback reaches the block,
+        // preserving any prefix bytes already received.
+        if block
+            .data
+            .borrow()
+            .failed
+            .is_some_and(transient_block_error)
+        {
+            block.data.send_modify(|p| p.failed = None);
+        }
+        let progress = block.data.subscribe();
         cache.warm = 0;
         cache.readers.push((start, end));
         self.changed.notify_one();
@@ -1292,6 +1317,33 @@ mod tests {
         scheduler.reject_startup(BLOCK, Error::MediaDenied);
         scheduler.reject_startup(15 * BLOCK, Error::Playback);
         assert!(scheduler.failure.get().is_none());
+    }
+
+    #[test]
+    fn transient_speculative_block_failure_resets_when_playback_reaches_it() {
+        let scheduler = Scheduler::default();
+        {
+            let mut cache = scheduler.cache.lock().unwrap();
+            let block = cache.block(5 * BLOCK);
+            block.data.send_modify(|p| {
+                p.bytes.extend_from_slice(b"prefix");
+                p.failed = Some(Error::Playback);
+            });
+            let denied = cache.block(6 * BLOCK);
+            denied
+                .data
+                .send_modify(|p| p.failed = Some(Error::MediaDenied));
+        }
+        let reader = scheduler.window(5 * BLOCK, 6 * BLOCK - 1);
+        assert_eq!(reader.progress.borrow().failed, None);
+        assert_eq!(reader.progress.borrow().bytes, b"prefix");
+        drop(reader);
+
+        let denied_reader = scheduler.window(6 * BLOCK, 7 * BLOCK - 1);
+        assert_eq!(
+            denied_reader.progress.borrow().failed,
+            Some(Error::MediaDenied)
+        );
     }
 
     #[tokio::test]
