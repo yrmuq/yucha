@@ -3553,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "syncplay-client"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.23.1",
  "md5",
@@ -4818,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "yucha-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4830,7 +4830,7 @@ dependencies = [
 
 [[package]]
 name = "yucha-desktop"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.22.1",
  "cookie-scoop",
@@ -4860,14 +4860,14 @@ dependencies = [
 
 [[package]]
 name = "yucha-media"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "yucha-youtube"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "reqwest",
  "roxmltree",
