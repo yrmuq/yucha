@@ -3,7 +3,7 @@ members = ["crates/syncplay-client", "crates/yucha-core", "crates/yucha-desktop"
 resolver = "3"
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 
 [profile.dev.package.rquickjs-sys]
 opt-level = 2
