@@ -29,6 +29,7 @@ pub(crate) enum Look {
 }
 
 /// One focusable target for the entire labelled row, including wrapped labels.
+#[cfg(test)]
 pub(crate) fn toggle(ui: &mut Ui, p: &Palette, label: &str, value: &mut bool) -> Response {
     let width = ui.available_width();
     let text = ui.painter().layout(

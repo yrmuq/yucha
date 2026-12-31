@@ -16,7 +16,9 @@ pub(crate) use menus::{cache_families, dropdown};
 pub(crate) use tabbar::{pills, pills_with_font};
 
 use crate::{CHANNEL, VERSION, motion, palette::Palette};
-pub(crate) use controls::{Look, View, toggle};
+#[cfg(test)]
+use controls::toggle;
+pub(crate) use controls::{Look, View};
 use egui::{
     Color32, Context, FontId, Frame, Modal, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
     vec2,
@@ -32,7 +34,7 @@ pub enum DialogAction {
     Logs,
     Reset,
     ResetDev,
-    Proxy,
+    DevTab(bool),
     Update,
     Youtube,
     Room(rooms::Choice),
@@ -56,6 +58,8 @@ pub struct Dialog {
     slide: Option<pages::Slide>,
     tab: Tab,
     save_failed: bool,
+    logo_clicks: u8,
+    logo_at: Option<std::time::Instant>,
 }
 
 struct Closing {
@@ -69,6 +73,8 @@ impl Dialog {
         self.save_failed = false;
         self.picker = None;
         self.slide = None;
+        self.logo_clicks = 0;
+        self.logo_at = None;
         self.draft = Some(original.clone());
         self.tab = if theme_tab { Tab::Theme } else { Tab::General };
     }
@@ -164,7 +170,7 @@ impl Dialog {
                 }
             });
         let area = Modal::default_area(id)
-            // Keep the room editor and proxy dialogs above settings even after rapid reopening.
+            // Keep the room editor and YouTube dialogs above settings even after rapid reopening.
             .order(egui::Order::Middle)
             .default_size(size + Vec2::splat(2.));
         let modal = Modal::new(id)
@@ -251,8 +257,25 @@ impl Dialog {
                                 }
                             }
                             Tab::About => {
-                                if view.about(ui, a) {
+                                let (check, logo_clicked) = view.about(ui, a);
+                                if check {
                                     action = Some(DialogAction::Update);
+                                }
+                                if logo_clicked {
+                                    let now = std::time::Instant::now();
+                                    if self.logo_at.is_some_and(|at| {
+                                        now.saturating_duration_since(at).as_secs() > 2
+                                    }) {
+                                        self.logo_clicks = 0;
+                                    }
+                                    self.logo_at = Some(now);
+                                    self.logo_clicks += 1;
+                                    if self.logo_clicks >= 5 {
+                                        self.logo_clicks = 0;
+                                        a.dev_tab = !a.dev_tab;
+                                        self.tab = if a.dev_tab { Tab::Dev } else { Tab::About };
+                                        action = Some(DialogAction::DevTab(a.dev_tab));
+                                    }
                                 }
                             }
                             Tab::Dev => {
@@ -433,18 +456,16 @@ impl View<'_> {
     fn connections(&self, ui: &mut Ui) -> Option<DialogAction> {
         let mut result = None;
         self.section(ui, 9202, |ui| {
-            for (id, action) in [(179, DialogAction::Proxy), (124, DialogAction::Youtube)] {
-                self.row(ui, id, 156., |ui| {
-                    let (r, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
-                    if self
-                        .button(ui, r, 9203, "settings", Look::Outline)
-                        .clicked()
-                    {
-                        result = Some(action);
-                    }
-                });
-            }
+            self.row(ui, 124, 156., |ui| {
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+                if self
+                    .button(ui, r, 9203, "settings", Look::Outline)
+                    .clicked()
+                {
+                    result = Some(DialogAction::Youtube);
+                }
+            });
         });
         result
     }
@@ -470,7 +491,7 @@ impl View<'_> {
             self.toggle(ui, 32, &mut a.fastforward_on_desync);
             self.toggle(ui, 33, &mut a.slow_on_desync);
         });
-        let mut values = a.dev_values("sans-serif");
+        let mut values = a.dev_values();
         let mut edits = serde_json::Map::new();
         self.section(ui, 78, |ui| {
             for (id, key) in [(93, "bar_alpha"), (94, "panel_alpha"), (95, "osd_alpha")] {
@@ -488,12 +509,13 @@ impl View<'_> {
             }
         });
         if !edits.is_empty() {
-            a.edit_dev("sans-serif", &edits.into());
+            a.edit_dev(&edits.into());
         }
         export
     }
 
-    fn about(&self, ui: &mut Ui, a: &mut Appearance) -> bool {
+    fn about(&self, ui: &mut Ui, a: &mut Appearance) -> (bool, bool) {
+        let mut logo_clicked = false;
         ui.add_space(6.);
         Frame::new()
             .fill(self.p.raised)
@@ -509,7 +531,10 @@ impl View<'_> {
                         .ctx()
                         .data(|d| d.get_temp::<egui::TextureId>(egui::Id::unique("about-logo")))
                     {
-                        ui.image((texture, Vec2::splat(side)));
+                        let hit = ui.add(
+                            egui::Image::new((texture, Vec2::splat(side))).sense(Sense::click()),
+                        );
+                        logo_clicked = hit.clicked();
                         ui.add_space(14.);
                     }
                     ui.vertical(|ui| {
@@ -545,9 +570,8 @@ impl View<'_> {
         });
         self.section(ui, 9007, |ui| {
             components::show(self, ui);
-            self.toggle(ui, 77, &mut a.dev_tab);
         });
-        check
+        (check, logo_clicked)
     }
 }
 

@@ -3,13 +3,16 @@
 
 //! One embedded player shared by the main window and picture-in-picture.
 
+mod gl;
 mod mpv;
 
-use crate::youtube::{CaptionFile, Stream};
-use egui::{Context, TextureHandle, TextureOptions, Vec2};
-use mpv::{Change, Client};
+use crate::youtube::{CaptionFile, Chapter, Stream};
+use eframe::{egui_glow, glow};
+use egui::{Context, Rect, TextureHandle, TextureOptions, Ui, Vec2};
+use mpv::{Change, Client, GetProcAddress};
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use yucha_core::{config::Appearance, player::Action};
@@ -73,7 +76,10 @@ pub struct Player {
     next_cache_poll: Instant,
     buffering: Buffering,
     buffered: Vec<(f64, f64)>,
+    chapters: Vec<Chapter>,
+    position_at: Instant,
     texture: Option<TextureHandle>,
+    keep_gl_frame: bool,
     ended: bool,
     rotation: i32,
     aspect: Option<f32>,
@@ -216,6 +222,30 @@ impl Player {
         Self::with_client(Client::open(ctx).ok())
     }
 
+    pub fn new_gl(
+        ctx: &Context,
+        gl: Option<&Arc<glow::Context>>,
+        get_proc_address: Option<GetProcAddress>,
+    ) -> Self {
+        let client = match (gl, get_proc_address) {
+            (Some(gl), Some(gpa)) => Client::open_gl(ctx, gl, gpa).ok(),
+            _ => Client::open(ctx).ok(),
+        };
+        Self::with_client(client)
+    }
+
+    pub fn shutdown_gl(&mut self, gl: Option<&glow::Context>) {
+        if let Some(client) = &mut self.client {
+            client.shutdown_gl(gl);
+        }
+    }
+
+    pub fn set_pip_active(&self, active: bool) {
+        if let Some(client) = &self.client {
+            client.set_pip_active(active);
+        }
+    }
+
     fn with_client(client: Option<Client>) -> Self {
         Self {
             client,
@@ -224,7 +254,10 @@ impl Player {
             next_cache_poll: Instant::now(),
             buffering: Buffering::default(),
             buffered: Vec::new(),
+            chapters: Vec::new(),
+            position_at: Instant::now(),
             texture: None,
+            keep_gl_frame: false,
             rotation: 0,
             aspect: None,
             loaded: false,
@@ -247,6 +280,10 @@ impl Player {
         self.client.is_some()
     }
 
+    pub fn is_opengl(&self) -> bool {
+        self.client.as_ref().is_some_and(Client::is_opengl)
+    }
+
     pub fn youtube_source(&self) -> Option<&Stream> {
         self.stream.as_ref()
     }
@@ -259,8 +296,78 @@ impl Player {
         &self.buffered
     }
 
+    pub fn is_buffering(&self) -> bool {
+        self.buffering.waiting.is_some()
+    }
+
+    pub fn chapters(&self) -> &[Chapter] {
+        if let Some(stream) = self.youtube()
+            && !stream.chapters.is_empty()
+        {
+            return stream.chapters.as_slice();
+        }
+        &self.chapters
+    }
+
+    pub fn display_position(&self) -> f64 {
+        interpolated_position(
+            self.position,
+            self.position_at,
+            self.duration,
+            self.speed,
+            self.loaded
+                && !self.paused
+                && !self.ended
+                && !self.video_failed
+                && self.buffering.waiting.is_none(),
+        )
+    }
+
     pub fn frame(&self) -> Option<&TextureHandle> {
         self.texture.as_ref()
+    }
+
+    pub fn has_frame(&self) -> bool {
+        if let Some(gl) = self.client.as_ref().and_then(Client::gl_state) {
+            gl.lock().is_ok_and(|s| s.has_frame())
+        } else {
+            self.texture.is_some()
+        }
+    }
+
+    pub fn paint(&self, ui: &Ui, destination: Rect, radius: u8) -> bool {
+        if let Some(gl) = self.client.as_ref().and_then(Client::gl_state) {
+            if !self.loaded && !self.keep_gl_frame {
+                return false;
+            }
+            let callback = egui::PaintCallback {
+                rect: destination,
+                callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                    if let Ok(mut state) = gl.lock() {
+                        state.paint(painter.gl(), info, painter.intermediate_fbo(), radius);
+                    }
+                })),
+            };
+            ui.painter()
+                .with_clip_rect(destination)
+                .add(egui::Shape::Callback(callback));
+            return true;
+        }
+        if let Some(texture) = self.frame() {
+            crate::corners::video(ui, texture.id(), destination);
+            return true;
+        }
+        false
+    }
+
+    pub fn paint_target(&self) -> Option<VideoTarget> {
+        if let Some(gl) = self.client.as_ref().and_then(Client::gl_state) {
+            (self.loaded || self.keep_gl_frame).then_some(VideoTarget(VideoTargetInner::OpenGl(gl)))
+        } else {
+            self.texture
+                .as_ref()
+                .map(|t| VideoTarget(VideoTargetInner::Texture(t.id(), t.resolution_vec2())))
+        }
     }
 
     pub fn poll(&mut self, ctx: &Context, size: Vec2) -> Vec<Event> {
@@ -269,20 +376,25 @@ impl Player {
             return events;
         };
         let mut read_tracks = false;
+        let mut read_chapters = false;
         let mut read_size = false;
         while let Some(change) = client.next() {
             match change {
                 Change::Loaded => {
                     self.loaded = true;
+                    self.keep_gl_frame = false;
                     self.video_failed = false;
                     self.ended = false;
+                    self.position_at = Instant::now();
                     read_tracks = true;
+                    read_chapters = true;
                     read_size = true;
                     let rotation = (number(client, "current-tracks/video/demux-rotation", 0.)
                         as i32)
                         .rem_euclid(360);
-                    if rotation != self.rotation
-                        && client.set("vf", rotation_filter(rotation)).is_ok()
+                    if client.is_opengl()
+                        || (rotation != self.rotation
+                            && client.set("vf", rotation_filter(rotation)).is_ok())
                     {
                         self.rotation = rotation;
                     }
@@ -300,6 +412,7 @@ impl Player {
                         self.duration = 0.;
                     }
                     self.tracks.clear();
+                    self.chapters.clear();
                     self.buffered.clear();
                     record_failure(&mut events, self.video_failed);
                 }
@@ -310,22 +423,51 @@ impl Player {
                         events.push(Event::Ended);
                     }
                     self.ended = end;
+                    self.position_at = Instant::now();
                 }
                 Change::Property(key) => match key {
                     "duration" if self.loaded => {
                         self.duration = duration_or(number(client, key, 0.), self.duration)
                     }
                     "time-pos" if !self.video_failed => {
-                        self.position = number(client, key, self.position)
+                        self.position = number(client, key, self.position);
+                        self.position_at = Instant::now();
                     }
-                    "speed" => self.speed = number(client, key, self.speed),
+                    "speed" => {
+                        self.position = interpolated_position(
+                            self.position,
+                            self.position_at,
+                            self.duration,
+                            self.speed,
+                            self.loaded
+                                && !self.paused
+                                && !self.ended
+                                && !self.video_failed
+                                && self.buffering.waiting.is_none(),
+                        );
+                        self.speed = number(client, key, self.speed);
+                        self.position_at = Instant::now();
+                    }
                     "volume" => self.volume = number(client, key, self.volume),
                     "pause" if !self.video_failed => {
-                        self.paused = client.get(key).as_deref() == Some("yes")
+                        self.position = interpolated_position(
+                            self.position,
+                            self.position_at,
+                            self.duration,
+                            self.speed,
+                            self.loaded
+                                && !self.paused
+                                && !self.ended
+                                && !self.video_failed
+                                && self.buffering.waiting.is_none(),
+                        );
+                        self.paused = client.get(key).as_deref() == Some("yes");
+                        self.position_at = Instant::now();
                     }
                     "mute" => self.muted = client.get(key).as_deref() == Some("yes"),
                     "video-params" => read_size = true,
                     "track-list" => read_tracks = true,
+                    "chapter-list" => read_chapters = true,
                     _ => (),
                 },
             }
@@ -335,6 +477,9 @@ impl Player {
         }
         if read_tracks && self.loaded {
             self.tracks = track_list(client);
+        }
+        if read_chapters && self.loaded {
+            self.chapters = parse_chapters(client.get("chapter-list").as_deref());
         }
         if self.loaded {
             let now = Instant::now();
@@ -402,33 +547,49 @@ impl Player {
             "access-references=yes"
         };
         client.command(&["loadfile", stream.source(), "replace", "-1", options])?;
-        // A quality or audio change reopens this video at exactly the current position.
-        let frame = if same_video && position == self.position {
+        let keep_frame = same_video && position == self.position;
+        let frame = if keep_frame {
             self.texture.take()
         } else {
             None
         };
-        self.clear();
+        let aspect = if keep_frame { self.aspect } else { None };
+        self.clear_with(keep_frame);
         self.texture = frame;
+        self.aspect = aspect;
         self.stream = Some(stream.clone());
         self.position = position;
+        self.position_at = Instant::now();
         self.duration = duration;
         self.paused = paused;
         Ok(())
     }
 
     fn clear(&mut self) {
+        self.clear_with(false);
+    }
+
+    fn clear_with(&mut self, keep_gl: bool) {
         self.stream = None;
         self.video_failed = false;
         self.buffered.clear();
         self.next_cache_poll = Instant::now();
         self.buffering = Buffering::default();
         self.loaded = false;
+        self.keep_gl_frame = keep_gl;
+        if !keep_gl
+            && let Some(gl) = self.client.as_ref().and_then(Client::gl_state)
+            && let Ok(mut state) = gl.lock()
+        {
+            state.clear_frame();
+        }
         self.aspect = None;
         self.ended = false;
         self.texture = None;
         self.tracks.clear();
+        self.chapters.clear();
         self.position = 0.;
+        self.position_at = Instant::now();
         self.duration = 0.;
     }
 
@@ -447,6 +608,8 @@ impl Player {
                 client.command(&["seek", "0", "absolute+exact"])?;
                 client.set("pause", "no")?;
                 self.buffering = Buffering::default();
+                self.position = 0.;
+                self.position_at = Instant::now();
                 self.paused = false;
                 self.ended = false;
             }
@@ -455,13 +618,15 @@ impl Player {
                 self.clear();
                 self.paused = true;
             }
-            Action::TogglePause if self.ended => return self.apply(&Action::Restart),
             Action::TogglePause => return self.apply(&Action::SetPaused(!self.paused)),
             Action::SetPaused(paused) => {
+                let current = self.display_position();
                 client.set("pause", switch(*paused))?;
                 if *paused {
                     self.buffering = Buffering::default();
                 }
+                self.position = current;
+                self.position_at = Instant::now();
                 self.paused = *paused;
             }
             Action::ToggleMute => {
@@ -470,7 +635,10 @@ impl Player {
             }
             Action::VolumeStep(step) => return self.set_volume(self.volume + *step as f64),
             Action::SetSpeed(speed) if speed.is_finite() && *speed > 0. => {
+                let current = self.display_position();
                 client.set("speed", &speed.to_string())?;
+                self.position = current;
+                self.position_at = Instant::now();
                 self.speed = *speed;
             }
             Action::SeekAbsolute(seconds) | Action::SeekRelative(seconds)
@@ -482,6 +650,17 @@ impl Player {
                     "relative+exact"
                 };
                 client.command(&["seek", &seconds.to_string(), mode])?;
+                let next = if matches!(action, Action::SeekAbsolute(_)) {
+                    *seconds
+                } else {
+                    self.display_position() + *seconds
+                };
+                self.position = if self.duration > 0. {
+                    next.clamp(0., self.duration)
+                } else {
+                    next.max(0.)
+                };
+                self.position_at = Instant::now();
                 self.buffering = Buffering::default();
             }
             _ => return Err(Error::Command),
@@ -529,6 +708,54 @@ impl Player {
     }
 }
 
+fn interpolated_position(
+    position: f64,
+    since: Instant,
+    duration: f64,
+    speed: f64,
+    advancing: bool,
+) -> f64 {
+    let mut pos = position;
+    if advancing {
+        let rate = if speed.is_finite() && speed > 0. {
+            speed
+        } else {
+            1.
+        };
+        pos += since.elapsed().as_secs_f64() * rate;
+    }
+    if duration > 0. {
+        pos.clamp(0., duration)
+    } else {
+        pos.max(0.)
+    }
+}
+
+fn parse_chapters(json: Option<&str>) -> Vec<Chapter> {
+    let Some(items) = json
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_array().cloned())
+    else {
+        return Vec::new();
+    };
+    let mut chapters: Vec<_> = items
+        .into_iter()
+        .take(512)
+        .filter_map(|item| {
+            let seconds = item["time"].as_f64()?;
+            if !seconds.is_finite() || seconds < 0. {
+                return None;
+            }
+            let start_ms = (seconds * 1000.0).round() as u64;
+            let title = item["title"].as_str().unwrap_or_default().trim().to_owned();
+            Some(Chapter { start_ms, title })
+        })
+        .collect();
+    chapters.sort_by_key(|c| c.start_ms);
+    chapters.dedup_by_key(|c| c.start_ms);
+    chapters
+}
+
 fn cache_ranges(json: Option<&str>, position: f64, duration: f64) -> Vec<(f64, f64)> {
     let Some(state) = json.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else {
         return Vec::new();
@@ -559,6 +786,44 @@ fn number(client: &Client, key: &str, fallback: f64) -> f64 {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(fallback)
+}
+
+#[derive(Clone)]
+pub struct VideoTarget(VideoTargetInner);
+
+#[derive(Clone)]
+enum VideoTargetInner {
+    OpenGl(Arc<std::sync::Mutex<gl::GlState>>),
+    Texture(egui::TextureId, Vec2),
+}
+
+impl VideoTarget {
+    pub fn paint_fitted(&self, ui: &Ui, destination: Rect, radius: u8) {
+        match &self.0 {
+            VideoTargetInner::OpenGl(gl) => {
+                let gl = gl.clone();
+                let callback = egui::PaintCallback {
+                    rect: destination,
+                    callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                        if let Ok(mut state) = gl.lock() {
+                            state.paint(painter.gl(), info, painter.intermediate_fbo(), radius);
+                        }
+                    })),
+                };
+                ui.painter()
+                    .with_clip_rect(destination)
+                    .add(egui::Shape::Callback(callback));
+            }
+            VideoTargetInner::Texture(id, size) => {
+                let k = (destination.width() / size.x).min(destination.height() / size.y);
+                crate::corners::video(
+                    ui,
+                    *id,
+                    Rect::from_center_size(destination.center(), *size * k),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -23,14 +23,13 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 
 - Local video and YouTube playback with synchronized rooms on public or self-hosted Syncplay servers.
 - Share YouTube links in a room, chat, signal readiness, and synchronize playback.
-- Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges. Change quality during playback while keeping your place. Choose audio and subtitle tracks on local files and YouTube videos when available. YouTube lists English and system-language subtitles, preferring authored tracks to automatic ones. Only the selected track downloads. Click a chapter mark in the main window or Picture-in-Picture to jump to its start.
+- Choose YouTube resolution up to 4K. Gray sections of the seek bar show buffered ranges in both the main window and Picture-in-Picture. Change quality during playback while keeping your place. Choose audio and subtitle tracks on local files and YouTube videos when available. YouTube lists English and system-language subtitles, preferring authored tracks to automatic ones. Only the selected track downloads. Click a chapter mark on local files or YouTube videos in the main window or Picture-in-Picture to jump to its start.
 - Yucha prioritizes the new position after a seek. Opening the link dialog warms the embedded QuickJS-NG solver and cached player script without making network requests or reading cookies. Playback takes priority over background lookups. If a track is slow to respond, the player tries another encoding while the first one is still loading. Your selected language and manual quality setting stay in effect. When you add YouTube links, Yucha starts looking up their tracks and buffers the start of the next video. It uses your imported session for links you add yourself. You can open that video as soon as its track list arrives, while audio and video are still loading. Yucha can reuse links for up to 30 minutes and refreshes them on demand if YouTube sets an earlier expiry. Importing a new copy of your YouTube cookies invalidates cached links.
-- The player uses hardware decoding when supported and switches to software if needed.
+- The player uses hardware OpenGL decoding and rendering via `libmpv` when supported and switches to software if needed.
 - Yucha opens YouTube videos natively in Rust using yt-dlp's client profiles and bundled `yt-dlp-ejs` challenge solver running inside embedded QuickJS-NG. It queries clients in parallel, compresses API and player transfers, caches preprocessed player scripts per channel on disk and keeps compiled solver functions warm in memory. It supports direct files and unencrypted on-demand HLS and static DASH streams, including separate audio. It loads the next parts in parallel and can switch to another available stream after an interruption, keeping the quality, language, playback position and pause state. After 15 seconds of steady playback, it can recover again if another interruption occurs. No Python or external JavaScript executable is required.
-- Route YouTube and update checks through HTTP, HTTPS, SOCKS5 or an installed Xray or sing-box engine. Room connections can use the same proxy. Requests stop if the selected proxy fails.
-- Frameless Picture-in-Picture in a separate window with the same playback session, activated by a shortcut or minimizing the player.
+- Frameless Picture-in-Picture in a separate window with the same playback session, activated by `P` or minimizing the player while media is open, with quick chat and full playback shortcuts directly inside PiP.
 - Choose System, Light, Dark, Rose Black or Rose White. The interface language can follow the system or your own selection.
-- Desktop notifications for background chat and sleep inhibition during playback.
+- Desktop notifications for background chat, joins, and room connection, plus sleep inhibition during playback.
 - Toggle animations and Material You in Theme. On KDE Plasma, Material You samples the active wallpaper on the primary display independently of the desktop accent. The selected theme controls brightness. Drop an image on the Theme tab to use it instead, or choose Desktop wallpaper to follow wallpaper changes again.
 
 ---
@@ -42,12 +41,12 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | --- | --- |
 | `Drag & Drop` / `Open With` / playlist `+` | Add local media on Wayland or X11. The first item opens paused. Later additions leave playback unchanged. |
 | `Ctrl+L` / playlist link icon | Right-click the link field to replace its contents with the clipboard text. Press `Enter` or click the add button to add the video. |
-| Click another participant in `Users` | Send a private desktop alert when the server and recipient support Yucha alerts. Sound follows desktop notification settings. Standard Syncplay servers ignore the click. |
+| Click another participant in `Users` | Send a private desktop alert when the server and recipient support Yucha alerts. Sound follows desktop notification settings. Standard Syncplay servers ignore the click. Each row also shows the participant's opened file or YouTube title (scrollable horizontally) and file size or resolution. |
 | Share icon | Send the current YouTube link to the room. Joining or reconnecting does not import the room’s previous video. A newly shared link opens paused if your playlist is empty. Otherwise it goes into the playlist and leaves playback unchanged. If someone in the room is already watching it, playback joins them at their position. |
-| `Space` | In a connected room, mark yourself ready first; once ready, toggle playback. Outside a room, toggle playback. |
+| `Space` | In a connected room, mark yourself ready first (starting playback automatically once everyone is ready); once ready, toggle playback. Outside a room, toggle playback. Does nothing if no video is loaded. |
 | `Right Click` on main video / playback button | Toggle playback. |
 | `Right Click` on Picture-in-Picture | Open the KDE window menu, including `Keep Above`. |
-| Physical `P` key / minimize with media open | Move the video into a separate frameless window. Drag the video to move it; drag any edge or corner to resize it. Controls appear on hover and remain visible for three seconds. Press `P`, double-click the video, use the up-arrow button, or close the small window to return. Playback and the room connection continue. |
+| Physical `P` key / minimize with media open | Move the video into a separate frameless window (restoring main window state on return). Drag the video to move it; drag any edge or corner to resize it. Controls appear on hover and remain visible for three seconds. Press `P`, `Escape`, double-click the video, use the return button, or close the small window to return. Playback and the room connection continue. |
 | Click / drag the PiP progress thumb | Seek to that position. |
 | `Double Click` | Toggle fullscreen outside Picture-in-Picture. |
 | Left-drag the video, the bare background of the empty player or the title area | Move the window and hide the side panel. |
@@ -55,23 +54,20 @@ yucha is a Linux media player for watching local files and YouTube together. Its
 | `Left` / `Right` | Seek backward / forward by 5 seconds. |
 | `Up` / `Down` / wheel over video | Adjust volume and unmute. The volume display follows your horizontal or vertical preference. |
 | Speaker icon | Open a vertical slider with the current level and a mute button. Left-click anywhere outside to close it. |
-| Physical `M` / `R` keys | Toggle mute / cycle repeat: episode, playlist, off. |
-| `Enter` | Open chat and press again to send. The side panel keeps the last 300 chat messages and room notices. Each message starts with the sender’s name on the same line. |
+| Physical `M` / `R` keys | Toggle mute / cycle repeat: episode, playlist, off (works in both main window and Picture-in-Picture). |
+| `Enter` | Open quick chat (in the main window or directly over Picture-in-Picture) and press again to send. Closes automatically after 5 seconds if left empty. The side panel keeps the last 300 chat messages and room notices. Each message starts with the sender’s name on the same line. |
 | Tracks icon / quality label | Choose subtitles, audio or YouTube quality. Track labels show the language and identify originals, automated tracks, dubs and translations when known. |
 | `Settings` → `General` → `YouTube quality` | Set the initial quality from `480p` to `4K`; default `720p`. New videos use the best available quality up to this limit. Manual quality selection applies to the current video. |
 | `Settings` → `Room` | Click a room card to edit it or add another room. Save without joining or choose Connect. The editor closes after the server confirms the connection. |
 | `Connect` / `Disconnect` on a room card | Switch to a saved room or leave it. The player remembers the last successful connection on restart. Disconnect disables automatic joining and keeps the room saved. |
 | `Settings` → `Room` → `YouTube` → `Configure` | Select a browser profile or a Netscape `cookies.txt` file. Click `Import` to check for YouTube account cookies or `Clear cookies` to forget your choice. |
-| `Settings` → `Room` → `Proxy` → `Configure` | Choose a protocol and enter the server and port or paste the proxy URL in the server field. For Xray and sing-box, switch between a link and JSON without losing the other input. |
 | `Settings` → `Theme` → `Subtitles` | Choose an installed font, size and color. |
 | `Left Click` / `Right Click` on a playlist item | Play from the beginning / remove the item. |
 | Fullscreen screen edge | Toggle the side panel. |
 
 In a floating window, opening a file or YouTube link adjusts the window to the video proportions while keeping roughly the same area where space permits. Maximized windows and fullscreen stay as they are. Cards, panels and controls keep their own mouse actions. Settings → About links to the six main components. Hover over a name for version and license details when available.
 
-Player shortcuts do not interrupt text entry. Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube and proxy dialogs save independently of the appearance preview.
-
-With the built-in proxy off, YouTube and update checks use the first available manual proxy from the environment, GNOME or KDE. The player reads these settings at startup and when you save proxy settings. System proxies do not apply to room connections.
+Player shortcuts do not interrupt text entry and ignore modified key combinations (`Alt`, `Shift`, `Ctrl`). Picture-in-Picture requests an always-on-top window; on native Wayland, use the window manager's `Keep Above` command if it does not support this request. The YouTube dialog saves independently of the appearance preview.
 
 **YouTube access**
 
@@ -90,11 +86,11 @@ Yucha can still read profile selections and file paths from earlier versions. If
 
 **Rooms and player settings**
 
-Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the room name to open Room. Right-click the side panel header to reset its position after dragging. Drag the inner edge to adjust its width.
+Each saved room keeps its own credentials in the local configuration. Room changes take effect immediately. Cancelling an appearance preview leaves those changes intact. Click the room name to open Room. Drag the inner edge to adjust side panel width and the bottom edge to adjust its height. After dragging the panel, click the home arrow in its header or right-click the header to reset its position.
 
-If a file manager cannot pass a dropped file to Flatpak, open it with `Ctrl+O` using the system file picker.
+If a file manager cannot pass a dropped file directly to Flatpak, Yucha prompts to grant access to its folder or pick the video via the system file picker.
 
-In `About`, check for updates, toggle automatic checks or enable the `Dev` tab. Save `Debug mode` in `Dev` to keep the last 512 connection and playback events in memory. Use `Save log` to export them. For YouTube lookups, the `YouTube opening` line shows total lookup time broken down into watch-page download, parsing, API requests, optional player/manifest fetches, client count, and exact embedded QuickJS-NG wall time, CPU time and cache state (`warm cache`, `disk cache`, `cold preprocess`, `result cache` or `not needed`). Background lookups appear separately. Turning debug mode off clears the in-memory log. Resetting `Dev` also clears advanced synchronization and display overrides while preserving ordinary appearance settings.
+In `About`, check for updates, toggle automatic checks, or click the Yucha logo 5 times within 2 seconds to toggle the `Dev` tab. Save `Debug mode` in `Dev` to keep the last 512 connection and playback events in memory. Use `Save log` to export them. For YouTube lookups, the `YouTube opening` line shows total lookup time broken down into watch-page download, parsing, API requests, optional player/manifest fetches, client count, and exact embedded QuickJS-NG wall time, CPU time and cache state (`warm cache`, `disk cache`, `cold preprocess`, `result cache` or `not needed`). Background lookups appear separately. Turning debug mode off clears the in-memory log. Resetting `Dev` also clears advanced synchronization and display overrides while preserving ordinary appearance settings.
 
 </details>
 

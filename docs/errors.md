@@ -47,7 +47,6 @@
 | YUCHA-9108 | The embedded player rejected a playback or track command. |
 | YUCHA-9122 | The native player could not safely read the profile. |
 | YUCHA-9123 | The room command queue was closed or full. |
-| YUCHA-9124 | A required room proxy was unavailable or its configuration was unreadable. |
 | YUCHA-9132 | The desktop file picker could not be started. |
 | YUCHA-9134 | The native window could not open. |
 | YUCHA-9301 | The link does not identify a YouTube video. |
@@ -55,15 +54,11 @@
 | YUCHA-9304 | Yucha could not verify your YouTube sign-in. Sign in again in the selected browser profile or choose an updated cookies file, then click `Import` under `Settings` → `Room` → `YouTube`. |
 | YUCHA-9305 | Video or audio delivery failed. |
 | YUCHA-9306 | The YouTube request timed out. |
-| YUCHA-9308 | Yucha cannot read the proxy settings. Save a valid profile before connecting. |
-| YUCHA-9309 | Invalid proxy address or configuration. |
-| YUCHA-9310 | The selected proxy is unavailable. Yucha blocks the requested connection. |
 | YUCHA-9317 | The selected YouTube subtitles could not be downloaded or opened by the player. Video playback continues. |
 | YUCHA-9318 | YouTube could not provide the selected audio or quality. The previous stream remains open. |
-| YUCHA-9332 | The combined proxy settings exceed 2 MB. Shorten the saved link or JSON configuration. |
 | YUCHA-9344 | Yucha could not save or clear the profile or file reference, or remove an old session copy. Check write access to Yucha’s configuration folder. |
 | YUCHA-9346 | Yucha could not open the cookies file chooser. |
-| YUCHA-9347 | YouTube did not respond to the sign-in check. Check the connection and proxy settings. |
+| YUCHA-9347 | YouTube did not respond to the sign-in check. Check the network connection. |
 | YUCHA-9348 | YouTube requires a signed-in viewer for this video or connection. Choose a profile under Room → YouTube. |
 | YUCHA-9349 | YouTube requires verification or rejected a signed-in request. Check the account in the browser. |
 | YUCHA-9350 | YouTube could not be reached or its service returned a server error. |
@@ -78,6 +73,11 @@
 
 | Code | Meaning / Cause |
 | --- | --- |
+| YUCHA-9124 | Deprecated. Built-in desktop proxy support was removed. |
 | YUCHA-9303 | Deprecated. An earlier version could not start a second lookup after the initial YouTube request failed. |
+| YUCHA-9308 | Deprecated. Built-in desktop proxy support was removed. |
+| YUCHA-9309 | Deprecated. Built-in desktop proxy support was removed. |
+| YUCHA-9310 | Deprecated. Built-in desktop proxy support was removed. |
+| YUCHA-9332 | Deprecated. Built-in desktop proxy support was removed. |
 | YUCHA-9354 | Deprecated. Earlier builds opened incoming room links as a guest even with a saved session. |
 | YUCHA-RELEASE-001 | Deprecated. The former dependency prerelease job lacked its tag-publishing credential. |

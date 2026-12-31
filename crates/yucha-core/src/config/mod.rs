@@ -174,10 +174,10 @@ pub struct Appearance {
     pub sub_font_size: u16,
     pub sub_color: String,
     pub panel_width: u16,
+    pub panel_height: u16,
     pub dev_tab: bool,
     pub debug_mode: bool,
     dev: Fields,
-    pub style: String,
     #[serde(flatten)]
     extra: Fields,
 }
@@ -227,10 +227,10 @@ impl Appearance {
             sub_font_size: bounded(fields.remove("subFontSize").as_ref(), 55, 52, 58),
             sub_color: color(fields.remove("subColor"), "#FFFFFF"),
             panel_width: bounded(fields.remove("panelWidth").as_ref(), 380, 240, 900),
+            panel_height: bounded(fields.remove("panelHeight").as_ref(), 728, 220, 2160),
             dev_tab: flag(fields.remove("devTab"), false),
             debug_mode: flag(fields.remove("debugMode"), false),
             dev: dev::clean(&fields.remove("dev").unwrap_or_default()),
-            style: choice(fields.remove("style"), &["classic"], "modern"),
             extra: fields,
         }
     }

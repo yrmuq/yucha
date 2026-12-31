@@ -2,12 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Local profile chooser. Discovery reads profile names only, never cookies.
-use crate::{CHANNEL, network::save_private};
+use crate::CHANNEL;
 use serde_json::{Value, json};
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
+
+fn save_private(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(file)?;
+    Ok(())
+}
 
 const SELECTION: &str = "youtube-browser.json";
 const IMPORTED: &str = "youtube-cookies.txt";

@@ -40,8 +40,8 @@ pub struct State<'a> {
     pub alpha: f32,
     pub media: Media,
     pub chapters: &'a [Chapter],
-    pub position: u32,
-    pub duration: u32,
+    pub position: f64,
+    pub duration: f64,
     pub paused: bool,
     pub muted: bool,
     pub room: bool,
@@ -248,9 +248,13 @@ impl Timeline<'_> {
         })
     }
 
-    pub fn paint(&self, painter: &Painter, y: f32, surface: C) {
+    pub fn paint(&self, painter: &Painter, y: f32, half_height: f32, surface: C) {
         for (x, _) in self.marks() {
-            painter.vline(x, y - 2.5..=y + 2.5, Stroke::new(2., surface));
+            painter.vline(
+                x,
+                (y - half_height)..=(y + half_height),
+                Stroke::new(2., surface),
+            );
         }
     }
 
@@ -341,17 +345,18 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
         button(ui, id, hit(right - w / 2., w), state, &mut out);
         right -= w + 4.;
     }
-    let elapsed = state.position.min(state.duration);
-    let time_width = if state.duration >= 3600 { 68. } else { 50. };
+    let duration = state.duration.max(0.);
+    let elapsed = state.position.clamp(0., duration);
+    let time_width = if duration >= 3600. { 68. } else { 50. };
     let show_time = right - rect.left() >= 134. + time_width * 2.;
     let elapsed_x = rect.left() + 57. + time_width * 0.5;
     let total_x = right - 3. - time_width * 0.5;
     if show_time {
-        for (x, time) in [(elapsed_x, elapsed), (total_x, state.duration)] {
+        for (x, time) in [(elapsed_x, elapsed), (total_x, duration)] {
             p.text(
                 at(x),
                 Align2::CENTER_CENTER,
-                clock(time as f64),
+                clock(time),
                 crate::sidebar::medium(14.),
                 state.colors.text,
             );
@@ -369,7 +374,7 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
     let timeline = Timeline {
         left: x0,
         right: x1,
-        duration: f64::from(state.duration),
+        duration,
         chapters: state.chapters,
     };
     let seek = hit((x0 + x1) / 2., x1 - x0 + 12.);
@@ -378,26 +383,23 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
     if response.hovered() || response.dragged() {
         out.hovered = Control::Seek;
     }
-    if state.duration > 0
+    if duration > 0.
         && (response.clicked() || response.dragged() || response.drag_stopped())
         && let Some(pt) = response.interact_pointer_pos()
     {
         out.action = Control::Seek;
         out.complete = response.clicked() || response.drag_stopped();
-        out.seek_to =
-            Some(timeline.target(pt.x, response.clicked(), timeline.seconds(pt.x).round()));
+        out.seek_to = Some(timeline.target(pt.x, response.clicked(), timeline.seconds(pt.x)));
     }
     let active = motion::hot(&response);
     timeline.hint(response);
-    let thumb = x0
-        + (x1 - x0) * out.seek_to.unwrap_or(f64::from(elapsed)) as f32
-            / state.duration.max(1) as f32;
+    let thumb = x0 + (x1 - x0) * (out.seek_to.unwrap_or(elapsed) / duration.max(1.)) as f32;
     let track = |l, r, col| {
         p.rect_filled(hit((l + r) * 0.5, r - l).shrink2(vec2(0., 16.5)), 3, col);
     };
     track(x0, x1, state.colors.border);
-    if state.media.youtube && state.duration > 0 {
-        let project = |t: f64| x0 + (x1 - x0) * (t as f32 / state.duration as f32).clamp(0., 1.);
+    if state.media.youtube && duration > 0. {
+        let project = |t: f64| x0 + (x1 - x0) * (t / duration).clamp(0., 1.) as f32;
         for &(start, end) in buffered {
             let from = project(start);
             let to = project(end);
@@ -409,8 +411,12 @@ pub fn show(ui: &mut Ui, state: &State<'_>, buffered: &[(f64, f64)]) -> Response
     if thumb > x0 {
         track(x0, thumb, state.colors.accent)
     }
-    timeline.paint(p, rect.center().y, state.colors.surface);
+    timeline.paint(p, rect.center().y, 2.5, state.colors.surface);
     p.circle_filled(at(thumb), 6. + 1.5 * active, state.colors.accent);
+    if !state.paused && duration > 0. {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
     out
 }
 #[cfg(test)]

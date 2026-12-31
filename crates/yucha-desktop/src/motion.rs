@@ -19,6 +19,7 @@ pub struct Motion {
     pub header_press: bool,
     pub panel_pos: Option<Pos2>,
     pub drag_from: Option<usize>,
+    pub last_playlist_current: Option<String>,
     pub compact_tab: usize,
     pub panel_drag: bool,
     pub panel_alpha: f32,
@@ -63,7 +64,7 @@ impl Motion {
         if self.appearance.as_ref() == Some(a) {
             return;
         }
-        let dev = a.dev_values("sans-serif");
+        let dev = a.dev_values();
         let opacity = |key: &str| dev[key].as_f64().unwrap_or(90.) as f32 * 0.01;
         self.panel_alpha = opacity("panel_alpha");
         self.bar_alpha = opacity("bar_alpha");

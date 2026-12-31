@@ -13,7 +13,6 @@ use syncplay_client::Command;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Interruption {
-    WaitForProxy,
     Recover,
     Report,
 }
@@ -31,16 +30,13 @@ struct Progress {
 }
 
 impl Recovery {
-    fn interrupted(&mut self, error: Error, starting: bool) -> Interruption {
+    fn interrupted(&mut self, error: Error) -> Interruption {
         // A single track can fail while another encoding is available for this session.
         let retry = !self.used
             && matches!(
                 error,
                 Error::Playback | Error::Network | Error::Timeout | Error::MediaDenied
             );
-        if retry && starting {
-            return Interruption::WaitForProxy;
-        }
         self.used = true;
         self.progress = None;
         if retry {
@@ -268,13 +264,8 @@ impl App {
         {
             return;
         }
-        let Ok(route) = self.services.proxy(false) else {
-            self.session.warn(&self.lang, 9310);
-            return;
-        };
-        match self.video.resolver.caption(caption.clone(), route) {
+        match self.video.resolver.caption(caption.clone()) {
             Ok(job) => self.video.caption_job = Some((stream.video_id.clone(), job)),
-            Err(Error::Proxy) => self.session.warn(&self.lang, 9310),
             Err(_) => self.session.warn(&self.lang, 9317),
         }
     }
@@ -340,18 +331,6 @@ impl App {
         let Some(item) = self.queue.current() else {
             return;
         };
-        if self.services.starting(false) {
-            if switching {
-                self.session.warn(&self.lang, 9310);
-            } else {
-                self.services.video_after_start = Some((height, paused));
-            }
-            return;
-        }
-        let Ok(route) = self.services.proxy(false) else {
-            self.video_error(Error::Proxy);
-            return;
-        };
         self.video.login_position = None;
         self.video.login_audio = None;
         self.video.switching = switching;
@@ -371,7 +350,7 @@ impl App {
         if let Err(e) = self
             .video
             .resolver
-            .request(&item.path, height, audio, route, session, mode)
+            .request(&item.path, height, audio, session, mode)
         {
             self.video_error(e);
         }
@@ -382,13 +361,8 @@ impl App {
             return;
         }
         let height = self.quality();
-        let proxy = self.services.proxy(false).map_err(|_| Error::Proxy);
         let audio = self.video.login_audio.take();
-        if let Err(e) = proxy.and_then(|proxy| {
-            self.video
-                .resolver
-                .after_login(watch, height, proxy, login, audio)
-        }) {
+        if let Err(e) = self.video.resolver.after_login(watch, height, login, audio) {
             self.video_error(e);
         }
     }
@@ -452,7 +426,6 @@ impl App {
         }
         let id = match error {
             Error::InvalidUrl => 9301,
-            Error::Proxy => 9310,
             Error::Unavailable | Error::Playback if self.video.switching && self.player.loaded => {
                 9318
             }
@@ -491,13 +464,6 @@ impl App {
         }
         self.video.check_next = now + Duration::from_secs(1);
         ctx.request_repaint_after(Duration::from_secs(1));
-        if self.services.starting(false) {
-            return;
-        }
-        let Ok(route) = self.services.proxy(false) else {
-            self.video.resolver.cancel_preparation();
-            return;
-        };
         let height = self.store.data().appearance.youtube_quality;
         if let Some(next) = next {
             let session = if next.queued_share {
@@ -505,10 +471,10 @@ impl App {
             } else {
                 Session::current()
             };
-            if let Ok(Some(title)) =
-                self.video
-                    .resolver
-                    .prepare_next(&next.path, height, route.clone(), session)
+            if let Ok(Some(title)) = self
+                .video
+                .resolver
+                .prepare_next(&next.path, height, session)
             {
                 self.queue.rename_video(&next.path.clone(), &title);
             }
@@ -525,7 +491,7 @@ impl App {
             if let Some((watch, title)) =
                 self.video
                     .resolver
-                    .prepare_added(height, route, Session::current(), local)
+                    .prepare_added(height, Session::current(), local)
             {
                 self.queue.rename_video(&watch, &title);
             }
@@ -540,9 +506,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(500));
                 if let Some(error) = self.interrupted_video() {
                     self.video.resolver.cancel_preparation();
-                    let starting = self.services.starting(false);
-                    match self.video.recovery.interrupted(error, starting) {
-                        Interruption::WaitForProxy => (),
+                    match self.video.recovery.interrupted(error) {
                         Interruption::Recover => {
                             let audio = (stream.audio.len() > 1)
                                 .then(|| stream.audio.get(stream.selected))
@@ -607,21 +571,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Interruption::{Recover, Report, WaitForProxy};
+    use Interruption::{Recover, Report};
 
     #[test]
     fn recovery_is_available_again_only_after_sustained_playback() {
         let start = Instant::now();
         let mut recovery = Recovery::default();
-        assert_eq!(recovery.interrupted(Error::Playback, false), Recover);
+        assert_eq!(recovery.interrupted(Error::Playback), Recover);
         for i in 0..=30 {
             let elapsed = Duration::from_millis(i * 500);
             let position = 80. + elapsed.as_secs_f64() * 1.5;
             recovery.observe(start + elapsed, true, position, 1.5);
             assert_eq!(recovery.used, i < 30);
         }
-        assert_eq!(recovery.interrupted(Error::Network, false), Recover);
-        assert_eq!(recovery.interrupted(Error::Timeout, false), Report);
+        assert_eq!(recovery.interrupted(Error::Network), Recover);
+        assert_eq!(recovery.interrupted(Error::Timeout), Report);
     }
 
     #[test]
@@ -635,38 +599,33 @@ mod tests {
             (true, 60., 60),
         ] {
             let mut recovery = Recovery::default();
-            recovery.interrupted(Error::Playback, false);
+            recovery.interrupted(Error::Playback);
             for i in 0..15 {
                 recovery.observe(start + Duration::from_secs(i), true, i as f64, 1.);
             }
             let now = start + Duration::from_secs(time);
             recovery.observe(now, playing, position, 1.);
             recovery.observe(now + Duration::from_secs(1), true, position + 1., 1.);
-            assert_eq!(recovery.interrupted(Error::Playback, false), Report);
+            assert_eq!(recovery.interrupted(Error::Playback), Report);
         }
     }
 
     #[test]
-    fn proxy_startup_preserves_the_single_attempt_for_a_failed_track() {
+    fn media_denied_allows_one_recovery_attempt() {
         let mut recovery = Recovery::default();
-        for _ in 0..3 {
-            assert_eq!(recovery.interrupted(Error::MediaDenied, true), WaitForProxy);
-        }
-        assert_eq!(recovery.interrupted(Error::MediaDenied, false), Recover);
-        assert_eq!(recovery.interrupted(Error::MediaDenied, false), Report);
+        assert_eq!(recovery.interrupted(Error::MediaDenied), Recover);
+        assert_eq!(recovery.interrupted(Error::MediaDenied), Report);
     }
 
     #[test]
-    fn access_and_rate_limits_are_terminal_even_during_proxy_startup() {
+    fn access_and_rate_limits_are_terminal() {
         for error in [
             Error::LoginRequired,
             Error::Verification,
             Error::Blocked,
             Error::TryLater,
         ] {
-            for starting in [false, true] {
-                assert_eq!(Recovery::default().interrupted(error, starting), Report);
-            }
+            assert_eq!(Recovery::default().interrupted(error), Report);
         }
     }
 }
