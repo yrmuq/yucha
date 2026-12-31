@@ -4,7 +4,7 @@
 //! High-speed native YouTube extraction client with:
 //! - Reusable HTTP/2 + gzip connection pools isolated by proxy (never baking cookies)
 //! - Parallel InnerTube client batching and speculative player JS prefetching
-//! - Warm persistent QuickJS-NG challenge solver with disk cache and exact timings
+//! - Warm persistent V8 challenge solver with disk cache and exact timings
 
 use crate::{
     Error, MAX_PAGE, VideoInfo,

@@ -4,18 +4,18 @@ version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-description = "Native Rust YouTube extractor with embedded sandboxed QuickJS-NG challenge solver"
+description = "Native Rust YouTube extractor with embedded sandboxed V8 challenge solver"
 
 [dependencies]
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "socks", "json", "gzip"] }
 roxmltree = "=0.21.3"
-rquickjs = "=0.15.0"
 rustix = { version = "=1.1.7", features = ["time"] }
 serde = { version = "=1.0.230", features = ["derive", "rc"] }
 serde_json = "=1.0.157"
 sha1 = "=0.10.7"
 tokio = { version = "=1.55.0", features = ["rt", "sync", "time"] }
 url = { version = "=2.5.9", features = ["serde"] }
+v8 = "=158.1.0"
 yucha-media = { path = "../yucha-media" }
 
 [dev-dependencies]

@@ -5,9 +5,5 @@ resolver = "3"
 [workspace.package]
 version = "1.0.4"
 
-[profile.dev.package.rquickjs-sys]
-opt-level = 2
-debug = false
-
-[profile.release.package.rquickjs-sys]
-opt-level = 3
+[profile.dev.package.v8]
+opt-level = 1

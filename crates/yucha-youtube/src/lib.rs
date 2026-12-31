@@ -1,7 +1,7 @@
 // Copyright (C) 2026 yrmuq
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Native Rust YouTube extractor with embedded sandboxed QuickJS-NG challenge solving.
+//! Native Rust YouTube extractor with embedded sandboxed V8 challenge solving.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +21,7 @@ mod responses;
 pub mod segments;
 mod tracks;
 
-pub use challenge::{EJS_VERSION, QUICKJS_NG_VERSION, SolveMetrics, SolveStage, YTDLP_VERSION};
+pub use challenge::{EJS_VERSION, SolveMetrics, SolveStage, YTDLP_VERSION, v8_version};
 pub use client::{
     AGENT, BROWSER_USER_AGENT, ClientError, ClientOptions, LookupMetrics, YoutubeClient,
 };
@@ -89,7 +89,7 @@ pub fn check_video(player: &Value, id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Verify that the embedded QuickJS-NG runtime and bundled EJS solver scripts load cleanly.
+/// Verify that the embedded V8 runtime and bundled EJS solver scripts load cleanly.
 pub fn self_test() -> bool {
     challenge::self_test()
 }

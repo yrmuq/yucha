@@ -83,7 +83,7 @@ fn write_lookup(out: &mut impl Write, m: &LookupMetrics) -> io::Result<()> {
     if m.n_challenges > 0 || m.sig_challenges > 0 {
         write!(out, "  n {} sig {}", m.n_challenges, m.sig_challenges)?;
     }
-    write!(out, "  QuickJS-NG ")?;
+    write!(out, "  V8 ")?;
     match m.js.stage {
         None => write!(out, "not needed")?,
         Some(SolveStage::ResultCache) => write!(out, "result cache")?,
@@ -238,10 +238,10 @@ mod tests {
         let data = std::fs::read_to_string(log.export(dir.path()).unwrap()).unwrap();
         assert!(data.contains("YUCHA-306"));
         assert!(data.contains(
-            "YouTube opening  total 420 ms  watch 180 ms  parse 5 ms  api 230 ms  ad 5000 ms  clients 2  tracks 12v/4a/1m hls  n 2 sig 1  QuickJS-NG 3 ms CPU 2 ms (warm cache, 1 runs)"
+            "YouTube opening  total 420 ms  watch 180 ms  parse 5 ms  api 230 ms  ad 5000 ms  clients 2  tracks 12v/4a/1m hls  n 2 sig 1  V8 3 ms CPU 2 ms (warm cache, 1 runs)"
         ));
         assert!(data.contains("YouTube other lookup  total 0 ms"));
-        assert!(data.contains("QuickJS-NG not needed"));
+        assert!(data.contains("V8 not needed"));
         assert!(
             !data.contains("Secret") && !data.contains("Private") && !data.contains("disabled")
         );

@@ -464,7 +464,7 @@ impl Resolver {
         &self.cache.trace
     }
 
-    /// Pre-warm the embedded QuickJS-NG worker and cached player script without
+    /// Pre-warm the embedded V8 worker and cached player script without
     /// making any network request or touching cookies.
     pub fn warm_link(&mut self, _height: u16) {
         let solver = self.cache.solver.clone();

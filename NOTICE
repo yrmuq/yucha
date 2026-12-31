@@ -26,9 +26,9 @@ The AppImage and Flatpak launch the Rust desktop in crates/yucha-desktop.
 Its own Rust client connects to Syncplay servers. egui and eframe
 provide the interface. YouTube extraction runs natively in Rust in
 crates/yucha-youtube (adapted from yt-dlp 2026.12.12) with the bundled
-yt-dlp-ejs 0.9.0 challenge solver inside embedded QuickJS-NG 0.18.0
-(rquickjs). With the viewer's permission, cookie-scoop reads YouTube
-cookies from the selected browser profile.
+yt-dlp-ejs 0.9.0 challenge solver inside embedded V8 15.8.62.23 (v8 158.1.0). With
+the viewer's permission, cookie-scoop reads YouTube cookies from the
+selected browser profile.
 
 The packages include libmpv and the shared libraries it needs.
 Corresponding source for libmpv is the source of the build machine's
@@ -134,10 +134,10 @@ Bundled dependencies in yt.solver.lib.min.js:
   - astring 1.9.0 (MIT License, Copyright (c) 2015 David Bonnet)
   - meriyah (ISC License, Copyright (c) 2019-present Meriyah contributors)
 
-QuickJS-NG 0.18.0 & rquickjs 0.15.0
-https://github.com/quickjs-ng/quickjs
-https://github.com/DelSkayn/rquickjs
-License: MIT License (bundled under usr/share/doc/yucha/rust)
+V8 15.8.62.23 (rusty_v8 / v8 158.1.0)
+https://v8.dev
+https://github.com/denoland/rusty_v8
+Licenses: BSD-3-Clause (V8) and MIT (rusty_v8), bundled under usr/share/doc/yucha/rust/v8-158.1.0
 
 wayland-protocols
 

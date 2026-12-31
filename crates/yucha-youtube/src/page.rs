@@ -3,10 +3,11 @@
 
 //! Watch-page data assignments, adapted from yt-dlp YoutubeBaseInfoExtractor.
 
-use crate::{Error, challenge::ChallengeSolver};
-use rquickjs::{Context, Function, Runtime};
+use crate::{
+    Error,
+    challenge::{self, ChallengeSolver},
+};
 use serde_json::Value;
-use std::time::{Duration, Instant};
 
 pub const MAX_PAGE: usize = 12 * 1024 * 1024;
 
@@ -62,18 +63,7 @@ fn extract_standalone(page: &str, player: bool) -> Result<Vec<Vec<String>>, Erro
         return Err(Error::InvalidData);
     }
     // Only the bundled scanner is executable. Network content is passed as a string argument.
-    let runtime = Runtime::new().map_err(|_| Error::InvalidData)?;
-    runtime.set_memory_limit(64 * 1024 * 1024);
-    runtime.set_max_stack_size(1024 * 1024);
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-    let context = Context::full(&runtime).map_err(|_| Error::InvalidData)?;
-    context
-        .with(|ctx| {
-            let scanner = ctx.eval::<Function, _>(include_str!("page.js"))?;
-            scanner.call::<_, Vec<Vec<String>>>((page, player))
-        })
-        .map_err(|_| Error::InvalidData)
+    challenge::scan_page_standalone(page, player).map_err(|()| Error::InvalidData)
 }
 
 fn decode_entries(entries: Vec<Vec<String>>) -> Result<Vec<Value>, Error> {

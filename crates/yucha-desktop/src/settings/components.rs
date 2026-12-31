@@ -70,10 +70,10 @@ fn list(usr: &Path) -> Vec<Component> {
         ),
         (
             9615,
-            "QuickJS-NG",
-            Some(yucha_youtube::QUICKJS_NG_VERSION.to_owned()),
-            "MIT",
-            "https://github.com/quickjs-ng/quickjs",
+            "V8",
+            Some(yucha_youtube::v8_version().to_owned()),
+            "BSD-3-Clause / MIT",
+            "https://v8.dev",
         ),
     ]
     .into_iter()
@@ -127,19 +127,12 @@ mod tests {
         let list = list(dir.path());
         assert_eq!(
             list.iter().map(|c| c.name).collect::<Vec<_>>(),
-            [
-                "egui",
-                "libmpv",
-                "Syncplay",
-                "FFmpeg",
-                "yt-dlp",
-                "QuickJS-NG"
-            ]
+            ["egui", "libmpv", "Syncplay", "FFmpeg", "yt-dlp", "V8"]
         );
         assert_eq!(list[0].version, "0.38.1");
         assert_eq!(list[3].version, "8.0.1");
         assert_eq!(list[4].version, yucha_youtube::YTDLP_VERSION);
-        assert_eq!(list[5].version, yucha_youtube::QUICKJS_NG_VERSION);
+        assert_eq!(list[5].version, yucha_youtube::v8_version());
         assert!(list.iter().all(|c| !c.version.is_empty()
             && c.url.starts_with("https://")
             && !c.license.is_empty()));

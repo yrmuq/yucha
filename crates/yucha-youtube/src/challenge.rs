@@ -3,12 +3,11 @@
 
 //! Sandboxed JavaScript challenge solver for YouTube `sig` and `n` parameters.
 //!
-//! Uses a warm persistent QuickJS-NG (`rquickjs`) worker thread for precompiled/cached
-//! players and watch-page scanning, plus an isolated one-shot worker for cold AST
+//! Uses a warm persistent embedded V8 worker thread for precompiled/cached players
+//! and watch-page scanning, plus an isolated one-shot V8 isolate for cold AST
 //! preprocessing of new YouTube `base.js` scripts (cached atomically on disk per channel).
 
 use crate::player_version;
-use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -17,9 +16,10 @@ use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, LazyLock, Mutex, Once,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime},
@@ -27,7 +27,14 @@ use std::{
 
 pub const YTDLP_VERSION: &str = "2026.12.12";
 pub const EJS_VERSION: &str = "0.9.0";
-pub const QUICKJS_NG_VERSION: &str = "0.18.0";
+
+pub fn v8_version() -> &'static str {
+    let raw = v8::V8::get_version();
+    raw.split('-')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw)
+}
 
 const SOLVER_LIB: &str = include_str!("ejs/yt.solver.lib.min.js");
 const SOLVER_CORE: &str = include_str!("ejs/yt.solver.core.min.js");
@@ -74,7 +81,7 @@ function require(name) {
 "#;
 
 const PREPROCESS_RUNNER: &str = r#"
-(inputJson) => {
+globalThis.__yucha_preprocess = (inputJson) => {
   try {
     const input = JSON.parse(inputJson);
     const fn = (typeof jsc === "function") ? jsc : jsc.default;
@@ -86,13 +93,13 @@ const PREPROCESS_RUNNER: &str = r#"
       error: err instanceof Error ? (err.message + "\n" + (err.stack || "")) : String(err)
     });
   }
-}
+};
 "#;
 
-// Caches extracted {n, sig} closures per player key inside the warm QuickJS context,
+// Caches extracted {n, sig} closures per player key inside the warm V8 context,
 // skipping Function(...) recompilation on every subsequent video with the same player.
 const COMPILED_RUNNER: &str = r#"
-(() => {
+globalThis.__yucha_runner = (() => {
   const compiled = new Map();
   function getCompiled(key, preprocessed) {
     let fns = compiled.get(key);
@@ -115,7 +122,7 @@ const COMPILED_RUNNER: &str = r#"
   return {
     precompile(key, preprocessed) {
       getCompiled(key, preprocessed);
-      return true;
+      return "ok";
     },
     solve(key, preprocessed, requestsJson) {
       try {
@@ -153,7 +160,7 @@ const COMPILED_RUNNER: &str = r#"
       }
     }
   };
-})()
+})();
 "#;
 
 const MAX_PLAYER_CACHE: usize = 4;
@@ -163,15 +170,122 @@ const MAX_DISK_BYTES: usize = 16 * 1024 * 1024;
 const PREPROCESS_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 const CACHED_MEMORY_LIMIT: usize = 192 * 1024 * 1024;
 const PAGE_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-const STACK_LIMIT: usize = 8 * 1024 * 1024;
-const PAGE_STACK_LIMIT: usize = 1024 * 1024;
-const PREPROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+const PREPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHED_TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CACHE_HEADER_PREFIX: &str = "/* yucha-player ";
 const CACHE_HEADER_SUFFIX: &str = " */\n";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_ID: AtomicU64 = AtomicU64::new(1);
+
+fn ensure_v8_initialized() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let platform = v8::new_default_platform(2, false).make_shared();
+        v8::V8::initialize_platform(platform);
+        v8::V8::initialize();
+    });
+}
+
+struct WatchdogEntry {
+    id: u64,
+    deadline: Instant,
+    handle: v8::IsolateHandle,
+    timed_out: Arc<AtomicBool>,
+}
+
+struct Watchdog {
+    state: Arc<(Mutex<Vec<WatchdogEntry>>, Condvar)>,
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        let state: Arc<(Mutex<Vec<WatchdogEntry>>, Condvar)> = Arc::default();
+        let bg = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("yucha-v8-watchdog".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                let mut entries = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while entries.is_empty() {
+                        entries = cvar.wait(entries).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let now = Instant::now();
+                    let mut earliest = None;
+                    let mut i = 0;
+                    while i < entries.len() {
+                        if entries[i].deadline <= now {
+                            let expired = entries.swap_remove(i);
+                            expired.timed_out.store(true, Ordering::Relaxed);
+                            expired.handle.terminate_execution();
+                        } else {
+                            earliest = Some(match earliest {
+                                Some(cur) if cur < entries[i].deadline => cur,
+                                _ => entries[i].deadline,
+                            });
+                            i += 1;
+                        }
+                    }
+                    if let Some(target) = earliest {
+                        let wait = target.saturating_duration_since(Instant::now());
+                        if !wait.is_zero() {
+                            let (next, _) = cvar
+                                .wait_timeout(entries, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            entries = next;
+                        }
+                    }
+                }
+            });
+        Self { state }
+    }
+
+    fn arm(&self, handle: v8::IsolateHandle, timeout: Duration) -> TimeoutGuard {
+        let id = WATCHDOG_ID.fetch_add(1, Ordering::Relaxed);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut entries) = lock.lock() {
+            entries.push(WatchdogEntry {
+                id,
+                deadline: Instant::now() + timeout,
+                handle,
+                timed_out: timed_out.clone(),
+            });
+            cvar.notify_one();
+        }
+        TimeoutGuard {
+            id,
+            timed_out,
+            state: self.state.clone(),
+        }
+    }
+}
+
+static WATCHDOG: LazyLock<Watchdog> = LazyLock::new(Watchdog::new);
+
+struct TimeoutGuard {
+    id: u64,
+    timed_out: Arc<AtomicBool>,
+    state: Arc<(Mutex<Vec<WatchdogEntry>>, Condvar)>,
+}
+
+impl TimeoutGuard {
+    fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.state.0.lock()
+            && let Some(pos) = entries.iter().position(|e| e.id == self.id)
+        {
+            entries.swap_remove(pos);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ChallengeKind {
@@ -496,48 +610,256 @@ fn thread_cpu_time() -> Option<Duration> {
     Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
 }
 
-struct SandboxSlot {
-    runtime: Runtime,
-    context: Context,
-    epoch: Instant,
-    deadline_ms: Arc<AtomicU64>,
+fn new_context(isolate: &mut v8::OwnedIsolate) -> v8::Global<v8::Context> {
+    let hs = pin!(v8::HandleScope::new(isolate));
+    let hs = &hs.init();
+    let ctx = v8::Context::new(hs, Default::default());
+    v8::Global::new(hs, ctx)
 }
 
-impl SandboxSlot {
-    fn new(memory_limit: usize, stack_limit: usize) -> Result<Self, SolverError> {
-        let runtime = Runtime::new().map_err(|e| SolverError::Runtime(e.to_string()))?;
-        runtime.set_memory_limit(memory_limit);
-        runtime.set_max_stack_size(stack_limit);
-        let epoch = Instant::now();
-        let deadline_ms = Arc::new(AtomicU64::new(u64::MAX));
-        let check = deadline_ms.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            let limit = check.load(Ordering::Relaxed);
-            limit != u64::MAX && epoch.elapsed().as_millis() as u64 >= limit
-        })));
-        let context = Context::full(&runtime).map_err(|e| SolverError::Runtime(e.to_string()))?;
-        Ok(Self {
-            runtime,
-            context,
-            epoch,
-            deadline_ms,
-        })
+fn eval_in_context(
+    isolate: &mut v8::OwnedIsolate,
+    context: &v8::Global<v8::Context>,
+    stage: &str,
+    source: &str,
+    timeout: Duration,
+) -> Result<String, SolverError> {
+    let guard = WATCHDOG.arm(isolate.thread_safe_handle(), timeout);
+    let hs = pin!(v8::HandleScope::new(isolate));
+    let mut hs = hs.init();
+    let ctx = v8::Local::new(&hs, context);
+    let scope = &mut v8::ContextScope::new(&mut hs, ctx);
+    let tc = pin!(v8::TryCatch::new(scope));
+    let tc = &tc.init();
+    let Some(code) = v8::String::new(tc, source) else {
+        return Err(SolverError::Runtime(format!("{stage}: string too large")));
+    };
+    let Some(script) = v8::Script::compile(tc, code, None) else {
+        return Err(tc_error(tc, &guard, stage));
+    };
+    let Some(value) = script.run(tc) else {
+        return Err(tc_error(tc, &guard, stage));
+    };
+    Ok(value.to_rust_string_lossy(tc))
+}
+
+fn call_in_context(
+    isolate: &mut v8::OwnedIsolate,
+    context: &v8::Global<v8::Context>,
+    stage: &str,
+    owner: Option<&str>,
+    method: &str,
+    args: &[Arg<'_>],
+    timeout: Duration,
+) -> Result<String, SolverError> {
+    let guard = WATCHDOG.arm(isolate.thread_safe_handle(), timeout);
+    let hs = pin!(v8::HandleScope::new(isolate));
+    let mut hs = hs.init();
+    let ctx = v8::Local::new(&hs, context);
+    let scope = &mut v8::ContextScope::new(&mut hs, ctx);
+    let tc = pin!(v8::TryCatch::new(scope));
+    let tc = &tc.init();
+    let global = ctx.global(tc);
+    let receiver: v8::Local<v8::Object> = match owner {
+        Some(name) => {
+            let key = v8::String::new(tc, name)
+                .ok_or_else(|| SolverError::Runtime(format!("{stage}: bad key")))?;
+            let val = global
+                .get(tc, key.into())
+                .ok_or_else(|| tc_error(tc, &guard, stage))?;
+            v8::Local::<v8::Object>::try_from(val)
+                .map_err(|_| SolverError::Runtime(format!("{stage}: missing {name}")))?
+        }
+        None => global,
+    };
+    let fn_key = v8::String::new(tc, method)
+        .ok_or_else(|| SolverError::Runtime(format!("{stage}: bad method")))?;
+    let fn_val = receiver
+        .get(tc, fn_key.into())
+        .ok_or_else(|| tc_error(tc, &guard, stage))?;
+    let func = v8::Local::<v8::Function>::try_from(fn_val)
+        .map_err(|_| SolverError::Runtime(format!("{stage}: {method} is not a function")))?;
+    let mut js_args: Vec<v8::Local<v8::Value>> = Vec::with_capacity(args.len());
+    for arg in args {
+        let val: v8::Local<v8::Value> = match *arg {
+            Arg::Str(s) => v8::String::new(tc, s)
+                .ok_or_else(|| SolverError::Runtime(format!("{stage}: arg too large")))?
+                .into(),
+            Arg::Bool(b) => v8::Boolean::new(tc, b).into(),
+        };
+        js_args.push(val);
+    }
+    let Some(result) = func.call(tc, receiver.into(), &js_args) else {
+        return Err(tc_error(tc, &guard, stage));
+    };
+    Ok(result.to_rust_string_lossy(tc))
+}
+
+struct V8Slot {
+    // Drop Global handles before OwnedIsolate.
+    context: v8::Global<v8::Context>,
+    isolate: v8::OwnedIsolate,
+}
+
+impl V8Slot {
+    fn new(memory_limit: usize) -> Self {
+        ensure_v8_initialized();
+        let params = v8::CreateParams::default().heap_limits(0, memory_limit);
+        let mut isolate = v8::Isolate::new(params);
+        let context = new_context(&mut isolate);
+        Self { context, isolate }
     }
 
-    fn arm(&self, timeout: Duration) -> u64 {
-        let now_ms = self.epoch.elapsed().as_millis() as u64;
-        let limit = now_ms.saturating_add(timeout.as_millis() as u64);
-        self.deadline_ms.store(limit, Ordering::Relaxed);
-        limit
+    fn eval(
+        &mut self,
+        stage: &str,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<String, SolverError> {
+        eval_in_context(&mut self.isolate, &self.context, stage, source, timeout)
     }
 
-    fn disarm(&self) {
-        self.deadline_ms.store(u64::MAX, Ordering::Relaxed);
+    fn call_method(
+        &mut self,
+        stage: &str,
+        owner: Option<&str>,
+        method: &str,
+        args: &[Arg<'_>],
+        timeout: Duration,
+    ) -> Result<String, SolverError> {
+        call_in_context(
+            &mut self.isolate,
+            &self.context,
+            stage,
+            owner,
+            method,
+            args,
+            timeout,
+        )
+    }
+}
+
+/// One V8 isolate on the warm worker thread hosting two isolated JS contexts
+/// (solver and page scanner) so the thread never enters overlapping isolates.
+struct WarmIsolate {
+    // Drop Global handles before OwnedIsolate.
+    solver_ctx: Option<v8::Global<v8::Context>>,
+    page_ctx: Option<v8::Global<v8::Context>>,
+    isolate: v8::OwnedIsolate,
+}
+
+impl WarmIsolate {
+    fn new() -> Self {
+        ensure_v8_initialized();
+        let params = v8::CreateParams::default().heap_limits(0, CACHED_MEMORY_LIMIT);
+        let isolate = v8::Isolate::new(params);
+        Self {
+            solver_ctx: None,
+            page_ctx: None,
+            isolate,
+        }
     }
 
-    fn timed_out(&self, limit: u64) -> bool {
-        self.epoch.elapsed().as_millis() as u64 >= limit
+    fn ensure_solver(&mut self) -> Result<(), SolverError> {
+        if self.solver_ctx.is_some() {
+            return Ok(());
+        }
+        let ctx = new_context(&mut self.isolate);
+        eval_in_context(&mut self.isolate, &ctx, "shim", SHIM, CACHED_TIMEOUT)?;
+        eval_in_context(
+            &mut self.isolate,
+            &ctx,
+            "compiled_runner",
+            COMPILED_RUNNER,
+            CACHED_TIMEOUT,
+        )?;
+        self.solver_ctx = Some(ctx);
+        Ok(())
     }
+
+    fn ensure_page(&mut self) -> Result<(), SolverError> {
+        if self.page_ctx.is_some() {
+            return Ok(());
+        }
+        let ctx = new_context(&mut self.isolate);
+        let init_src = format!(
+            "globalThis.__yucha_page = (html, player) => JSON.stringify(({PAGE_SCANNER})(html, player));"
+        );
+        eval_in_context(
+            &mut self.isolate,
+            &ctx,
+            "page_scanner",
+            &init_src,
+            PAGE_TIMEOUT,
+        )?;
+        self.page_ctx = Some(ctx);
+        Ok(())
+    }
+
+    fn call_solver(
+        &mut self,
+        stage: &str,
+        method: &str,
+        args: &[Arg<'_>],
+    ) -> Result<String, SolverError> {
+        self.ensure_solver()?;
+        let ctx = self
+            .solver_ctx
+            .as_ref()
+            .ok_or_else(|| SolverError::Runtime("solver context missing".into()))?;
+        call_in_context(
+            &mut self.isolate,
+            ctx,
+            stage,
+            Some("__yucha_runner"),
+            method,
+            args,
+            CACHED_TIMEOUT,
+        )
+    }
+
+    fn call_page(&mut self, page: &str, player: bool) -> Result<String, SolverError> {
+        self.ensure_page()?;
+        let ctx = self
+            .page_ctx
+            .as_ref()
+            .ok_or_else(|| SolverError::Runtime("page context missing".into()))?;
+        call_in_context(
+            &mut self.isolate,
+            ctx,
+            "page_scan",
+            None,
+            "__yucha_page",
+            &[Arg::Str(page), Arg::Bool(player)],
+            PAGE_TIMEOUT,
+        )
+    }
+
+    fn trim_memory(&mut self) {
+        self.isolate.low_memory_notification();
+    }
+}
+
+enum Arg<'a> {
+    Str(&'a str),
+    Bool(bool),
+}
+
+fn tc_error(
+    tc: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    guard: &TimeoutGuard,
+    stage: &str,
+) -> SolverError {
+    if guard.timed_out() || tc.has_terminated() {
+        return SolverError::Timeout;
+    }
+    if let Some(stack) = tc.stack_trace() {
+        return SolverError::Runtime(format!("{stage}: {}", stack.to_rust_string_lossy(tc)));
+    }
+    if let Some(exc) = tc.exception() {
+        return SolverError::Runtime(format!("{stage}: {}", exc.to_rust_string_lossy(tc)));
+    }
+    SolverError::Runtime(format!("{stage}: execution failed"))
 }
 
 type SolveReply = Result<(String, Duration, Option<Duration>), SolverError>;
@@ -568,93 +890,50 @@ impl WarmWorker {
     fn spawn() -> Result<Self, SolverError> {
         let (tx, rx) = mpsc::channel::<WorkerCommand>();
         std::thread::Builder::new()
-            .name("yucha-quickjs".into())
+            .name("yucha-v8".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || worker_loop(rx))
-            .map_err(|e| SolverError::Runtime(format!("spawn quickjs worker failed: {e}")))?;
+            .map_err(|e| SolverError::Runtime(format!("spawn v8 worker failed: {e}")))?;
         Ok(Self { tx })
     }
 }
 
-fn eval_error(ctx: &rquickjs::Ctx<'_>, stage: &str, err: rquickjs::Error) -> String {
-    let caught = ctx.catch();
-    if let Some(exc) = caught.as_exception() {
-        let msg = exc.message().unwrap_or_default();
-        let stack = exc.stack().unwrap_or_default();
-        format!("{stage}: {msg} {stack}")
-    } else {
-        format!("{stage}: {err}")
-    }
-}
-
-fn init_solver_slot() -> Result<SandboxSlot, SolverError> {
-    let slot = SandboxSlot::new(CACHED_MEMORY_LIMIT, STACK_LIMIT)?;
-    let limit = slot.arm(CACHED_TIMEOUT);
-    let init = slot.context.with(|ctx| -> Result<(), String> {
-        ctx.eval::<(), _>(SHIM)
-            .map_err(|e| eval_error(&ctx, "shim", e))?;
-        let runner: rquickjs::Object = ctx
-            .eval(COMPILED_RUNNER)
-            .map_err(|e| eval_error(&ctx, "compiled_runner", e))?;
-        ctx.globals()
-            .set("__yucha_runner", runner)
-            .map_err(|e| eval_error(&ctx, "set_runner", e))?;
-        Ok(())
-    });
-    slot.disarm();
-    match init {
-        Ok(()) => Ok(slot),
-        Err(_) if slot.timed_out(limit) => Err(SolverError::Timeout),
-        Err(msg) => Err(SolverError::Runtime(msg)),
-    }
-}
-
-fn init_page_slot() -> Result<SandboxSlot, SolverError> {
-    let slot = SandboxSlot::new(PAGE_MEMORY_LIMIT, PAGE_STACK_LIMIT)?;
-    let limit = slot.arm(PAGE_TIMEOUT);
-    let init = slot.context.with(|ctx| -> Result<(), String> {
-        let scanner: Function = ctx
-            .eval(PAGE_SCANNER)
-            .map_err(|e| eval_error(&ctx, "page_scanner", e))?;
-        ctx.globals()
-            .set("__yucha_page", scanner)
-            .map_err(|e| eval_error(&ctx, "set_page_scanner", e))?;
-        Ok(())
-    });
-    slot.disarm();
-    match init {
-        Ok(()) => Ok(slot),
-        Err(_) if slot.timed_out(limit) => Err(SolverError::Timeout),
-        Err(msg) => Err(SolverError::Runtime(msg)),
-    }
+pub(crate) fn scan_page_standalone(page: &str, player: bool) -> Result<Vec<Vec<String>>, ()> {
+    let mut slot = V8Slot::new(PAGE_MEMORY_LIMIT);
+    let init_src = format!(
+        "globalThis.__yucha_page = (html, player) => JSON.stringify(({PAGE_SCANNER})(html, player));"
+    );
+    slot.eval("page_scanner", &init_src, PAGE_TIMEOUT)
+        .map_err(|_| ())?;
+    let json = slot
+        .call_method(
+            "page_scan",
+            None,
+            "__yucha_page",
+            &[Arg::Str(page), Arg::Bool(player)],
+            PAGE_TIMEOUT,
+        )
+        .map_err(|_| ())?;
+    serde_json::from_str(&json).map_err(|_| ())
 }
 
 fn worker_loop(rx: mpsc::Receiver<WorkerCommand>) {
-    let mut solver: Option<SandboxSlot> = None;
-    let mut page_slot: Option<SandboxSlot> = None;
+    let mut vm: Option<WarmIsolate> = None;
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WorkerCommand::Precompile { key, preprocessed } => {
-                if solver.is_none() {
-                    solver = init_solver_slot().ok();
-                }
-                if page_slot.is_none() {
-                    page_slot = init_page_slot().ok();
-                }
-                if let Some(slot) = &solver {
-                    let limit = slot.arm(CACHED_TIMEOUT);
-                    let ok = slot.context.with(|ctx| {
-                        let runner: rquickjs::Object = ctx.globals().get("__yucha_runner")?;
-                        let precompile: Function = runner.get("precompile")?;
-                        precompile.call::<_, bool>((key.as_str(), preprocessed.as_str()))
-                    });
-                    slot.disarm();
-                    if ok.is_err() || slot.timed_out(limit) {
-                        solver = None;
-                    } else {
-                        slot.runtime.run_gc();
-                    }
+                let slot = vm.get_or_insert_with(WarmIsolate::new);
+                let _ = slot.ensure_page();
+                let ok = slot.call_solver(
+                    "precompile",
+                    "precompile",
+                    &[Arg::Str(key.as_str()), Arg::Str(preprocessed.as_str())],
+                );
+                if ok.is_err() {
+                    vm = None;
+                } else {
+                    slot.trim_memory();
                 }
             }
             WorkerCommand::SolveCompiled {
@@ -665,38 +944,16 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCommand>) {
             } => {
                 let wall_start = Instant::now();
                 let cpu_start = thread_cpu_time();
-                if solver.is_none() {
-                    match init_solver_slot() {
-                        Ok(slot) => solver = Some(slot),
-                        Err(err) => {
-                            let _ = reply.send(Err(err));
-                            continue;
-                        }
-                    }
-                }
-                let Some(slot) = solver.as_ref() else {
-                    let _ = reply.send(Err(SolverError::Runtime("worker unavailable".into())));
-                    continue;
-                };
-                let limit = slot.arm(CACHED_TIMEOUT);
-                let result = slot.context.with(|ctx| -> Result<String, String> {
-                    let runner: rquickjs::Object = ctx
-                        .globals()
-                        .get("__yucha_runner")
-                        .map_err(|e| eval_error(&ctx, "get_runner", e))?;
-                    let solve: Function = runner
-                        .get("solve")
-                        .map_err(|e| eval_error(&ctx, "get_solve", e))?;
-                    solve
-                        .call::<_, String>((
-                            key.as_str(),
-                            preprocessed.as_str(),
-                            requests_json.as_str(),
-                        ))
-                        .map_err(|e| eval_error(&ctx, "solve", e))
-                });
-                slot.disarm();
-                let timed_out = slot.timed_out(limit);
+                let slot = vm.get_or_insert_with(WarmIsolate::new);
+                let result = slot.call_solver(
+                    "solve",
+                    "solve",
+                    &[
+                        Arg::Str(key.as_str()),
+                        Arg::Str(preprocessed.as_str()),
+                        Arg::Str(requests_json.as_str()),
+                    ],
+                );
                 let wall = wall_start.elapsed();
                 let cpu = cpu_start
                     .zip(thread_cpu_time())
@@ -705,14 +962,9 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCommand>) {
                     Ok(out) => {
                         let _ = reply.send(Ok((out, wall, cpu)));
                     }
-                    Err(msg) => {
-                        // Reset the runtime after any fault so bad state cannot linger.
-                        solver = None;
-                        let err = if timed_out {
-                            SolverError::Timeout
-                        } else {
-                            SolverError::Runtime(msg)
-                        };
+                    Err(err) => {
+                        // Reset the isolate after any fault so bad state cannot linger.
+                        vm = None;
                         let _ = reply.send(Err(err));
                     }
                 }
@@ -722,27 +974,19 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCommand>) {
                 player,
                 reply,
             } => {
-                if page_slot.is_none() {
-                    page_slot = init_page_slot().ok();
-                }
-                let Some(slot) = page_slot.as_ref() else {
-                    let _ = reply.send(Err(()));
-                    continue;
-                };
-                let limit = slot.arm(PAGE_TIMEOUT);
-                let result = slot.context.with(|ctx| -> Result<Vec<Vec<String>>, ()> {
-                    let scanner: Function = ctx.globals().get("__yucha_page").map_err(|_| ())?;
-                    scanner
-                        .call::<_, Vec<Vec<String>>>((page.as_str(), player))
-                        .map_err(|_| ())
-                });
-                slot.disarm();
-                let timed_out = slot.timed_out(limit);
-                if result.is_err() || timed_out {
-                    page_slot = None;
-                    let _ = reply.send(Err(()));
-                } else {
-                    let _ = reply.send(result);
+                let slot = vm.get_or_insert_with(WarmIsolate::new);
+                let result = slot
+                    .call_page(page.as_str(), player)
+                    .ok()
+                    .and_then(|json| serde_json::from_str::<Vec<Vec<String>>>(&json).ok());
+                match result {
+                    Some(entries) => {
+                        let _ = reply.send(Ok(entries));
+                    }
+                    None => {
+                        vm = None;
+                        let _ = reply.send(Err(()));
+                    }
                 }
             }
         }
@@ -785,7 +1029,7 @@ impl ChallengeSolver {
         Ok(tx)
     }
 
-    /// Pre-initialize the warm QuickJS worker and pre-compile the newest cached player
+    /// Pre-initialize the warm V8 worker and pre-compile the newest cached player
     /// from disk without performing any network request or reading cookies.
     pub fn warm(&self) {
         let Ok(tx) = self.worker_tx() else { return };
@@ -971,10 +1215,10 @@ impl ChallengeSolver {
                 requests_json,
                 reply,
             })
-            .map_err(|_| SolverError::Runtime("quickjs worker closed".into()))?;
+            .map_err(|_| SolverError::Runtime("v8 worker closed".into()))?;
             let (raw_output, wall, cpu) = rx
                 .recv()
-                .map_err(|_| SolverError::Runtime("quickjs worker exited".into()))??;
+                .map_err(|_| SolverError::Runtime("v8 worker exited".into()))??;
             let parsed: EjsOutput = serde_json::from_str(&raw_output)
                 .map_err(|e| SolverError::Solver(format!("invalid solver JSON: {e}")))?;
             let stage = if parsed.compiled_hit {
@@ -1114,7 +1358,7 @@ fn run_preprocess_sandbox(
 ) -> Result<(String, Duration, Option<Duration>), SolverError> {
     let payload = input_json.to_owned();
     let handle = std::thread::Builder::new()
-        .name("yucha-js-preprocess".into())
+        .name("yucha-v8-preprocess".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || run_preprocess_on_thread(&payload))
         .map_err(|e| SolverError::Runtime(format!("spawn preprocess thread failed: {e}")))?;
@@ -1128,58 +1372,46 @@ fn run_preprocess_on_thread(
 ) -> Result<(String, Duration, Option<Duration>), SolverError> {
     let wall_start = Instant::now();
     let cpu_start = thread_cpu_time();
-    let slot = SandboxSlot::new(PREPROCESS_MEMORY_LIMIT, STACK_LIMIT)?;
-    let limit = slot.arm(PREPROCESS_TIMEOUT);
-    let result = slot.context.with(|ctx| -> Result<String, String> {
-        ctx.eval::<(), _>(SHIM)
-            .map_err(|e| eval_error(&ctx, "shim", e))?;
-        ctx.eval::<(), _>(SOLVER_LIB)
-            .map_err(|e| eval_error(&ctx, "lib", e))?;
-        ctx.eval::<(), _>(SOLVER_CORE)
-            .map_err(|e| eval_error(&ctx, "core", e))?;
-        let runner: Function = ctx
-            .eval(PREPROCESS_RUNNER)
-            .map_err(|e| eval_error(&ctx, "runner", e))?;
-        runner
-            .call::<_, String>((input_json,))
-            .map_err(|e| eval_error(&ctx, "call", e))
-    });
-    slot.disarm();
+    let mut slot = V8Slot::new(PREPROCESS_MEMORY_LIMIT);
+    let result = (|| -> Result<String, SolverError> {
+        slot.eval("shim", SHIM, PREPROCESS_TIMEOUT)?;
+        slot.eval("lib", SOLVER_LIB, PREPROCESS_TIMEOUT)?;
+        slot.eval("core", SOLVER_CORE, PREPROCESS_TIMEOUT)?;
+        slot.eval("runner", PREPROCESS_RUNNER, PREPROCESS_TIMEOUT)?;
+        slot.call_method(
+            "preprocess",
+            None,
+            "__yucha_preprocess",
+            &[Arg::Str(input_json)],
+            PREPROCESS_TIMEOUT,
+        )
+    })();
     let wall = wall_start.elapsed();
     let cpu = cpu_start
         .zip(thread_cpu_time())
         .map(|(a, b)| b.saturating_sub(a));
-    match result {
-        Ok(out) => Ok((out, wall, cpu)),
-        Err(msg) => {
-            if slot.timed_out(limit) {
-                Err(SolverError::Timeout)
-            } else {
-                Err(SolverError::Runtime(msg))
-            }
-        }
-    }
+    result.map(|out| (out, wall, cpu))
 }
 
-/// Verify QuickJS-NG, the compiled runner, the page scanner, and the EJS solver bundle load.
+/// Verify embedded V8, the compiled runner, the page scanner, and the EJS solver bundle load.
 pub(crate) fn self_test() -> bool {
-    let Ok(slot) = SandboxSlot::new(CACHED_MEMORY_LIMIT, STACK_LIMIT) else {
-        return false;
-    };
-    let limit = slot.arm(Duration::from_secs(10));
-    let ok = slot.context.with(|ctx| {
-        ctx.eval::<(), _>(SHIM)?;
-        ctx.eval::<(), _>(SOLVER_LIB)?;
-        ctx.eval::<(), _>(SOLVER_CORE)?;
-        let runner: rquickjs::Object = ctx.eval(COMPILED_RUNNER)?;
-        let _: Function = runner.get("solve")?;
-        let _: Function = ctx.eval(PAGE_SCANNER)?;
-        let jsc_type: String =
-            ctx.eval("typeof (typeof jsc === 'function' ? jsc : jsc.default)")?;
-        Ok::<_, rquickjs::Error>(jsc_type == "function")
-    });
-    slot.disarm();
-    ok.is_ok_and(|ready| ready) && !slot.timed_out(limit)
+    let mut slot = V8Slot::new(CACHED_MEMORY_LIMIT);
+    let timeout = Duration::from_secs(10);
+    let init_page = format!(
+        "globalThis.__yucha_page = (html, player) => JSON.stringify(({PAGE_SCANNER})(html, player));"
+    );
+    slot.eval("shim", SHIM, timeout).is_ok()
+        && slot.eval("lib", SOLVER_LIB, timeout).is_ok()
+        && slot.eval("core", SOLVER_CORE, timeout).is_ok()
+        && slot.eval("compiled_runner", COMPILED_RUNNER, timeout).is_ok()
+        && slot.eval("page_scanner", &init_page, timeout).is_ok()
+        && slot
+            .eval(
+                "check",
+                "typeof (typeof jsc === 'function' ? jsc : jsc.default) === 'function' && typeof __yucha_runner.solve === 'function' && typeof __yucha_page === 'function'",
+                timeout,
+            )
+            .is_ok_and(|v| v == "true")
 }
 
 #[cfg(test)]
@@ -1192,8 +1424,23 @@ _result.sig = (input) => "sig_" + input.toUpperCase();
 "#;
 
     #[test]
-    fn self_test_verifies_embedded_quickjs_and_ejs() {
+    fn self_test_verifies_embedded_v8_and_ejs() {
         assert!(self_test());
+        assert!(
+            v8_version()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        );
+    }
+
+    #[test]
+    fn sandbox_terminates_infinite_loops_on_timeout() {
+        let mut slot = V8Slot::new(PAGE_MEMORY_LIMIT);
+        let err = slot
+            .eval("loop", "while (true) {}", Duration::from_millis(60))
+            .unwrap_err();
+        assert_eq!(err, SolverError::Timeout);
     }
 
     #[test]
@@ -1343,7 +1590,8 @@ _result.sig = (input) => "sig_" + input.toUpperCase();
         );
 
         eprintln!(
-            "OPTIMIZED:\n  cold_preprocess={:?} cpu={:?}\n  warm_compiled={:?} cpu={:?}\n  disk_cold={:?} (metrics={:?})\n  disk_prewarmed={:?} cpu={:?}\n  n1={:?} sig1={:?}\n  n2={:?}",
+            "V8 ({}):\n  cold_preprocess={:?} cpu={:?}\n  warm_compiled={:?} cpu={:?}\n  disk_cold={:?} (metrics={:?})\n  disk_prewarmed={:?} cpu={:?}\n  n1={:?} sig1={:?}\n  n2={:?}",
+            v8_version(),
             m1.wall,
             m1.cpu,
             m2.wall,

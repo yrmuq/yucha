@@ -50,7 +50,7 @@ def install_binary(log, usr):
             shared[repository, license_id] = files
         elif not files and "Apache-2.0" not in license_id:
             missing[key] = (repository, license_id)
-        for directory in ("aws-lc", "third_party/fiat", "quickjs"):
+        for directory in ("aws-lc", "third_party/fiat"):
             nested = manifest.parent / directory / "LICENSE"
             if nested.is_file():
                 dest = notices / key / directory / "LICENSE"
@@ -68,6 +68,14 @@ def install_binary(log, usr):
             license_file = Path(__file__).with_name("licenses") / key / "LICENSE"
             if license_file.is_file() and license_file.stat().st_size:
                 files = [license_file]
+        # https://github.com/denoland/rusty_v8/blob/v158.1.0/LICENSE and V8 BSD-3-Clause LICENSE.v8
+        elif key == "v8-158.1.0" and source == ("https://github.com/denoland/rusty_v8", "MIT"):
+            vendored = sorted(
+                p for p in (Path(__file__).with_name("licenses") / key).glob("LICENSE*")
+                if p.is_file() and p.stat().st_size
+            )
+            if vendored:
+                files = vendored
         if not files:
             raise SystemExit(f"Missing redistribution notices for {key}")
         (notices / key).mkdir(exist_ok=True)
