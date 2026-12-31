@@ -6,16 +6,28 @@
 use super::{
     Error,
     browser::{self, Session},
+    keyring,
 };
-use cookie_scoop::{BrowserName, ChromiumBrowser, GetCookiesOptions};
+use cookie_scoop::{
+    BrowserName, GetCookiesOptions, GetCookiesResult,
+    providers::chromium::{
+        crypto::{DecryptError, decrypt_chromium_aes128_cbc, derive_aes128_cbc_key},
+        shared::{DecryptFn, get_cookies_from_chrome_sqlite_db},
+    },
+};
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 const HEADER: &str = "# Netscape HTTP Cookie File\n";
 const MAX_COOKIE_HEADER: usize = 32_768;
+const YOUTUBE_ORIGIN: &str = "https://www.youtube.com/";
 
 // Match the release import check locally, without contacting YouTube on import.
 pub(super) fn account(jar: &str) -> bool {
@@ -89,8 +101,7 @@ pub(super) async fn cookies(session: &Session) -> Result<String, Error> {
                 .map_err(|_| Error::Profile)??
         }
         Session::Browser { key, path } => {
-            let options = profile(key, path)?;
-            let mut result = cookie_scoop::get_cookies(options).await;
+            let mut result = read_browser_cookies(key, path).await?;
             result.cookies.retain(|c| {
                 allowed(
                     c.domain.as_deref().unwrap_or_default(),
@@ -133,30 +144,118 @@ pub(super) async fn cookies(session: &Session) -> Result<String, Error> {
     Ok(jar)
 }
 
-fn profile(key: &str, path: &Path) -> Result<GetCookiesOptions, Error> {
+async fn read_browser_cookies(key: &str, path: &Path) -> Result<GetCookiesResult, Error> {
+    if key == "firefox" {
+        return Ok(cookie_scoop::get_cookies(firefox_profile(path)?).await);
+    }
+    read_chromium_cookies(key, path).await
+}
+
+fn firefox_profile(path: &Path) -> Result<GetCookiesOptions, Error> {
     if !browser::valid_path(path) || !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(Error::Profile);
     }
     let path = path.to_str().ok_or(Error::Profile)?;
-    let options = GetCookiesOptions::new("https://www.youtube.com/")
+    Ok(GetCookiesOptions::new(YOUTUBE_ORIGIN)
         .debug(false)
         .include_expired(false)
-        .timeout_ms(5000);
-    Ok(match key {
-        "firefox" => options
-            .browsers(vec![BrowserName::Firefox])
-            .firefox_profile(path),
-        "edge" => options.browsers(vec![BrowserName::Edge]).edge_profile(path),
-        "chrome" | "chromium" | "brave" => options
-            .browsers(vec![BrowserName::Chrome])
-            .chrome_profile(path)
-            .chromium_browser(match key {
-                "chrome" => ChromiumBrowser::Chrome,
-                "chromium" => ChromiumBrowser::Chromium,
-                _ => ChromiumBrowser::Brave,
-            }),
-        _ => return Err(Error::Profile),
+        .timeout_ms(5000)
+        .browsers(vec![BrowserName::Firefox])
+        .firefox_profile(path))
+}
+
+fn chromium_browser_name(key: &str) -> Result<BrowserName, Error> {
+    match key {
+        "edge" => Ok(BrowserName::Edge),
+        "chrome" | "chromium" | "brave" | "vivaldi" | "opera" => Ok(BrowserName::Chrome),
+        _ => Err(Error::Profile),
+    }
+}
+
+fn chromium_cookies_db(profile: &Path) -> Result<PathBuf, Error> {
+    if !browser::valid_path(profile) || !profile.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(Error::Profile);
+    }
+    let mut best: Option<(PathBuf, Option<SystemTime>)> = None;
+    for rel in ["Cookies", "Network/Cookies"] {
+        let candidate = profile.join(rel);
+        let Ok(meta) = candidate.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        let replace = match &best {
+            None => true,
+            Some((_, prev)) => matches!((prev, modified), (Some(a), Some(b)) if b > *a),
+        };
+        if replace {
+            best = Some((candidate, modified));
+        }
+    }
+    best.map(|(path, _)| path).ok_or(Error::Profile)
+}
+
+fn chromium_decrypter(passwords: &[String], needs_keyring: Option<Arc<AtomicBool>>) -> DecryptFn {
+    let empty_key = derive_aes128_cbc_key("", 1);
+    let v10_keys = vec![derive_aes128_cbc_key("peanuts", 1), empty_key.clone()];
+    let mut v11_keys: Vec<Vec<u8>> = passwords
+        .iter()
+        .map(|password| derive_aes128_cbc_key(password, 1))
+        .collect();
+    v11_keys.push(empty_key);
+    Box::new(move |encrypted, host| match encrypted.get(..3) {
+        Some(b"v10") => decrypt_chromium_aes128_cbc(encrypted, &v10_keys, host, false),
+        Some(b"v11") => match decrypt_chromium_aes128_cbc(encrypted, &v11_keys, host, false) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                if let Some(flag) = &needs_keyring {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                Err(err)
+            }
+        },
+        _ => Err(DecryptError::InvalidCiphertext),
     })
+}
+
+async fn read_chromium_cookies(key: &str, path: &Path) -> Result<GetCookiesResult, Error> {
+    let browser = chromium_browser_name(key)?;
+    let db_path = chromium_cookies_db(path)?;
+    let db_str = db_path.to_str().ok_or(Error::Profile)?;
+    let profile_name = path.file_name().and_then(|n| n.to_str());
+    let origins = [YOUTUBE_ORIGIN.to_owned()];
+
+    // Probe without touching the system keyring so plaintext / v10 stores never prompt.
+    let needs_keyring = Arc::new(AtomicBool::new(false));
+    let initial = get_cookies_from_chrome_sqlite_db(
+        db_str,
+        profile_name,
+        false,
+        &origins,
+        None,
+        chromium_decrypter(&[], Some(Arc::clone(&needs_keyring))),
+        browser,
+    )
+    .await;
+    if !needs_keyring.load(Ordering::Relaxed) {
+        return Ok(initial);
+    }
+    let passwords = keyring::chromium_passwords(key).await;
+    if passwords.is_empty() {
+        return Ok(initial);
+    }
+    Ok(get_cookies_from_chrome_sqlite_db(
+        db_str,
+        profile_name,
+        false,
+        &origins,
+        None,
+        chromium_decrypter(&passwords, None),
+        browser,
+    )
+    .await)
 }
 
 fn allowed(domain: &str, path: &str, name: &str, value: &str) -> bool {
@@ -243,28 +342,68 @@ mod tests {
     fn only_selected_profile_and_youtube_origin_are_enabled() {
         let dir = tempdir().unwrap();
         let path = dir.path();
+        let options = firefox_profile(path).unwrap();
+        assert_eq!(options.browsers, Some(vec![BrowserName::Firefox]));
+        assert_eq!(options.url, YOUTUBE_ORIGIN);
+        assert_eq!(options.include_expired, Some(false));
+        assert_eq!(options.firefox_profile.as_deref(), path.to_str());
+        assert!(firefox_profile(&path.join("missing")).is_err());
+
         for (key, kind) in [
-            ("firefox", BrowserName::Firefox),
             ("chrome", BrowserName::Chrome),
-            ("brave", BrowserName::Chrome),
             ("chromium", BrowserName::Chrome),
+            ("brave", BrowserName::Chrome),
+            ("vivaldi", BrowserName::Chrome),
+            ("opera", BrowserName::Chrome),
             ("edge", BrowserName::Edge),
         ] {
-            let options = profile(key, path).unwrap();
-            assert_eq!(options.browsers, Some(vec![kind]));
-            assert_eq!(options.url, "https://www.youtube.com/");
-            assert_eq!(options.include_expired, Some(false));
-            assert_eq!(
-                options
-                    .firefox_profile
-                    .or(options.edge_profile)
-                    .or(options.chrome_profile)
-                    .as_deref(),
-                path.to_str()
-            );
+            assert_eq!(chromium_browser_name(key), Ok(kind));
         }
-        assert!(profile("unknown", path).is_err());
-        assert!(profile("firefox", &path.join("missing")).is_err());
+        assert_eq!(chromium_browser_name("unknown"), Err(Error::Profile));
+    }
+
+    #[test]
+    fn chromium_cookies_db_handles_legacy_network_and_rejects_symlinks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        assert_eq!(chromium_cookies_db(path), Err(Error::Profile));
+
+        let network = path.join("Network");
+        fs::create_dir_all(&network).unwrap();
+        let net_db = network.join("Cookies");
+        fs::write(&net_db, b"sqlite").unwrap();
+        assert_eq!(chromium_cookies_db(path).unwrap(), net_db);
+
+        let root_db = path.join("Cookies");
+        fs::write(&root_db, b"sqlite").unwrap();
+        assert!(matches!(chromium_cookies_db(path), Ok(p) if p == root_db || p == net_db));
+
+        let link_dir = tempdir().unwrap();
+        symlink(&root_db, link_dir.path().join("Cookies")).unwrap();
+        assert_eq!(chromium_cookies_db(link_dir.path()), Err(Error::Profile));
+    }
+
+    #[test]
+    fn chromium_decrypter_defers_keyring_until_v11_needs_stored_key() {
+        // AES-128-CBC vectors derived with PBKDF2-HMAC-SHA1(pw, "saltysalt", 1) and 16-space IV.
+        let v10 = [
+            118u8, 49, 48, 82, 31, 254, 180, 215, 25, 136, 42, 107, 153, 16, 177, 24, 97, 237, 150,
+        ];
+        let v11 = [
+            118u8, 49, 49, 127, 200, 138, 98, 107, 39, 58, 214, 151, 152, 74, 225, 96, 135, 128,
+            144,
+        ];
+
+        let needs_keyring = Arc::new(AtomicBool::new(false));
+        let probe = chromium_decrypter(&[], Some(Arc::clone(&needs_keyring)));
+        assert_eq!(probe(&v10, None).unwrap(), "yt-v10-cookie");
+        assert!(!needs_keyring.load(Ordering::Relaxed));
+
+        assert!(probe(&v11, None).is_err());
+        assert!(needs_keyring.load(Ordering::Relaxed));
+
+        let unlocked = chromium_decrypter(&["test-keyring-secret".to_owned()], None);
+        assert_eq!(unlocked(&v11, None).unwrap(), "yt-v11-cookie");
     }
 
     #[test]

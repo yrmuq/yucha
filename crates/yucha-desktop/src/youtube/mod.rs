@@ -7,6 +7,7 @@ mod auth;
 pub(crate) mod browser;
 mod captions;
 mod formats;
+mod keyring;
 mod relay;
 
 pub use captions::{Caption, CaptionFile, CaptionJob};
