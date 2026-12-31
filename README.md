@@ -77,8 +77,8 @@ If YouTube asks for sign-in or refuses the video or audio, choose a profile or f
 
 After you import a profile or file, Yucha uses that session first for videos you open, including a new room link that opens in an empty playlist. YouTube cookies stay in memory for YouTube requests only and never touch your browser profile or source file. Media servers receive only the stream requests. If the saved profile is missing or expired, Yucha can still open public videos as a guest. If the playlist already contains a video, Yucha prepares incoming links as a guest until you open them. Other participants never receive your cookies.
 
-- Choose an accessible Firefox, Chrome, Chromium, Brave or Edge profile. Yucha also looks for portable profiles beside browser AppImages without launching the browser. Chrome and related browsers may need access to the desktop keyring.
-- For Opera, Vivaldi or a profile Yucha cannot read, use `Choose cookies.txt` and select your own YouTube cookies file in Netscape format. This also works when the Flatpak sandbox hides your browser profile. Keep the file private.
+- Choose an accessible Firefox, Chrome, Chromium, Brave, Vivaldi, Edge or Opera profile (from RPM/DEB, Flatpak, Snap, or portable browser AppImages without launching the browser). Chromium-based browsers read their decryption key from the desktop keyring over D-Bus when needed.
+- For another browser or a profile Yucha cannot read, use `Choose cookies.txt` and select your own YouTube cookies file in Netscape format. Keep the file private.
 
 When you click `Import`, Yucha checks for account cookies locally. It saves a private copy of the YouTube cookies from either source in its configuration folder. Once the import succeeds you can move or delete the exported file. To use newer cookies, import them again. YouTube checks session validity when you open a video. If your session expires, sign in again or select an updated file, then click `Import` and reopen the video.
 

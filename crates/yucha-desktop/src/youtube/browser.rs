@@ -125,7 +125,7 @@ impl Session {
             self,
             Self::Imported(_)
                 | Self::Browser {
-                    key: "firefox" | "chrome" | "chromium" | "brave" | "edge",
+                    key: "firefox" | "chrome" | "chromium" | "brave" | "vivaldi" | "edge" | "opera",
                     ..
                 }
         )
@@ -296,6 +296,23 @@ fn names(root: &Path, firefox: bool) -> std::collections::HashMap<String, String
     names
 }
 
+fn in_flatpak() -> bool {
+    env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
+}
+
+// In Flatpak these XDG variables point to the app's private directory rather than host mounts.
+fn host_dir(
+    home: &Path,
+    xdg: Option<std::ffi::OsString>,
+    fallback: &str,
+    flatpak: bool,
+) -> PathBuf {
+    xdg.filter(|_| !flatpak)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
+}
+
 impl Discovery {
     pub fn scan(selected: Option<&Session>) -> Self {
         let mut found = Self::default();
@@ -305,16 +322,11 @@ impl Discovery {
         else {
             return found;
         };
-        let config = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".config"));
+        let flatpak = in_flatpak();
+        let config = host_dir(&home, env::var_os("XDG_CONFIG_HOME"), ".config", flatpak);
         found.installed(&home, &config);
         found.appimages(Path::new("/opt"));
-        let data = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".local/share"));
+        let data = host_dir(&home, env::var_os("XDG_DATA_HOME"), ".local/share", flatpak);
         found.launchers(&data.join("applications"));
         if let Some(Session::Browser { path, .. }) = selected {
             for ancestor in path.ancestors() {
@@ -337,16 +349,41 @@ impl Discovery {
             self.add(b, "RPM / DEB", &config.join(b.folder));
             let flat = home.join(".var/app").join(b.flatpak);
             self.add(b, "Flatpak", &flat.join("config").join(b.folder));
-            if b.key == "firefox" {
-                self.add(b, "RPM / DEB", &home.join(".mozilla/firefox"));
-                self.add(b, "Flatpak", &flat.join(".mozilla/firefox"));
-                self.add(
-                    b,
-                    "Snap",
-                    &home.join("snap/firefox/common/.mozilla/firefox"),
-                );
-            } else if b.key == "chromium" {
-                self.add(b, "Snap", &home.join("snap/chromium/common/chromium"));
+            match b.key {
+                "firefox" => {
+                    self.add(b, "RPM / DEB", &home.join(".mozilla/firefox"));
+                    self.add(b, "Flatpak", &flat.join(".mozilla/firefox"));
+                    self.add(
+                        b,
+                        "Snap",
+                        &home.join("snap/firefox/common/.mozilla/firefox"),
+                    );
+                    self.add(
+                        b,
+                        "Snap",
+                        &home.join("snap/firefox/common/.config/mozilla/firefox"),
+                    );
+                }
+                "chromium" => {
+                    self.add(b, "Snap", &home.join("snap/chromium/common/chromium"));
+                }
+                "brave" => {
+                    self.add(
+                        b,
+                        "Snap",
+                        &home.join("snap/brave/common/BraveSoftware/Brave-Browser"),
+                    );
+                    self.add(
+                        b,
+                        "Snap",
+                        &home.join("snap/brave/common/.config/BraveSoftware/Brave-Browser"),
+                    );
+                }
+                "opera" => {
+                    self.add(b, "Snap", &home.join("snap/opera/common/.config/opera"));
+                    self.add(b, "Snap", &home.join("snap/opera/common/opera"));
+                }
+                _ => (),
             }
         }
         // No recursive search through the home directory, no execution of AppImages.
@@ -732,5 +769,65 @@ mod tests {
         assert!(Session::read(base).is_none());
         Session::write(base, None).unwrap();
         assert!(!path.exists() && !old.exists());
+    }
+
+    #[test]
+    fn flatpak_discovery_ignores_sandboxed_xdg_directories() {
+        let home = Path::new("/home/tester");
+        let sandbox_cfg = std::ffi::OsString::from("/home/tester/.var/app/org.yqhome.yucha/config");
+        let sandbox_data = std::ffi::OsString::from("/home/tester/.var/app/org.yqhome.yucha/data");
+        assert_eq!(
+            host_dir(home, Some(sandbox_cfg.clone()), ".config", true),
+            home.join(".config")
+        );
+        assert_eq!(
+            host_dir(home, Some(sandbox_data.clone()), ".local/share", true),
+            home.join(".local/share")
+        );
+        assert_eq!(
+            host_dir(home, Some(sandbox_cfg.clone()), ".config", false),
+            PathBuf::from(sandbox_cfg)
+        );
+        assert_eq!(
+            host_dir(home, Some(sandbox_data.clone()), ".local/share", false),
+            PathBuf::from(sandbox_data)
+        );
+    }
+
+    #[test]
+    fn snap_profiles_and_all_discovered_browsers_are_supported() {
+        let home = tempdir().unwrap();
+        let base = home.path();
+        let ff_xdg = base.join("snap/firefox/common/.config/mozilla/firefox/a.default");
+        fs::create_dir_all(&ff_xdg).unwrap();
+        fs::write(ff_xdg.join("prefs.js"), "").unwrap();
+        fs::create_dir_all(base.join("snap/chromium/common/chromium/Default")).unwrap();
+        fs::create_dir_all(base.join("snap/brave/common/BraveSoftware/Brave-Browser/Default"))
+            .unwrap();
+        let opera = base.join("snap/opera/common/.config/opera");
+        fs::create_dir_all(&opera).unwrap();
+        fs::write(opera.join("Preferences"), "{}").unwrap();
+        let mut found = Discovery::default();
+        found.installed(base, &base.join(".config"));
+        for expected in [
+            "Firefox (Snap)",
+            "Chromium (Snap)",
+            "Brave (Snap)",
+            "Opera (Snap)",
+        ] {
+            let source = found
+                .sources
+                .iter()
+                .find(|s| s.name == expected)
+                .unwrap_or_else(|| panic!("missing {expected}"));
+            assert!(source.profiles.iter().all(|(_, s)| s.supported()));
+        }
+        for b in BROWSERS {
+            let session = Session::Browser {
+                key: b.key,
+                path: base.to_owned(),
+            };
+            assert!(session.supported(), "{} should be supported", b.key);
+        }
     }
 }

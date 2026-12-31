@@ -32,10 +32,31 @@ class AppImageTests(unittest.TestCase):
                          [{"type": "dir", "path": "../appimage/build/AppDir"}])
         self.assertIn("--socket=wayland", manifest["finish-args"])
         self.assertIn("--socket=fallback-x11", manifest["finish-args"])
-        self.assertFalse(any(permission.startswith(("--talk-name=", "--filesystem=home"))
+        allowed_talk_names = {
+            "--talk-name=org.freedesktop.secrets",
+            "--talk-name=org.kde.kwalletd6",
+            "--talk-name=org.kde.kwalletd5",
+        }
+        talk_names = {
+            permission for permission in manifest["finish-args"]
+            if permission.startswith("--talk-name=")
+        }
+        self.assertEqual(talk_names, allowed_talk_names)
+        self.assertFalse(any(permission.startswith("--filesystem=home")
                              for permission in manifest["finish-args"]))
         self.assertTrue(all(permission.endswith(":ro") for permission in manifest["finish-args"]
                             if permission.startswith("--filesystem=")))
+        for required_mount in (
+            "--filesystem=~/.mozilla/firefox:ro",
+            "--filesystem=xdg-config/mozilla/firefox:ro",
+            "--filesystem=xdg-config/google-chrome:ro",
+            "--filesystem=xdg-config/chromium:ro",
+            "--filesystem=xdg-config/BraveSoftware/Brave-Browser:ro",
+            "--filesystem=xdg-config/vivaldi:ro",
+            "--filesystem=xdg-config/microsoft-edge:ro",
+            "--filesystem=xdg-config/opera:ro",
+        ):
+            self.assertIn(required_mount, manifest["finish-args"])
 
     def test_launcher_uses_the_native_binary_in_both_channels(self):
         with tempfile.TemporaryDirectory(prefix="yucha appimage ") as directory:
